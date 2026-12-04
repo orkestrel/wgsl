@@ -11,6 +11,22 @@ import {
 import { fileURLToPath, URL } from 'node:url'
 import { chromium } from 'playwright'
 import { build } from 'vite'
+import {
+	computeWGSLWords,
+	WGSL_ADD_PROGRAM,
+	WGSL_BROKEN_PROGRAM,
+	WGSL_COMPOSED_PROGRAM,
+	WGSL_COPY_PROGRAM,
+	WGSL_DIAMOND_HALVES,
+	WGSL_DIAMOND_PROGRAM,
+	WGSL_HALF_CASES,
+	WGSL_HALF_PROGRAM,
+	WGSL_PEAK_PROGRAM,
+	WGSL_PEAK_VALUES,
+	WGSL_PLACE_PROGRAM,
+	WGSL_SUM_PROGRAM,
+	WGSL_SUM_VALUES,
+} from './setup.js'
 
 /** Names the page URL each `service:dawn` probe loads; a fulfilled route serves it, so it is a secure context with no server. */
 export const DAWN_PAGE_URL = 'https://dawn.test/'
@@ -1035,3 +1051,739 @@ export const DAWN_ENTRY_EXTENSIONS: Readonly<
 	plain: Object.freeze({ f16: false, subgroups: false }),
 	subgroups: Object.freeze({ f16: false, subgroups: true }),
 })
+
+/** Declares one buffer a Dawn run creates: its byte size and the `u32` words written at its start. */
+export interface DawnSeed {
+	readonly size: number
+	readonly words: readonly number[]
+}
+
+/** Declares one slot range: the run index of its buffer, its byte offset, and its byte size. */
+export interface DawnSlot {
+	readonly buffer: number
+	readonly offset: number
+	readonly size: number
+}
+
+/** Declares one dispatch: its uniform values and its workgroup counts. */
+export interface DawnStep {
+	readonly values: Readonly<Record<string, number>>
+	readonly grid: WGSLCore.WGSLGrid
+}
+
+/** Declares one `queue.writeBuffer` call of `u32` words to a run buffer, made after a batch's first `after` dispatches and before its submission. */
+export interface DawnPatch extends DawnWrite {
+	readonly after: number
+}
+
+/** Declares one batch: its dispatches, an optional write made while it is open, then its reads of `u32` words. */
+export interface DawnBatch {
+	readonly steps: readonly DawnStep[]
+	readonly write?: DawnPatch
+	readonly reads: readonly DawnRead[]
+}
+
+/**
+ * Declares a session run as data a page executes through the `@src/core` bundle.
+ *
+ * @remarks
+ * The run creates its buffers, prepares `program`, binds `slots` once, and executes each batch in
+ * order. `alias` binds a range set the run expects the statement to refuse.
+ */
+export interface DawnRun {
+	readonly program: WGSLCore.WGSLProgram
+	readonly options?: WGSLCore.WGSLSessionOptions
+	readonly buffers: readonly DawnSeed[]
+	readonly slots: Readonly<Record<string, DawnSlot>>
+	readonly alias?: Readonly<Record<string, DawnSlot>>
+	readonly batches: readonly DawnBatch[]
+}
+
+/** Holds a caught failure's code, message, and context, as a page can return them. */
+export interface DawnFailure {
+	readonly code: string
+	readonly message: string
+	readonly context: Readonly<Record<string, unknown>> | undefined
+}
+
+/** Holds one batch's reads, the device calls it made, and whether every read resolved to its own `ArrayBuffer`. */
+export interface DawnBatchResult {
+	readonly reads: ReadonlyArray<readonly number[]>
+	readonly calls: readonly string[]
+	readonly distinct: boolean
+}
+
+/** Holds a run's caught failure, its batch results, and the first validation error outside the session's own scopes. */
+export interface DawnRunResult {
+	readonly failure: DawnFailure | undefined
+	readonly batches: readonly DawnBatchResult[]
+	readonly error: string | undefined
+}
+
+/** Holds the codes each fault contract of a session raised on a device, and what the device did after `destroy`. */
+export interface DawnFaults {
+	readonly second: string | undefined
+	readonly late: string | undefined
+	readonly aborted: string | undefined
+	readonly discarded: string | undefined
+	readonly alias: string | undefined
+	readonly status: string
+	readonly flight: readonly number[]
+	readonly prepare: string | undefined
+	readonly batch: string | undefined
+	readonly alive: readonly number[]
+	readonly calls: readonly string[]
+}
+
+/**
+ * Creates a proxy over a WebGPU object that logs each method call as `<prefix><name>`.
+ *
+ * @remarks
+ * The device's `queue` logs under `queue.`, an encoder `createCommandEncoder` returns logs under
+ * `encoder.`, and a pass `beginComputePass` returns logs under `pass.`. Each call reaches the real
+ * object with the real object as `this`. The page installs this function as a global, so it reads
+ * nothing from module scope.
+ *
+ * @param target - The object to count
+ * @param log - The log each call appends its name to
+ * @param prefix - The prefix of each logged name
+ * @returns The counting proxy
+ */
+export function createDawnCounter<T extends object>(target: T, log: string[], prefix: string): T {
+	return new Proxy(target, {
+		get: (inner, key) => {
+			const value: unknown = Reflect.get(inner, key)
+			if (key === 'queue' && typeof value === 'object' && value !== null) {
+				return createDawnCounter(value, log, 'queue.')
+			}
+			if (typeof value !== 'function') return value
+			return (...args: readonly unknown[]) => {
+				log.push(`${prefix}${String(key)}`)
+				const result: unknown = Reflect.apply(value, inner, args)
+				const nested =
+					key === 'createCommandEncoder' ? 'encoder.' : key === 'beginComputePass' ? 'pass.' : ''
+				return nested.length > 0 && typeof result === 'object' && result !== null
+					? createDawnCounter(result, log, nested)
+					: result
+			}
+		},
+	})
+}
+
+/**
+ * Reads one buffer of a run by its index.
+ *
+ * @param buffers - The run's buffers
+ * @param index - The run index
+ * @returns The buffer; thrown when the run declares none at `index`
+ */
+export function readDawnBuffer(buffers: readonly GPUBuffer[], index: number): GPUBuffer {
+	const buffer = buffers[index]
+	if (buffer === undefined) throw new Error(`The run names buffer ${index} of ${buffers.length}.`)
+	return buffer
+}
+
+/**
+ * Creates a run's storage buffers and writes each seed's words at its start.
+ *
+ * @param core - The `@src/core` namespace
+ * @param device - The device that creates the buffers
+ * @param seeds - The buffers to create
+ * @returns The buffers, in seed order
+ */
+export function createDawnBuffers(
+	core: typeof WGSLCore,
+	device: GPUDevice,
+	seeds: readonly DawnSeed[],
+): readonly GPUBuffer[] {
+	const usage = core.WGSL_USAGE.storage | core.WGSL_USAGE.source | core.WGSL_USAGE.destination
+	return seeds.map((seed) => {
+		const buffer = device.createBuffer({ size: seed.size, usage })
+		device.queue.writeBuffer(buffer, 0, Uint32Array.from(seed.words))
+		return buffer
+	})
+}
+
+/**
+ * Builds the buffer ranges a statement binds from a run's slots.
+ *
+ * @param slots - The slots and their ranges
+ * @param buffers - The run's buffers
+ * @returns One buffer range per slot
+ */
+export function buildDawnBindings(
+	slots: Readonly<Record<string, DawnSlot>>,
+	buffers: readonly GPUBuffer[],
+): Readonly<Record<string, GPUBufferBinding>> {
+	return Object.fromEntries(
+		Object.entries(slots).map(([name, slot]) => [
+			name,
+			{ buffer: readDawnBuffer(buffers, slot.buffer), offset: slot.offset, size: slot.size },
+		]),
+	)
+}
+
+/**
+ * Infers the failure a page returns from a caught value.
+ *
+ * @param core - The `@src/core` namespace
+ * @param error - The caught value
+ * @returns The code, message, and context of a `WGSLError`, or code `UNKNOWN` with the value's text
+ */
+export function inferDawnFailure(core: typeof WGSLCore, error: unknown): DawnFailure {
+	if (core.isWGSLError(error)) {
+		return { code: error.code, message: error.message, context: error.context }
+	}
+	return { code: 'UNKNOWN', message: String(error), context: undefined }
+}
+
+/**
+ * Reads the code a synchronous call throws.
+ *
+ * @param core - The `@src/core` namespace
+ * @param call - The call to make
+ * @returns The thrown failure's code, or `undefined` when the call returns
+ */
+export function readDawnCode(core: typeof WGSLCore, call: () => unknown): string | undefined {
+	try {
+		call()
+		return undefined
+	} catch (error) {
+		return inferDawnFailure(core, error).code
+	}
+}
+
+/**
+ * Reads the code a promise rejects with.
+ *
+ * @param core - The `@src/core` namespace
+ * @param promise - The promise to settle
+ * @returns The rejection's code, or `undefined` when the promise fulfills
+ */
+export async function readDawnRejection(
+	core: typeof WGSLCore,
+	promise: Promise<unknown>,
+): Promise<string | undefined> {
+	return promise.then(
+		() => undefined,
+		(error: unknown) => inferDawnFailure(core, error).code,
+	)
+}
+
+/**
+ * Executes each batch of a run in order on one bound statement.
+ *
+ * @remarks
+ * A batch that declares a `write` encodes its first `after` steps, writes the words through the
+ * session device's `queue.writeBuffer` while the batch is still open, then encodes the rest.
+ *
+ * @param session - The session whose batches run
+ * @param binding - The statement's binding
+ * @param batches - The batches to execute
+ * @param buffers - The run's buffers
+ * @param log - The live log of the device's calls
+ * @returns Each batch's reads, calls, and read distinctness
+ */
+export async function executeDawnBatches(
+	session: WGSLCore.WGSLSessionInterface,
+	binding: WGSLCore.WGSLBinding<WGSLCore.WGSLSlotMap, WGSLCore.WGSLFieldMap>,
+	batches: readonly DawnBatch[],
+	buffers: readonly GPUBuffer[],
+	log: readonly string[],
+): Promise<readonly DawnBatchResult[]> {
+	const results: DawnBatchResult[] = []
+	for (const declared of batches) {
+		const mark = log.length
+		const batch = session.batch()
+		const split = declared.write?.after ?? declared.steps.length
+		for (const step of declared.steps.slice(0, split)) {
+			batch.encode(binding, step.values, step.grid)
+		}
+		if (declared.write !== undefined) {
+			const { buffer, offset, words } = declared.write
+			const target = readDawnBuffer(buffers, buffer)
+			session.device.queue.writeBuffer(target, offset, Uint32Array.from(words))
+		}
+		for (const step of declared.steps.slice(split)) batch.encode(binding, step.values, step.grid)
+		const reads = declared.reads.map((read) =>
+			batch.read(readDawnBuffer(buffers, read.buffer), read.offset, read.count * 4),
+		)
+		await batch.execute()
+		const ranges = await Promise.all(reads)
+		results.push({
+			reads: ranges.map((range) => [...new Uint32Array(range)]),
+			calls: log.slice(mark),
+			distinct: new Set(ranges).size === ranges.length,
+		})
+	}
+	return results
+}
+
+/**
+ * Executes a run on a device inside one validation scope and destroys the session and the buffers after it.
+ *
+ * @param core - The `@src/core` namespace
+ * @param device - The device, usually a `createDawnCounter` proxy
+ * @param run - The run to execute
+ * @param log - The live log of the device's calls
+ * @returns The caught failure, each batch's result, and the scope's error
+ */
+export async function executeDawnProgram(
+	core: typeof WGSLCore,
+	device: GPUDevice,
+	run: DawnRun,
+	log: readonly string[],
+): Promise<DawnRunResult> {
+	device.pushErrorScope('validation')
+	const session = core.createWGSLSession(device, run.options)
+	const buffers = createDawnBuffers(core, device, run.buffers)
+	const outcome = await session
+		.prepare(run.program)
+		.then((statement) =>
+			executeDawnBatches(
+				session,
+				statement.bind(buildDawnBindings(run.slots, buffers)),
+				run.batches,
+				buffers,
+				log,
+			),
+		)
+		.then(
+			(batches) => ({ batches, failure: undefined }),
+			(error: unknown) => ({ batches: [], failure: inferDawnFailure(core, error) }),
+		)
+	await session.destroy()
+	const error = await device.popErrorScope()
+	for (const buffer of buffers) buffer.destroy()
+	return { ...outcome, error: error?.message }
+}
+
+/**
+ * Drives every fault contract of a session on a device: a second open batch, an encode after submit, an abort with a pending read, an aliased writable slot, and `destroy` with a read in flight.
+ *
+ * @remarks
+ * The run's first step is the dispatch every batch encodes, its `alias` slots are the refused range
+ * set, its buffer 0 is the source a raw copy reads after `destroy`, and its buffer 1 is the read
+ * target.
+ *
+ * @param core - The `@src/core` namespace
+ * @param device - The device, usually a `createDawnCounter` proxy
+ * @param run - The run whose program, buffers, slots, and first step the contracts use
+ * @param log - The live log of the device's calls
+ * @returns The code each contract raised and what the device did after `destroy`
+ */
+export async function readDawnFaults(
+	core: typeof WGSLCore,
+	device: GPUDevice,
+	run: DawnRun,
+	log: readonly string[],
+): Promise<DawnFaults> {
+	const session = core.createWGSLSession(device, run.options)
+	const buffers = createDawnBuffers(core, device, run.buffers)
+	const statement = await session.prepare(run.program)
+	const binding = statement.bind(buildDawnBindings(run.slots, buffers))
+	const [step] = run.batches.flatMap((batch) => batch.steps)
+	if (step === undefined) throw new Error('The fault run declares no step.')
+	const source = readDawnBuffer(buffers, 0)
+	const target = readDawnBuffer(buffers, 1)
+	const first = session.batch()
+	const second = readDawnCode(core, () => session.batch())
+	first.encode(binding, step.values, step.grid)
+	await first.execute()
+	const late = readDawnCode(core, () => first.encode(binding, step.values, step.grid))
+	const open = session.batch()
+	open.encode(binding, step.values, step.grid)
+	const pending = readDawnRejection(core, open.read(target, 0, 16))
+	open.abort()
+	const aborted = await pending
+	const discarded = await readDawnRejection(core, open.execute())
+	const alias = readDawnCode(core, () =>
+		statement.bind(buildDawnBindings(run.alias ?? {}, buffers)),
+	)
+	const reading = session.batch()
+	const inflight = reading.read(target, 0, 16)
+	reading.submit()
+	const ending = session.destroy()
+	const status = session.status
+	await ending
+	const flight = [...new Uint32Array(await inflight)]
+	const prepare = await readDawnRejection(core, session.prepare(run.program))
+	const batch = readDawnCode(core, () => session.batch())
+	const staging = device.createBuffer({
+		size: 16,
+		usage: core.WGSL_USAGE.read | core.WGSL_USAGE.destination,
+	})
+	const encoder = device.createCommandEncoder()
+	encoder.copyBufferToBuffer(source, 0, staging, 0, 16)
+	device.queue.submit([encoder.finish()])
+	await staging.mapAsync(core.WGSL_MAP.read)
+	const alive = [...new Uint32Array(staging.getMappedRange())]
+	staging.unmap()
+	staging.destroy()
+	for (const buffer of buffers) buffer.destroy()
+	return {
+		second,
+		late,
+		aborted,
+		discarded,
+		alias,
+		status,
+		flight,
+		prepare,
+		batch,
+		alive,
+		calls: [...log],
+	}
+}
+
+/** Lists the functions `installDawnScenarios` installs as page globals, each under its own name. */
+export const DAWN_PAGE_FUNCTIONS: ReadonlyArray<{
+	readonly name: string
+	toString(): string
+}> = Object.freeze([
+	createDawnCounter,
+	readDawnBuffer,
+	createDawnBuffers,
+	buildDawnBindings,
+	inferDawnFailure,
+	readDawnCode,
+	readDawnRejection,
+	executeDawnBatches,
+	executeDawnProgram,
+	readDawnFaults,
+])
+
+/**
+ * Renders the script that installs each of `DAWN_PAGE_FUNCTIONS` as a global of its own name.
+ *
+ * @returns The script text
+ */
+export function renderDawnScenarios(): string {
+	return DAWN_PAGE_FUNCTIONS.map(
+		(install) => `globalThis[${JSON.stringify(install.name)}] = ${install.toString()};`,
+	).join('\n')
+}
+
+/**
+ * Installs the Dawn scenario functions on a page `createDawnHost` prepared.
+ *
+ * @param page - The page that receives the globals
+ */
+export async function installDawnScenarios(page: Page): Promise<void> {
+	await page.addScriptTag({ content: renderDawnScenarios() })
+}
+
+/**
+ * Executes a run on a fresh device the page requests, through a counting proxy.
+ *
+ * @param page - A page `installDawnScenarios` prepared
+ * @param run - The run to execute
+ * @param features - The features the device requires. Default: none
+ * @returns The run's result
+ */
+export async function evaluateDawnProgram(
+	page: Page,
+	run: DawnRun,
+	features: readonly GPUFeatureName[] = [],
+): Promise<DawnRunResult> {
+	return page.evaluate(
+		async ({ names, required, text }) => {
+			const adapter = await navigator.gpu.requestAdapter()
+			if (adapter === null) throw new Error('navigator.gpu.requestAdapter() resolved null.')
+			const device = await adapter.requestDevice({ requiredFeatures: [...required] })
+			const core: typeof WGSLCore = Reflect.get(globalThis, names.core)
+			const count: typeof createDawnCounter = Reflect.get(globalThis, names.count)
+			const scenario: typeof executeDawnProgram = Reflect.get(globalThis, names.scenario)
+			const input: DawnRun = JSON.parse(text)
+			const log: string[] = []
+			const result = await scenario(core, count(device, log, ''), input, log)
+			device.destroy()
+			return result
+		},
+		{
+			names: {
+				core: DAWN_CORE,
+				count: createDawnCounter.name,
+				scenario: executeDawnProgram.name,
+			},
+			required: features,
+			text: JSON.stringify(run),
+		},
+	)
+}
+
+/**
+ * Drives the fault contracts of a run on a fresh device the page requests, through a counting proxy.
+ *
+ * @param page - A page `installDawnScenarios` prepared
+ * @param run - The run `readDawnFaults` reads
+ * @returns The fault codes and what the device did after `destroy`
+ */
+export async function evaluateDawnFaults(page: Page, run: DawnRun): Promise<DawnFaults> {
+	return page.evaluate(
+		async ({ names, text }) => {
+			const adapter = await navigator.gpu.requestAdapter()
+			if (adapter === null) throw new Error('navigator.gpu.requestAdapter() resolved null.')
+			const device = await adapter.requestDevice()
+			const core: typeof WGSLCore = Reflect.get(globalThis, names.core)
+			const count: typeof createDawnCounter = Reflect.get(globalThis, names.count)
+			const scenario: typeof readDawnFaults = Reflect.get(globalThis, names.scenario)
+			const input: DawnRun = JSON.parse(text)
+			const log: string[] = []
+			const result = await scenario(core, count(device, log, ''), input, log)
+			device.destroy()
+			return result
+		},
+		{
+			names: { core: DAWN_CORE, count: createDawnCounter.name, scenario: readDawnFaults.name },
+			text: JSON.stringify(run),
+		},
+	)
+}
+
+/**
+ * Creates a run that dispatches a single-slot primitive program once over 64 seeded words and reads them back.
+ *
+ * @param program - The program, whose one slot is `values`
+ * @param words - The words the slot starts with
+ * @param grid - The dispatch's workgroup counts
+ * @param count - The `shape.count` value
+ * @returns The run; its one read is the slot's first `words.length` words, at least 6
+ */
+export function createDawnPrimitiveRun(
+	program: WGSLCore.WGSLProgram,
+	words: readonly number[],
+	grid: WGSLCore.WGSLGrid,
+	count: number,
+): DawnRun {
+	return {
+		program,
+		buffers: [{ size: 256, words }],
+		slots: { values: { buffer: 0, offset: 0, size: 256 } },
+		batches: [
+			{
+				steps: [{ values: { count }, grid }],
+				reads: [{ buffer: 0, offset: 0, count: Math.max(6, words.length) }],
+			},
+		],
+	}
+}
+
+/** Holds the `WGSL_PLACE` run: a `[3, 2, 1]` grid of one-invocation workgroups writes places 0 to 5 as 1 to 6. */
+export const DAWN_PLACE_RUN: DawnRun = createDawnPrimitiveRun(WGSL_PLACE_PROGRAM, [], [3, 2, 1], 6)
+
+/** Holds the `WGSL_SUM` run over `WGSL_SUM_VALUES`. */
+export const DAWN_SUM_RUN: DawnRun = createDawnPrimitiveRun(
+	WGSL_SUM_PROGRAM,
+	computeWGSLWords(WGSL_SUM_VALUES),
+	[1, 1, 1],
+	64,
+)
+
+/** Holds the `WGSL_PEAK` run over the first 64 of `WGSL_PEAK_VALUES`. */
+export const DAWN_PEAK_RUN: DawnRun = createDawnPrimitiveRun(
+	WGSL_PEAK_PROGRAM,
+	computeWGSLWords(WGSL_PEAK_VALUES.slice(0, 64)),
+	[1, 1, 1],
+	64,
+)
+
+/** Holds the `WGSL_HALF` run over the half words of `WGSL_HALF_CASES`. */
+export const DAWN_HALF_RUN: DawnRun = createDawnPrimitiveRun(
+	WGSL_HALF_PROGRAM,
+	WGSL_HALF_CASES.map(([half]) => half),
+	[1, 1, 1],
+	WGSL_HALF_CASES.length,
+)
+
+/**
+ * Creates the diamond run: `WGSL_DIAMOND_PROGRAM` over `WGSL_DIAMOND_HALVES` with an extension switch.
+ *
+ * @param subgroups - If `true`, leaves `subgroups` on; if `false`, switches it off
+ * @returns The run; its one read is the 64 destination words
+ */
+export function createDawnDiamondRun(subgroups: boolean): DawnRun {
+	return {
+		program: WGSL_DIAMOND_PROGRAM,
+		options: { extensions: { subgroups } },
+		buffers: [
+			{ size: 256, words: WGSL_DIAMOND_HALVES },
+			{ size: 256, words: [] },
+		],
+		slots: {
+			source: { buffer: 0, offset: 0, size: 256 },
+			destination: { buffer: 1, offset: 0, size: 256 },
+		},
+		batches: [
+			{
+				steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+				reads: [{ buffer: 1, offset: 0, count: 64 }],
+			},
+		],
+	}
+}
+
+/**
+ * Creates the composed run: `WGSL_COMPOSED_PROGRAM` over `WGSL_PEAK_VALUES` in 2 workgroups with an extension switch.
+ *
+ * @param subgroups - If `true`, leaves `subgroups` on; if `false`, switches it off
+ * @returns The run; its one read is the 2 workgroup maxima
+ */
+export function createDawnComposedRun(subgroups: boolean): DawnRun {
+	return {
+		program: WGSL_COMPOSED_PROGRAM,
+		options: { extensions: { subgroups } },
+		buffers: [
+			{ size: 512, words: computeWGSLWords(WGSL_PEAK_VALUES) },
+			{ size: 256, words: [] },
+		],
+		slots: {
+			source: { buffer: 0, offset: 0, size: 512 },
+			destination: { buffer: 1, offset: 0, size: 256 },
+		},
+		batches: [
+			{
+				steps: [{ values: { count: 128 }, grid: [2, 1, 1] }],
+				reads: [{ buffer: 1, offset: 0, count: 2 }],
+			},
+		],
+	}
+}
+
+/**
+ * Creates an accumulating run of `WGSL_ADD_PROGRAM`: each batch's steps add their counts to word 0.
+ *
+ * @param batches - The counts of each batch's dispatches
+ * @param options - The session options
+ * @returns The run; every batch but the last reads nothing, and the last reads word 0
+ */
+export function createDawnAddRun(
+	batches: ReadonlyArray<readonly number[]>,
+	options: WGSLCore.WGSLSessionOptions,
+): DawnRun {
+	const last = batches.length - 1
+	return {
+		program: WGSL_ADD_PROGRAM,
+		options,
+		buffers: [{ size: 256, words: [0] }],
+		slots: { destination: { buffer: 0, offset: 0, size: 256 } },
+		batches: batches.map((counts, index): DawnBatch => ({
+			steps: counts.map((count): DawnStep => ({ values: { count }, grid: [1, 1, 1] })),
+			reads: index === last ? [{ buffer: 0, offset: 0, count: 1 }] : [],
+		})),
+	}
+}
+
+/** Holds the steady run: 1 warm dispatch, 100 warm dispatches in one batch, then a read batch; word 0 ends at 101. */
+export const DAWN_STEADY_RUN: DawnRun = createDawnAddRun(
+	[[1], Array.from({ length: 100 }, () => 1), []],
+	{},
+)
+
+/** Holds the flush run: 10 dispatches adding 1 to 10 through a 512-byte slab; word 0 ends at 55. */
+export const DAWN_FLUSH_RUN: DawnRun = createDawnAddRun(
+	[Array.from({ length: 10 }, (_, index) => index + 1)],
+	{ uniform: { size: 512 } },
+)
+
+/**
+ * Holds the long run: 300 dispatches adding 1 to 300 through a 32,768-byte slab; word 0 ends at 45150.
+ *
+ * @remarks
+ * At a 256-byte alignment the slab holds 128 dispatches, so the batch flushes twice and submits a
+ * third time.
+ */
+export const DAWN_LONG_RUN: DawnRun = createDawnAddRun(
+	[Array.from({ length: 300 }, (_, index) => index + 1)],
+	{ uniform: { size: 32_768 } },
+)
+
+/**
+ * Creates a write run: one batch of `WGSL_ADD_PROGRAM` dispatches whose `queue.writeBuffer` of word 0 is made while the batch is open.
+ *
+ * @param counts - The counts the batch's dispatches add to word 0
+ * @param after - The dispatches the batch encodes before the write
+ * @param words - The words the write puts at the start of the buffer
+ * @param size - The session's uniform size in bytes
+ * @returns The run; its one read is word 0
+ */
+export function createDawnWriteRun(
+	counts: readonly number[],
+	after: number,
+	words: readonly number[],
+	size: number,
+): DawnRun {
+	return {
+		program: WGSL_ADD_PROGRAM,
+		options: { uniform: { size } },
+		buffers: [{ size: 256, words: [0] }],
+		slots: { destination: { buffer: 0, offset: 0, size: 256 } },
+		batches: [
+			{
+				steps: counts.map((count): DawnStep => ({ values: { count }, grid: [1, 1, 1] })),
+				write: { buffer: 0, offset: 0, words, after },
+				reads: [{ buffer: 0, offset: 0, count: 1 }],
+			},
+		],
+	}
+}
+
+/**
+ * Holds the open-batch write run: the batch encodes a dispatch adding 5, the write puts 100 in word 0, and the submission follows.
+ *
+ * @remarks
+ * The queue runs the write before the submission, so the dispatch reads 100 and word 0 ends at 105.
+ */
+export const DAWN_WRITE_RUN: DawnRun = createDawnWriteRun([5], 1, [100], 65_536)
+
+/**
+ * Holds the flushed write run: a 512-byte slab submits the first 2 of 4 dispatches adding 1 when the third is encoded, then the write puts 100 in word 0.
+ *
+ * @remarks
+ * The queue runs the flushed dispatches, then the write, then the last 2 dispatches, so word 0 ends
+ * at 102.
+ */
+export const DAWN_REWRITE_RUN: DawnRun = createDawnWriteRun([1, 1, 1, 1], 3, [100], 512)
+
+/** Holds the pool run: 2 batches that each read 4 distinct 64-byte ranges of words 1 to 64. */
+export const DAWN_POOL_RUN: DawnRun = {
+	program: WGSL_ADD_PROGRAM,
+	buffers: [
+		{ size: 256, words: Array.from({ length: 64 }, (_, index) => index + 1) },
+		{ size: 256, words: [] },
+	],
+	slots: { destination: { buffer: 1, offset: 0, size: 256 } },
+	batches: [0, 1].map((): DawnBatch => ({
+		steps: [],
+		reads: [0, 64, 128, 192].map((offset) => ({ buffer: 0, offset, count: 16 })),
+	})),
+}
+
+/** Holds the broken run: `WGSL_BROKEN_PROGRAM`, which the compiler refuses before any batch. */
+export const DAWN_BROKEN_RUN: DawnRun = {
+	program: WGSL_BROKEN_PROGRAM,
+	buffers: [{ size: 256, words: [] }],
+	slots: { destination: { buffer: 0, offset: 0, size: 256 } },
+	batches: [],
+}
+
+/**
+ * Holds the fault run: `WGSL_COPY_PROGRAM` copies 41 from buffer 0 into buffer 1, and its alias binds
+ * both slots to buffer 0 over disjoint ranges.
+ */
+export const DAWN_FAULT_RUN: DawnRun = {
+	program: WGSL_COPY_PROGRAM,
+	buffers: [
+		{ size: 512, words: [41] },
+		{ size: 256, words: [] },
+	],
+	slots: {
+		source: { buffer: 0, offset: 0, size: 256 },
+		destination: { buffer: 1, offset: 0, size: 256 },
+	},
+	alias: {
+		source: { buffer: 0, offset: 0, size: 16 },
+		destination: { buffer: 0, offset: 256, size: 16 },
+	},
+	batches: [{ steps: [{ values: { count: 1 }, grid: [1, 1, 1] }], reads: [] }],
+}

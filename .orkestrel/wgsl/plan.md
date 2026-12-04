@@ -133,13 +133,13 @@ Tasks:
 
 1. Audit and freeze every execution interface in `src/core/types.ts` (`WGSLSessionInterface`, `WGSLStatementInterface`, `WGSLBatchInterface`, `WGSLBinding`, options, inputs, and result types) against `AGENTS.md`, `names.md`, `writing.md`, `patterns.md`, and `npx scaffold surface` first, then implement `src/core/WGSLStatement.ts`, `src/core/WGSLBatch.ts`, and `src/core/WGSLSession.ts` with each class implementing its `*Interface` in strict parity, and add `createWGSLSession` to `factories.ts`.
 2. Add `WGSL_PLACE`, `WGSL_SUM`, `WGSL_PEAK`, and `WGSL_HALF` to `constants.ts`, with infer's statements verbatim and the signatures recast onto the entry input struct.
-3. Write the state matrix `tests/fixtures/matrices/session.md`: states `open`, `batched`, `failed`, and `destroyed`, against `prepare`, `batch`, `encode`, `read`, `submit`, `execute`, `abort`, and `destroy`, run by `orkestrel-matrix` from `tests/tree.test.ts`.
+3. Write the state matrix `tests/fixtures/matrices/session.md`: states `open`, `batched`, `failed`, and `destroyed`, against `prepare`, `batch`, `encode`, `read`, `submit`, `execute`, `abort`, and `destroy`, run by `orkestrel-matrix` from `tests/src/core/integration.test.ts`.
 4. Write Node tests over a recorder `GPUDevice` and the Dawn suite under `tests/services/dawn/`.
 5. Write `tests/src/core/WGSLBatch.bench.ts`: `batch.encode` against a raw loop on the same statements, plus an identical-sides calibration pair.
 
 Dawn suite cases: a struct round trip; a diamond `WGSL_HALF` plus `WGSL_SUM` with `subgroups` off and on; a `COMPILE` error carrying line and column; 300 dispatches that cross at least 1 flush; each primitive compiled alone (4 cases); a destroyed session; aliased writable slots; `encode` after `submit`; a second open batch; `destroy` with reads in flight; a `writeBuffer` made while a batch is open.
 
-Files: `src/core/{WGSLStatement,WGSLBatch,WGSLSession,constants,factories,index}.ts`, `tests/src/core/*.test.ts`, `tests/src/core/WGSLBatch.bench.ts`, `tests/services/dawn/*.test.ts`, `tests/fixtures/matrices/session.md`, `tests/tree.test.ts`, `guides/wgsl.md`.
+Files: `src/core/{WGSLStatement,WGSLBatch,WGSLSession,constants,factories,index}.ts`, `tests/src/core/*.test.ts`, `tests/src/core/WGSLBatch.bench.ts`, `tests/services/dawn/*.test.ts`, `tests/fixtures/matrices/session.md`, `guides/wgsl.md`.
 
 Verification commands:
 
@@ -225,4 +225,5 @@ Exit gates:
 
 ## State
 
-- **2026-12-03:** the blind deep round closed with both reports archived under `research/`, and this folder holds the reconciled design. `M0`'s Dawn probes wait on decision owed 1, and `M1`'s `errors.ts` waits on decision owed 4; no code exists beyond the initial scaffold at `e545997`.
+- **2026-12-03:** the blind deep round closed with both reports archived under `research/`, and this folder holds the reconciled design; pre-`M0` decisions 1–5 are approved in `ledger.md`.
+- **2026-12-04:** `M0`, `M1`, and `M2` closed: quiet solo `test:bench` passed (`2/2`, `350.20 ns/dispatch` vs `307.20 ns` raw, `1.14x` ratio, `1.005` calibration), `prepublishOnly` exited `0`, and `scaffold surface` reported `0` collisions; awaiting `0.0.1` npm publish OTP and moving into `M3` rehearsal.

@@ -1,4 +1,5 @@
 import type { WGSL_ACCESSES, WGSL_ERROR_CODES, WGSL_EXTENSIONS, WGSL_SCALARS } from './constants.js'
+import type { WGSLError } from './errors.js'
 
 /**
  * Names the condition a `WGSLError` reports.
@@ -301,6 +302,20 @@ export interface WGSLProgramInput<S extends WGSLSlotMap, F extends WGSLFieldMap>
 export type WGSLSessionStatus = 'open' | 'failed' | 'destroyed'
 
 /**
+ * Names the lifecycle status of a batch.
+ *
+ * @remarks
+ * `open` records dispatches and reads, `submitted` has handed its commands to the queue, and
+ * `aborted` discarded its unsubmitted commands.
+ *
+ * @example
+ * ```ts
+ * const status: WGSLBatchStatus = 'submitted'
+ * ```
+ */
+export type WGSLBatchStatus = 'open' | 'submitted' | 'aborted'
+
+/**
  * Configures a session's extensions and its uniform slab.
  *
  * @remarks
@@ -360,6 +375,26 @@ export interface WGSLBinding<S extends WGSLSlotMap, F extends WGSLFieldMap> {
 }
 
 /**
+ * Holds one level of a statement's bind cache: the next level for each slot's buffer, offset, and size, and the binding a complete path reaches.
+ *
+ * @remarks
+ * Level `N` keys slot `N`'s range, so a path of one entry per slot ends at the node whose `binding`
+ * is set; every inner node's `binding` is `undefined`. The outer `WeakMap` lets a buffer's entries
+ * leave with the buffer.
+ *
+ * @example
+ * ```ts
+ * const node: WGSLBindingNode<typeof slots, { rows: 'u32' }> = { next: new WeakMap(), binding: undefined }
+ * ```
+ */
+export interface WGSLBindingNode<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+	/** Maps each slot buffer, then its byte offset, then its byte size, to the next level. */
+	readonly next: WeakMap<GPUBuffer, Map<number, Map<number, WGSLBindingNode<S, F>>>>
+	/** Holds the binding a complete path reaches, or `undefined` on an inner level. */
+	readonly binding: WGSLBinding<S, F> | undefined
+}
+
+/**
  * Runs one prepared program on its session's device.
  *
  * @example
@@ -383,6 +418,29 @@ export interface WGSLStatementInterface<S extends WGSLSlotMap, F extends WGSLFie
 		grid: WGSLGrid,
 		signal?: AbortSignal,
 	): Promise<void>
+}
+
+/**
+ * Configures a statement: its program, its compute pipeline, its storage bind-group layout, and its uniform bind group.
+ *
+ * @remarks
+ * `layout` is the `@group(0)` storage layout the pipeline was created with, and `uniform` is the
+ * session's `@group(1)` bind group over the slab for the program's struct size.
+ *
+ * @example
+ * ```ts
+ * const options: WGSLStatementOptions<typeof slots, { rows: 'u32' }> = { program, pipeline, layout, uniform }
+ * ```
+ */
+export interface WGSLStatementOptions<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+	/** Holds the prepared program. */
+	readonly program: WGSLProgram<S, F>
+	/** Holds the compute pipeline. */
+	readonly pipeline: GPUComputePipeline
+	/** Holds the storage bind-group layout of the pipeline's `@group(0)`. */
+	readonly layout: GPUBindGroupLayout
+	/** Holds the uniform bind group of the pipeline's `@group(1)`. */
+	readonly uniform: GPUBindGroup
 }
 
 /**
@@ -410,6 +468,52 @@ export interface WGSLBatchInterface {
 	execute(signal?: AbortSignal): Promise<void>
 	/** Discards the unsubmitted commands and rejects pending reads. */
 	abort(): void
+}
+
+/**
+ * Holds one read a batch recorded: the staging buffer its copy lands in, its byte count, and the caller's promise.
+ *
+ * @example
+ * ```ts
+ * const read: WGSLRead = [staging, 256, Promise.withResolvers<ArrayBuffer>()]
+ * ```
+ */
+export type WGSLRead = readonly [
+	staging: GPUBuffer,
+	size: number,
+	result: PromiseWithResolvers<ArrayBuffer>,
+]
+
+/**
+ * Configures a batch: the session's slab and the session hooks the batch reports its lifecycle to.
+ *
+ * @remarks
+ * `check` throws when the session can no longer run commands. `lease` hands out a staging buffer of
+ * at least `size` bytes and `restore` takes it back. `release` frees the session's open-batch slot
+ * when the batch is submitted or aborted. `fail` records a submitted batch's device failure as the
+ * session's terminal failure. `track` registers a settling promise that `destroy` waits for; the
+ * promise never rejects.
+ *
+ * @example
+ * ```ts
+ * const batch = new WGSLBatch(device, { slab, check, lease, restore, release, fail, track })
+ * ```
+ */
+export interface WGSLBatchOptions {
+	/** Holds the session's uniform slab. */
+	readonly slab: WGSLSlabInterface
+	/** Throws when the session is failed or destroyed. */
+	readonly check: () => void
+	/** Hands out an idle staging buffer of at least `size` bytes. */
+	readonly lease: (size: number) => GPUBuffer
+	/** Takes back a staging buffer `lease` handed out. */
+	readonly restore: (buffer: GPUBuffer) => void
+	/** Frees the session's open-batch slot. */
+	readonly release: (batch: WGSLBatchInterface) => void
+	/** Records a submitted batch's device failure as the session's terminal failure. */
+	readonly fail: (error: WGSLError) => void
+	/** Registers a promise that settles when the batch's device work and reads finish. */
+	readonly track: (work: Promise<unknown>) => void
 }
 
 /**

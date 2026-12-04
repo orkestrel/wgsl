@@ -1,0 +1,383 @@
+import type {
+	WGSLBatchInterface,
+	WGSLBatchOptions,
+	WGSLBatchStatus,
+	WGSLBinding,
+	WGSLFieldMap,
+	WGSLGrid,
+	WGSLRead,
+	WGSLSlabInterface,
+	WGSLSlotMap,
+	WGSLStruct,
+	WGSLValueMap,
+} from './types.js'
+import { errorToMessage, isNonNegativeInteger, isSafeInteger, preview } from '@orkestrel/contract'
+import { WGSL_MAP, WGSL_USAGE } from './constants.js'
+import { WGSLError } from './errors.js'
+
+/**
+ * Records one command encoder's worth of dispatches and buffer reads, then submits them together.
+ *
+ * @remarks
+ * The batch owns its command encoder and its compute pass, and keeps one pass open across
+ * consecutive `encode` calls, skipping a `setPipeline` or a `setBindGroup(0, ...)` that repeats the
+ * previous one. Each dispatch writes its uniform values to the session's slab and binds them through
+ * the 5-argument `setBindGroup(1, group, offsets, 0, 1)` overload. When the slab is full, the batch
+ * ends its pass, uploads the slab, submits, clears the slab, and opens a fresh encoder. The pass
+ * ends before each `read` copy. Every upload and submit sits between a synchronous push and pop of a
+ * `validation` and an `out-of-memory` error scope; a device error on a submitted command buffer
+ * moves the session to `failed` with code `VALIDATION`. `read` resolves after the submission to a
+ * caller-owned copy of the bytes. Thrown with code `VALIDATION` when a call other than `abort` or
+ * `execute` arrives after `submit` or `abort`; with code `ARGUMENT` for a malformed grid or read
+ * range; and with code `LIMIT` when a grid axis passes the device's
+ * `maxComputeWorkgroupsPerDimension`. Open a batch through `session.batch()`, which supplies the
+ * options.
+ *
+ * @example
+ * ```ts
+ * const batch = session.batch()
+ * batch.encode(binding, { count: 64 }, [1, 1, 1])
+ * const bytes = batch.read(buffer, 0, 256)
+ * await batch.execute()
+ * new Uint32Array(await bytes)[0] // the first word the dispatch wrote
+ * ```
+ */
+export class WGSLBatch implements WGSLBatchInterface {
+	readonly #device: GPUDevice
+	readonly #limit: number
+	readonly #options: WGSLBatchOptions
+	readonly #checkSession: () => void
+	readonly #slab: WGSLSlabInterface
+	readonly #offsets = new Uint32Array(1)
+	readonly #submissions: Array<Promise<WGSLError | undefined>> = []
+	readonly #reads: WGSLRead[] = []
+	readonly #result = Promise.withResolvers<WGSLError | undefined>()
+	#encoder: GPUCommandEncoder
+	#pass: GPUComputePassEncoder | undefined
+	#pipeline: GPUComputePipeline | undefined
+	#group: GPUBindGroup | undefined
+	#binding: unknown
+	#uniform: GPUBindGroup | undefined
+	#status: WGSLBatchStatus = 'open'
+
+	/**
+	 * Creates an open batch with a fresh command encoder.
+	 *
+	 * @param device - The device whose encoder records the commands and whose queue runs them
+	 * @param options - The session's slab and the session hooks
+	 */
+	constructor(device: GPUDevice, options: WGSLBatchOptions) {
+		this.#device = device
+		this.#limit = device.limits.maxComputeWorkgroupsPerDimension
+		this.#options = options
+		this.#checkSession = options.check
+		this.#slab = options.slab
+		this.#encoder = device.createCommandEncoder()
+	}
+
+	get submitted(): boolean {
+		return this.#status === 'submitted'
+	}
+
+	encode<S extends WGSLSlotMap, F extends WGSLFieldMap>(
+		binding: WGSLBinding<S, F>,
+		values: WGSLValueMap<F>,
+		grid: WGSLGrid,
+	): void {
+		this.#checkSession()
+		if (this.#status !== 'open') this.#check()
+		if (!Array.isArray(grid) || grid.length !== 3) this.#refuseGrid(grid)
+		const x = grid[0]
+		const y = grid[1]
+		const z = grid[2]
+		if (
+			typeof x !== 'number' ||
+			typeof y !== 'number' ||
+			typeof z !== 'number' ||
+			x < 1 ||
+			y < 1 ||
+			z < 1 ||
+			((x | 0) !== x && !Number.isSafeInteger(x)) ||
+			((y | 0) !== y && !Number.isSafeInteger(y)) ||
+			((z | 0) !== z && !Number.isSafeInteger(z))
+		) {
+			this.#refuseGrid(grid)
+		}
+		const limit = this.#limit
+		if (x > limit || y > limit || z > limit) {
+			throw new WGSLError(
+				`The grid [${x}, ${y}, ${z}] passes the device's ${limit} workgroups per axis; compute the grid with computeWGSLGrid or split the dispatch.`,
+				{ code: 'LIMIT', context: { grid: [x, y, z], limit } },
+			)
+		}
+		const { statement } = binding
+		const struct = statement.program.uniform.struct
+		const written = this.#slab.write(struct, values)
+		const offset = written === undefined ? this.#flushWrite(struct, values) : written
+		if (this.#binding === binding && this.#pass !== undefined && this.#uniform !== undefined) {
+			this.#offsets[0] = offset
+			this.#pass.setBindGroup(1, this.#uniform, this.#offsets, 0, 1)
+			this.#pass.dispatchWorkgroups(x, y, z)
+			return
+		}
+		const pass = this.#pass ?? this.#open()
+		if (this.#pipeline !== statement.pipeline) {
+			pass.setPipeline(statement.pipeline)
+			this.#pipeline = statement.pipeline
+		}
+		if (this.#group !== binding.group) {
+			pass.setBindGroup(0, binding.group)
+			this.#group = binding.group
+		}
+		this.#binding = binding
+		this.#uniform = statement.uniform
+		this.#offsets[0] = offset
+		pass.setBindGroup(1, statement.uniform, this.#offsets, 0, 1)
+		pass.dispatchWorkgroups(x, y, z)
+	}
+
+	read(buffer: GPUBuffer, offset: number, size: number): Promise<ArrayBuffer> {
+		this.#check()
+		if ((buffer.usage & WGSL_USAGE.source) === 0) {
+			throw new WGSLError(
+				`A read needs a buffer with the source usage (WGSL_USAGE.source), so the batch can copy it; its usage is ${buffer.usage}.`,
+				{ code: 'ARGUMENT', context: { usage: buffer.usage } },
+			)
+		}
+		if (!isNonNegativeInteger(offset) || !isSafeInteger(offset) || offset % 4 !== 0) {
+			throw new WGSLError(
+				`A read starts at ${preview(offset)}; a read offset must be a non-negative safe multiple of 4 bytes.`,
+				{ code: 'ARGUMENT', context: { offset } },
+			)
+		}
+		if (!isSafeInteger(size) || size < 4 || size % 4 !== 0) {
+			throw new WGSLError(
+				`A read spans ${preview(size)} bytes; a read size must be a safe multiple of 4 bytes, at least 4.`,
+				{ code: 'ARGUMENT', context: { size } },
+			)
+		}
+		if (offset + size > buffer.size) {
+			throw new WGSLError(
+				`A read ends at byte ${offset + size}, past its buffer's ${buffer.size} bytes; shorten the range.`,
+				{ code: 'ARGUMENT', context: { offset, size, length: buffer.size } },
+			)
+		}
+		this.#close()
+		const staging = this.#options.lease(size)
+		this.#encoder.copyBufferToBuffer(buffer, offset, staging, 0, size)
+		const result = Promise.withResolvers<ArrayBuffer>()
+		// Marks the rejection handled, so an aborted read nobody awaits raises no unhandled rejection; an awaiting caller still receives it.
+		result.promise.catch(() => undefined)
+		this.#reads.push([staging, size, result])
+		return result.promise
+	}
+
+	submit(): void {
+		this.#check()
+		this.#close()
+		this.#commit()
+		this.#status = 'submitted'
+		this.#options.release(this)
+		this.#result.resolve(this.#finish())
+		this.#options.track(this.#result.promise)
+	}
+
+	async execute(signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted === true) {
+			this.abort()
+			throw new WGSLError('The signal aborted the batch before it finished.', {
+				code: 'ABORT',
+				cause: signal.reason,
+			})
+		}
+		if (this.#status === 'open') this.submit()
+		const failure = signal === undefined ? await this.#result.promise : await this.#race(signal)
+		if (failure !== undefined) throw failure
+	}
+
+	abort(): void {
+		const error = new WGSLError('The batch was aborted, and its pending reads were rejected.', {
+			code: 'ABORT',
+		})
+		for (const [, , result] of this.#reads) result.reject(error)
+		if (this.#status !== 'open') return
+		this.#status = 'aborted'
+		this.#slab.clear()
+		for (const [staging] of this.#reads) this.#options.restore(staging)
+		this.#options.release(this)
+		this.#result.resolve(this.#discard(error))
+		this.#options.track(this.#result.promise)
+	}
+
+	// Throws when the session refuses commands or the batch has ended.
+	#check(): void {
+		this.#options.check()
+		if (this.#status !== 'open') {
+			throw new WGSLError(
+				`The batch is ${this.#status} and takes no more commands; open another with session.batch().`,
+				{ code: 'VALIDATION', context: { status: this.#status } },
+			)
+		}
+	}
+
+	// Throws an ARGUMENT error for a malformed dispatch grid.
+	#refuseGrid(grid: unknown): never {
+		throw new WGSLError(
+			`A dispatch grid must hold three positive safe integer workgroup counts, such as [4, 1, 1]; received ${preview(grid)}.`,
+			{ code: 'ARGUMENT', context: { grid } },
+		)
+	}
+
+	// Flushes the current batch and retries one slab write on the cleared slab.
+	#flushWrite<F extends WGSLFieldMap>(struct: WGSLStruct<F>, values: WGSLValueMap<F>): number {
+		this.#flush()
+		const retry = this.#slab.write(struct, values)
+		if (retry === undefined) {
+			throw new WGSLError(
+				`The struct ${preview(struct.name)} does not fit an empty slab of ${this.#slab.capacity} bytes; raise the session's uniform size.`,
+				{ code: 'LIMIT', context: { name: struct.name, size: struct.size } },
+			)
+		}
+		return retry
+	}
+
+	// Returns the open compute pass, beginning one when none is open.
+	#open(): GPUComputePassEncoder {
+		if (this.#pass !== undefined) return this.#pass
+		const pass = this.#encoder.beginComputePass()
+		this.#pass = pass
+		return pass
+	}
+
+	// Ends the open compute pass and forgets the pipeline, storage group, and uniform cache it set.
+	#close(): void {
+		this.#pass?.end()
+		this.#pass = undefined
+		this.#pipeline = undefined
+		this.#group = undefined
+		this.#binding = undefined
+		this.#uniform = undefined
+	}
+
+	// Submits the commands recorded so far and continues on a fresh encoder.
+	#flush(): void {
+		this.#close()
+		this.#commit()
+		this.#encoder = this.#device.createCommandEncoder()
+	}
+
+	// Uploads the slab and submits the encoder inside one synchronous pair of error scopes.
+	#commit(): void {
+		const device = this.#device
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+		this.#options.slab.upload()
+		device.queue.submit([this.#encoder.finish()])
+		const validation = device.popErrorScope()
+		const memory = device.popErrorScope()
+		this.#slab.clear()
+		this.#submissions.push(this.#scope(validation, memory))
+	}
+
+	// Maps one submission's popped error scopes to its device failure; it never rejects.
+	async #scope(
+		validation: Promise<GPUError | null>,
+		memory: Promise<GPUError | null>,
+	): Promise<WGSLError | undefined> {
+		try {
+			const [invalid, exhausted] = await Promise.all([validation, memory])
+			const error = invalid ?? exhausted
+			if (error === null) return undefined
+			const filter = invalid === null ? 'out-of-memory' : 'validation'
+			return new WGSLError(`The device refused a submitted batch (${filter}): ${error.message}`, {
+				code: 'VALIDATION',
+				context: { filter, message: error.message },
+			})
+		} catch (cause) {
+			return new WGSLError(
+				`The device stopped reporting a submitted batch's errors: ${errorToMessage(cause)}`,
+				{ code: 'HOST', cause },
+			)
+		}
+	}
+
+	// Waits for every submission, records the first device failure on the session, and returns it.
+	async #drain(): Promise<WGSLError | undefined> {
+		try {
+			const done = this.#device.queue.onSubmittedWorkDone()
+			const [errors] = await Promise.all([Promise.all(this.#submissions), done])
+			const failure = errors.find((error) => error !== undefined)
+			if (failure !== undefined) this.#options.fail(failure)
+			return failure
+		} catch (cause) {
+			const failure = new WGSLError(
+				`The device stopped before the batch finished: ${errorToMessage(cause)}`,
+				{ code: 'HOST', cause },
+			)
+			this.#options.fail(failure)
+			return failure
+		}
+	}
+
+	// Settles a submitted batch: on success maps every read, and on failure rejects them.
+	async #finish(): Promise<WGSLError | undefined> {
+		const failure = await this.#drain()
+		if (failure === undefined) {
+			await Promise.all(this.#reads.map((read) => this.#map(read)))
+			return undefined
+		}
+		for (const [staging, , result] of this.#reads) {
+			result.reject(failure)
+			this.#options.restore(staging)
+		}
+		return failure
+	}
+
+	// Settles an aborted batch after its earlier flushes finish, preferring their device failure.
+	async #discard(error: WGSLError): Promise<WGSLError> {
+		const failure = await this.#drain()
+		return failure ?? error
+	}
+
+	// Maps one staging buffer, resolves its read to a copy of the bytes, and returns the buffer to the pool.
+	async #map(read: WGSLRead): Promise<void> {
+		const [staging, size, result] = read
+		try {
+			await staging.mapAsync(WGSL_MAP.read, 0, size)
+			result.resolve(staging.getMappedRange(0, size).slice(0))
+			staging.unmap()
+		} catch (cause) {
+			const error = new WGSLError(`The device could not map a read: ${errorToMessage(cause)}`, {
+				code: 'HOST',
+				cause,
+			})
+			result.reject(error)
+		} finally {
+			this.#options.restore(staging)
+		}
+	}
+
+	// Waits for the batch's settlement or the signal's abort, whichever comes first.
+	async #race(signal: AbortSignal): Promise<WGSLError | undefined> {
+		const cleanup = new AbortController()
+		const aborted = new Promise<WGSLError>((resolve) => {
+			signal.addEventListener(
+				'abort',
+				() => {
+					this.abort()
+					const error = new WGSLError('The signal aborted the batch while it ran.', {
+						code: 'ABORT',
+						cause: signal.reason,
+					})
+					resolve(error)
+				},
+				{ once: true, signal: cleanup.signal },
+			)
+		})
+		try {
+			return await Promise.race([this.#result.promise, aborted])
+		} finally {
+			cleanup.abort()
+		}
+	}
+}

@@ -1,9 +1,39 @@
-import { requireValue } from '@orkestrel/test'
+import { renderWGSLProgram, WGSL_HALF, WGSL_PEAK, WGSL_PLACE, WGSL_SUM } from '@src/core'
+import { createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
+	computeWGSLFloats,
+	computeWGSLWords,
 	createWGSLCycle,
 	createWGSLRecorder,
+	createWGSLSessionFixture,
 	createWGSLStubBuffer,
+	observeWGSLSessionCase,
+	WGSL_SESSION_ARRANGEMENTS,
+	WGSL_SESSION_GUARDS,
+	WGSL_ADAPTER,
+	WGSL_ADD_PROGRAM,
+	WGSL_BROKEN_MARKER,
+	WGSL_BROKEN_PROGRAM,
+	WGSL_COMPOSED_PROGRAM,
+	WGSL_COPY_PROGRAM,
+	WGSL_DIAMOND_HALVES,
+	WGSL_DIAMOND_PROGRAM,
+	WGSL_EMPTY_PROGRAM,
+	WGSL_FILL_PROGRAM,
+	WGSL_HALF_CASES,
+	WGSL_HALF_PROGRAM,
+	WGSL_LIMITS,
+	WGSL_PAIR_PROGRAM,
+	WGSL_PEAK_PROGRAM,
+	WGSL_PEAK_VALUES,
+	WGSL_PLACE_PROGRAM,
+	WGSL_STORAGE_USAGE,
+	WGSL_SUM_PROGRAM,
+	WGSL_SUM_VALUES,
+	WGSL_TOTAL_FRAGMENT,
+	WGSLCounter,
+	WGSLCounterBuffer,
 	WGSL_BLOCK_WORDS,
 	WGSL_DIAMOND_BASE,
 	WGSL_DIAMOND_LEFT,
@@ -138,5 +168,321 @@ describe('WGSL_MIXED_WORDS', () => {
 	it('fills the rest of its 64-word slot with zeros', () => {
 		expect(WGSL_MIXED_WORDS).toHaveLength(64)
 		expect(WGSL_MIXED_WORDS.slice(4).every((word) => word === 0)).toBe(true)
+	})
+})
+
+describe('WGSL_LIMITS', () => {
+	it('reports a 256-byte uniform and storage offset alignment and is frozen', () => {
+		expect(WGSL_LIMITS.minUniformBufferOffsetAlignment).toBe(256)
+		expect(WGSL_LIMITS.minStorageBufferOffsetAlignment).toBe(256)
+		expect(WGSL_LIMITS.maxComputeWorkgroupsPerDimension).toBe(65_535)
+		expect(Object.isFrozen(WGSL_LIMITS)).toBe(true)
+		expect(Object.isFrozen(WGSL_ADAPTER)).toBe(true)
+	})
+})
+
+describe('WGSLCounter', () => {
+	it('counts each device, queue, encoder, and pass call by its qualified name', () => {
+		const counter = new WGSLCounter()
+		const { device } = counter
+		const encoder = device.createCommandEncoder()
+		const pass = encoder.beginComputePass()
+		pass.setPipeline(
+			device.createComputePipeline({
+				layout: 'auto',
+				compute: { module: device.createShaderModule({ code: '' }) },
+			}),
+		)
+		pass.dispatchWorkgroups(2, 3)
+		pass.end()
+		device.queue.submit([encoder.finish()])
+		expect(counter.count('createCommandEncoder')).toBe(1)
+		expect(counter.count('encoder.beginComputePass')).toBe(1)
+		expect(counter.count('pass.setPipeline')).toBe(1)
+		expect(counter.count('createComputePipeline')).toBe(1)
+		expect(counter.count('createShaderModule')).toBe(1)
+		expect(counter.count('pass.end')).toBe(1)
+		expect(counter.count('encoder.finish')).toBe(1)
+		expect(counter.count('queue.submit')).toBe(1)
+		expect(counter.dispatches.calls).toStrictEqual([[2, 3, 1]])
+	})
+
+	it('records a copy of the dynamic offsets setBindGroup reads', () => {
+		const counter = new WGSLCounter()
+		const pass = counter.device.createCommandEncoder().beginComputePass()
+		const group = counter.device.createBindGroup({ layout: { label: '' }, entries: [] })
+		const offsets = Uint32Array.from([0, 256, 512])
+		pass.setBindGroup(1, group, offsets, 1, 1)
+		offsets[1] = 7
+		pass.setBindGroup(0, group)
+		expect(counter.bindings.calls).toStrictEqual([
+			[1, group, [256]],
+			[0, group, []],
+		])
+		expect(counter.count('createBindGroup')).toBe(1)
+	})
+
+	it('reports the configured limits and features over WGSL_LIMITS', () => {
+		const { device } = new WGSLCounter({
+			limits: { maxStorageBufferBindingSize: 512 },
+			features: ['subgroups'],
+		})
+		expect(device.limits.maxStorageBufferBindingSize).toBe(512)
+		expect(device.limits.minUniformBufferOffsetAlignment).toBe(256)
+		expect(device.features.has('subgroups')).toBe(true)
+		expect(new WGSLCounter().device.features.size).toBe(0)
+	})
+
+	it('moves real bytes through writeBuffer and copyBufferToBuffer', () => {
+		const counter = new WGSLCounter()
+		const source = counter.buffer({ size: 16, usage: WGSL_STORAGE_USAGE })
+		const destination = counter.buffer({ size: 16, usage: WGSL_STORAGE_USAGE })
+		counter.device.queue.writeBuffer(source, 4, Uint32Array.from([7, 9]))
+		counter.device.createCommandEncoder().copyBufferToBuffer(source, 4, destination, 0, 8)
+		expect(Array.from(new Uint32Array(destination.bytes.buffer))).toStrictEqual([7, 9, 0, 0])
+		expect(counter.copies.calls).toStrictEqual([[source, 4, destination, 0, 8]])
+		expect(counter.buffers).toStrictEqual([source, destination])
+		expect(counter.count('createBuffer')).toBe(2)
+	})
+
+	it('puts a raised error in the innermost scope of its filter at the next submit', async () => {
+		const counter = new WGSLCounter()
+		const { device } = counter
+		counter.raise('validation', 'The command buffer is invalid.')
+		device.pushErrorScope('validation')
+		device.pushErrorScope('out-of-memory')
+		device.queue.submit([])
+		const memory = device.popErrorScope()
+		const validation = device.popErrorScope()
+		expect(await memory).toBeNull()
+		expect(await validation).toStrictEqual({ message: 'The command buffer is invalid.' })
+		device.pushErrorScope('validation')
+		device.queue.submit([])
+		expect(await device.popErrorScope()).toBeNull()
+		await expect(device.popErrorScope()).rejects.toThrow('no open error scope')
+	})
+
+	it('reports the shader rule whose marker the module code carries', async () => {
+		const counter = new WGSLCounter()
+		const message = {
+			type: 'error',
+			lineNum: 3,
+			linePos: 9,
+			length: 1,
+			offset: 0,
+			message: 'refused',
+		} as const
+		counter.shader('broken', { messages: [message], error: 'invalid module' })
+		counter.device.pushErrorScope('validation')
+		const module = counter.device.createShaderModule({ code: 'let broken = 1;' })
+		const popped = counter.device.popErrorScope()
+		expect((await module.getCompilationInfo()).messages).toStrictEqual([message])
+		expect(await popped).toStrictEqual({ message: 'invalid module' })
+		const clean = counter.device.createShaderModule({ code: 'fn main() {}' })
+		expect((await clean.getCompilationInfo()).messages).toStrictEqual([])
+		expect(counter.shaders.calls).toStrictEqual([['let broken = 1;'], ['fn main() {}']])
+	})
+
+	it('rejects only the next pipeline creation after refuse', async () => {
+		const counter = new WGSLCounter()
+		const descriptor: GPUComputePipelineDescriptor = {
+			layout: 'auto',
+			compute: { module: counter.device.createShaderModule({ code: '' }) },
+		}
+		counter.refuse('The pipeline is invalid.')
+		await expect(counter.device.createComputePipelineAsync(descriptor)).rejects.toThrow(
+			'The pipeline is invalid.',
+		)
+		await expect(counter.device.createComputePipelineAsync(descriptor)).resolves.toHaveProperty(
+			'label',
+		)
+	})
+
+	it('parks onSubmittedWorkDone between hold and release', async () => {
+		const counter = new WGSLCounter()
+		const settled = createRecorder<readonly []>()
+		counter.hold()
+		const done = counter.device.queue.onSubmittedWorkDone().then(settled.handler)
+		// No event marks a promise as still pending, so a yield shows it has not settled.
+		await waitForDelay()
+		expect(settled.count).toBe(0)
+		counter.release()
+		await done
+		expect(settled.count).toBe(1)
+		await expect(counter.device.queue.onSubmittedWorkDone()).resolves.toBeUndefined()
+	})
+
+	it('resolves device.lost with the info lose receives', async () => {
+		const counter = new WGSLCounter()
+		counter.lose({ reason: 'unknown', message: 'The adapter reset.' })
+		await expect(counter.device.lost).resolves.toStrictEqual({
+			reason: 'unknown',
+			message: 'The adapter reset.',
+		})
+	})
+
+	it('discards recorded calls on clear and keeps its buffers', () => {
+		const counter = new WGSLCounter()
+		counter.buffer({ size: 4, usage: WGSL_STORAGE_USAGE })
+		counter.clear()
+		expect(counter.calls.count).toBe(0)
+		expect(counter.buffers).toHaveLength(1)
+	})
+
+	it('records device.destroy apart from buffer.destroy', () => {
+		const counter = new WGSLCounter()
+		counter.buffer({ size: 4, usage: WGSL_STORAGE_USAGE }).destroy()
+		expect(counter.count('destroy')).toBe(0)
+		expect(counter.count('buffer.destroy')).toBe(1)
+		counter.device.destroy()
+		expect(counter.count('destroy')).toBe(1)
+	})
+})
+
+describe('WGSLCounterBuffer', () => {
+	it('maps on a later microtask and hands out a copy that unmap detaches', async () => {
+		const counter = new WGSLCounter()
+		const buffer = counter.buffer({ label: 'staging', size: 8, usage: WGSL_STORAGE_USAGE })
+		buffer.bytes.set([1, 2, 3, 4], 0)
+		const mapping = buffer.mapAsync(1)
+		expect(buffer.mapState).toBe('pending')
+		await mapping
+		expect(buffer.mapState).toBe('mapped')
+		const range = buffer.getMappedRange(0, 4)
+		expect(Array.from(new Uint8Array(range))).toStrictEqual([1, 2, 3, 4])
+		buffer.unmap()
+		expect(range.detached).toBe(true)
+		expect(buffer.mapState).toBe('unmapped')
+		expect(buffer.label).toBe('staging')
+	})
+
+	it('refuses getMappedRange on an unmapped buffer', () => {
+		const buffer = new WGSLCounter().buffer({ size: 8, usage: WGSL_STORAGE_USAGE })
+		expect(() => buffer.getMappedRange()).toThrow('needs a mapped buffer')
+	})
+
+	it('rejects a mapping the buffer was destroyed before', async () => {
+		const buffer = new WGSLCounter().buffer({ size: 8, usage: WGSL_STORAGE_USAGE })
+		const mapping = buffer.mapAsync(1)
+		buffer.destroy()
+		await expect(mapping).rejects.toThrow('destroyed before its mapping completed')
+		expect(buffer.destroyed).toBe(true)
+		await expect(buffer.mapAsync(1)).rejects.toThrow('refuses mapAsync')
+		expect(buffer).toBeInstanceOf(WGSLCounterBuffer)
+	})
+})
+
+describe('computeWGSLWords', () => {
+	it('encodes floats as their binary32 words and decodes them back', () => {
+		expect(computeWGSLWords([1, -0, 2 ** -149])).toStrictEqual([0x3f80_0000, 0x8000_0000, 1])
+		expect(computeWGSLFloats([0x3f80_0000, 0x8000_0000])).toStrictEqual([1, -0])
+		expect(Object.is(computeWGSLFloats([0x8000_0000])[0], -0)).toBe(true)
+	})
+})
+
+describe('WGSL_HALF_CASES', () => {
+	it('lists f32 bits that equal each finite half value decoded by its formula', () => {
+		const finite = WGSL_HALF_CASES.filter(([half]) => ((half >> 10) & 0x1f) !== 0x1f)
+		const decoded = finite.map(([half]) => {
+			const sign = half & 0x8000 ? -1 : 1
+			const exponent = (half >> 10) & 0x1f
+			const fraction = half & 0x3ff
+			return exponent === 0
+				? sign * fraction * 2 ** -24
+				: sign * (1 + fraction / 1024) * 2 ** (exponent - 15)
+		})
+		expect(computeWGSLWords(decoded)).toStrictEqual(finite.map(([, bits]) => bits))
+		expect(finite.length).toBeGreaterThan(8)
+	})
+
+	it('lists all-ones exponents with the half fraction shifted under the f32 exponent', () => {
+		const special = WGSL_HALF_CASES.filter(([half]) => ((half >> 10) & 0x1f) === 0x1f)
+		expect(special.map(([, bits]) => bits)).toStrictEqual(
+			special.map(
+				([half]) => (((half & 0x8000) << 16) | 0x7f80_0000 | ((half & 0x3ff) << 13)) >>> 0,
+			),
+		)
+		expect(special).toHaveLength(5)
+	})
+})
+
+describe('WGSL_SUM_VALUES', () => {
+	it('holds 1 to 64 and WGSL_PEAK_VALUES peaks at 17.5 and -4', () => {
+		expect(WGSL_SUM_VALUES.reduce((total, value) => total + value, 0)).toBe(2080)
+		expect(Math.max(...WGSL_PEAK_VALUES.slice(0, 64))).toBe(17.5)
+		expect(WGSL_PEAK_VALUES.indexOf(17.5)).toBe(41)
+		expect(Math.max(...WGSL_PEAK_VALUES.slice(64))).toBe(-4)
+		expect(WGSL_PEAK_VALUES).toHaveLength(128)
+	})
+
+	it('holds 64 halves in WGSL_DIAMOND_HALVES that cycle 0, 0.5, 1, and 1.5', () => {
+		expect(WGSL_DIAMOND_HALVES.slice(0, 4)).toStrictEqual([0x0000, 0x3800, 0x3c00, 0x3e00])
+		expect(WGSL_DIAMOND_HALVES).toHaveLength(64)
+	})
+})
+
+describe('WGSL_COPY_PROGRAM', () => {
+	it('declares the fixture programs with their slots in binding order', () => {
+		expect(Object.keys(WGSL_COPY_PROGRAM.slots)).toStrictEqual(['source', 'destination'])
+		expect(Object.keys(WGSL_FILL_PROGRAM.slots)).toStrictEqual(['destination'])
+		expect(Object.keys(WGSL_PAIR_PROGRAM.slots)).toStrictEqual(['first', 'second', 'destination'])
+		expect(Object.keys(WGSL_ADD_PROGRAM.slots)).toStrictEqual(['destination'])
+		expect(Object.keys(WGSL_EMPTY_PROGRAM.slots)).toStrictEqual([])
+		expect(WGSL_BROKEN_PROGRAM.entry.source).toContain(WGSL_BROKEN_MARKER)
+	})
+
+	it('links each primitive program to its one fragment', () => {
+		expect(WGSL_PLACE_PROGRAM.fragments).toStrictEqual([WGSL_PLACE])
+		expect(WGSL_SUM_PROGRAM.fragments).toStrictEqual([WGSL_SUM])
+		expect(WGSL_PEAK_PROGRAM.fragments).toStrictEqual([WGSL_PEAK])
+		expect(WGSL_HALF_PROGRAM.fragments).toStrictEqual([WGSL_HALF])
+		expect(Object.keys(WGSL_SUM_PROGRAM.slots)).toStrictEqual(['values'])
+	})
+
+	it('links the diamond program with WGSL_HALF once, before WGSL_TOTAL_FRAGMENT', () => {
+		expect(WGSL_DIAMOND_PROGRAM.fragments).toStrictEqual([WGSL_HALF, WGSL_SUM, WGSL_TOTAL_FRAGMENT])
+		const text = renderWGSLProgram(WGSL_DIAMOND_PROGRAM, { f16: false, subgroups: false })
+		expect(text.split('fn widen(bits: u32) -> f32 {')).toHaveLength(2)
+		expect(WGSL_COMPOSED_PROGRAM.fragments).toStrictEqual([WGSL_PEAK, WGSL_PLACE])
+		expect(requireValue(WGSL_COMPOSED_PROGRAM.fragments[0]).name).toBe('peak')
+	})
+})
+
+describe('WGSL_SESSION_GUARDS', () => {
+	it('pairs each device guard with each handle guard once', () => {
+		expect(WGSL_SESSION_GUARDS).toHaveLength(8)
+		expect(WGSL_SESSION_GUARDS).toContainEqual({ device: 'faulted', last: 'aborted' })
+		expect(WGSL_SESSION_GUARDS).toContainEqual({ device: 'sound', last: 'open' })
+	})
+})
+
+describe('WGSLSessionFixture', () => {
+	it('reports VALIDATION for an encode on the settled first batch and reads open', async () => {
+		const fixture = await createWGSLSessionFixture()
+		expect(await fixture.perform('encode', 'sound')).toBe('VALIDATION')
+		expect(fixture.read()).toBe('open')
+		expect(fixture.session.status).toBe('open')
+	})
+
+	it('reports the fault code once and the recorded failure by identity after it', async () => {
+		const fixture = await createWGSLSessionFixture()
+		expect(await fixture.perform('batch', 'sound')).toBe('accepted')
+		expect(fixture.read()).toBe('batched')
+		expect(await fixture.perform('execute', 'faulted')).toBe('VALIDATION')
+		expect(await fixture.perform('prepare', 'sound')).toBe('failure')
+		expect(await fixture.perform('execute', 'sound')).toBe('failure')
+		expect(fixture.read()).toBe('failed')
+	})
+})
+
+describe('observeWGSLSessionCase', () => {
+	it('pairs the arranged subject with the state and result the session reached', async () => {
+		const arrangement = requireValue(WGSL_SESSION_ARRANGEMENTS[0])
+		const observed = await observeWGSLSessionCase(arrangement, 'batch', 'sound')
+		expect(observed).toStrictEqual({
+			label: 'open with a settled batch, batch, sound device',
+			subject: { from: 'open', event: 'batch', device: 'sound', last: 'settled' },
+			observed: { to: 'batched', result: 'accepted' },
+		})
 	})
 })

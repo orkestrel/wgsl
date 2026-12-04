@@ -1,7 +1,17 @@
 import type { WGSLScalar, WGSLSlot, WGSLVariant } from '@src/core'
-import { createWGSLFragment, createWGSLProgram, createWGSLStruct } from '@src/core'
+import {
+	createWGSLFragment,
+	createWGSLProgram,
+	createWGSLSession,
+	createWGSLStruct,
+	WGSL_UNIFORM_SIZE,
+	WGSL_USAGE,
+	WGSLSession,
+} from '@src/core'
+import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
+	WGSLCounter,
 	createWGSLCycle,
 	WGSL_DIAMOND_BASE,
 	WGSL_DIAMOND_LEFT,
@@ -187,6 +197,38 @@ describe('createWGSLFragment', () => {
 			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
 	})
+})
+
+describe('createWGSLSession', () => {
+	it('returns an open session over the borrowed device with a default-sized uniform buffer', () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		const [uniform] = counter.buffers
+		expect(session).toBeInstanceOf(WGSLSession)
+		expect(session.device).toBe(counter.device)
+		expect(session.status).toBe('open')
+		expect(session.extensions).toStrictEqual({ f16: false, subgroups: false })
+		expect(requireValue(uniform).size).toBe(WGSL_UNIFORM_SIZE)
+		expect(requireValue(uniform).usage).toBe(WGSL_USAGE.uniform | WGSL_USAGE.destination)
+		expect(counter.count('destroy')).toBe(0)
+	})
+
+	it('sizes the uniform buffer from the uniform option', () => {
+		const counter = new WGSLCounter()
+		createWGSLSession(counter.device, { uniform: { size: 4 } })
+		expect(requireValue(counter.buffers[0]).size).toBe(4)
+	})
+
+	it.for([0, -4, 6, 1.5, Number.NaN, 2 ** 53])(
+		'refuses a uniform size of %s with ARGUMENT before creating a buffer',
+		(size) => {
+			const counter = new WGSLCounter()
+			expect(() => createWGSLSession(counter.device, { uniform: { size } })).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { size } }),
+			)
+			expect(counter.count('createBuffer')).toBe(0)
+		},
+	)
 })
 
 describe('createWGSLProgram', () => {

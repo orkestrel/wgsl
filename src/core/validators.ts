@@ -1,5 +1,5 @@
 import type { WGSLAccess, WGSLExtension, WGSLGrid, WGSLScalar } from './types.js'
-import { holds, isArray, isSafeInteger, isString } from '@orkestrel/contract'
+import { isArray, isSafeInteger, isString } from '@orkestrel/contract'
 import { WGSL_ACCESSES, WGSL_EXTENSIONS, WGSL_SCALARS } from './constants.js'
 
 /**
@@ -70,10 +70,11 @@ export function isWGSLExtension(value: unknown): value is WGSLExtension {
  * ```
  */
 export function isWGSLGrid(value: unknown): value is WGSLGrid {
-	return holds(
-		() =>
-			isArray(value) &&
-			value.length === 3 &&
-			[value[0], value[1], value[2]].every((axis) => isSafeInteger(axis) && axis >= 1),
-	)
+	if (!isArray(value) || value.length !== 3) return false
+	try {
+		const [x, y, z] = value
+		return isSafeInteger(x) && x >= 1 && isSafeInteger(y) && y >= 1 && isSafeInteger(z) && z >= 1
+	} catch {
+		return false
+	}
 }

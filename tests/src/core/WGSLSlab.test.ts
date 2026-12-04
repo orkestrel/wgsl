@@ -78,6 +78,17 @@ describe('WGSLSlab', () => {
 		expect(Array.from(new Uint32Array(data, start, 64))).toStrictEqual(WGSL_MIXED_WORDS)
 	})
 
+	it('preserves NaN values written through the float view', () => {
+		const { device, writes } = createWGSLRecorder()
+		const slab = new WGSLSlab(device, { buffer: BUFFER, capacity: 256 })
+		const single = createWGSLStruct('Signal', { scale: 'f32' })
+		expect(slab.write(single, { scale: Number.NaN })).toBe(0)
+		slab.upload()
+		const [, , data, start, size] = requireValue(writes.calls[0])
+		expect(size).toBe(4)
+		expect(Number.isNaN(new Float32Array(data, start, 1)[0])).toBe(true)
+	})
+
 	it('returns undefined when the next block does not fit and keeps its span', () => {
 		const slab = new WGSLSlab(createWGSLRecorder().device, { buffer: BUFFER, capacity: 512 })
 		expect(slab.write(MULTIPLY, WGSL_MULTIPLY_BLOCK.values)).toBe(0)

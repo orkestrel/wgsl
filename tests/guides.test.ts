@@ -34,6 +34,23 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'slab.write(shape, { rows: 32, epsilon: 1e-6 }) // 256 on a device whose alignment is 256',
 	'slab.upload()',
 	'slab.clear()',
+	'const session = createWGSLSession(device, { extensions: { f16: false } })',
+	"source: '\\tdestination[invocation.local_invocation_index] = shape.rows;',",
+	'const statement = await session.prepare(program)',
+	'const buffer = device.createBuffer({ size: 256, usage: WGSL_USAGE.storage | WGSL_USAGE.source })',
+	'const binding = statement.bind({ destination: { buffer } })',
+	'await statement.execute(binding, { rows: 64 }, [1, 1, 1])',
+	'batch.encode(binding, { rows: 32 }, [1, 1, 1])',
+	'batch.encode(binding, { rows: 16 }, [1, 1, 1])',
+	'const bytes = batch.read(buffer, 0, 256)',
+	'await session.destroy()',
+	'first.encode(binding, { rows: 64 }, [1, 1, 1])',
+	'first.submit()',
+	'const pending = second.read(buffer, 0, 256)',
+	'second.abort()',
+	"await pending.catch((error) => error.code) // 'ABORT'",
+	"'\\tdestination[index] = sum(invocation, widen(source[index]));',",
+	'uses: [WGSL_HALF, WGSL_SUM],',
 ])
 
 await new GuideCommand({
@@ -52,12 +69,16 @@ await new GuideCommand({
 		computeWGSLOffset,
 		createWGSLFragment,
 		createWGSLProgram,
+		createWGSLSession,
 		createWGSLStruct,
+		isWGSLError,
 		renderWGSLProgram,
+		WGSL_HALF,
+		WGSL_SUM,
 		WGSL_USAGE,
 		WGSLSlab,
 	} = await import('@src/core')
-	const { createWGSLRecorder } = await import('./setup.js')
+	const { createWGSLRecorder, WGSLCounter } = await import('./setup.js')
 	const { describe, expect, it } = await import('vitest')
 	const guideText = requireValue(files[GUIDE_SPEC], `Missing file: ${GUIDE_SPEC}`)
 	const rendered = requireValue(
@@ -66,6 +87,17 @@ await new GuideCommand({
 			.find((fence) => fence.language === 'wgsl' && fence.title === PROGRAM_TITLE),
 		`Missing wgsl fence under ${PROGRAM_TITLE}`,
 	)
+	// The fill program the session and batch fences prepare.
+	const fill = createWGSLProgram({
+		name: 'fill',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: '\tdestination[invocation.local_invocation_index] = shape.rows;',
+		},
+		slots: { destination: { access: 'read_write', element: 'u32' } },
+		uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+	})
 
 	it('lists at least one guide in the manifest', () => {
 		expect(report.input).toEqual([])
@@ -235,6 +267,101 @@ await new GuideCommand({
 			expect(size).toBe(264)
 			slab.clear()
 			expect(slab.used).toBe(0)
+		})
+
+		it('runs the session fence warm and resolves its read to a 256-byte copy', async () => {
+			const counter = new WGSLCounter()
+			const { device } = counter
+			const session = createWGSLSession(device, { extensions: { f16: false } })
+			const statement = await session.prepare(fill)
+			const buffer = device.createBuffer({
+				size: 256,
+				usage: WGSL_USAGE.storage | WGSL_USAGE.source,
+			})
+			const binding = statement.bind({ destination: { buffer } })
+			await statement.execute(binding, { rows: 64 }, [1, 1, 1])
+			counter.clear()
+			expect((await session.prepare(fill)).pipeline).toBe(statement.pipeline)
+			expect(statement.bind({ destination: { buffer } })).toBe(binding)
+			const batch = session.batch()
+			batch.encode(binding, { rows: 32 }, [1, 1, 1])
+			batch.encode(binding, { rows: 16 }, [1, 1, 1])
+			expect(counter.count('createBuffer')).toBe(0)
+			expect(counter.count('createBindGroup')).toBe(0)
+			expect(counter.count('createShaderModule')).toBe(0)
+			expect(counter.count('createComputePipelineAsync')).toBe(0)
+			expect(counter.dispatches.calls).toStrictEqual([
+				[1, 1, 1],
+				[1, 1, 1],
+			])
+			const bytes = batch.read(buffer, 0, 256)
+			await batch.execute()
+			expect((await bytes).byteLength).toBe(256)
+			expect(counter.copies.calls.map(([source, , , , size]) => [source, size])).toStrictEqual([
+				[buffer, 256],
+			])
+			await session.destroy()
+			expect(session.status).toBe('destroyed')
+		})
+
+		it('submits the first batch at once and rejects the aborted batch read with ABORT', async () => {
+			const counter = new WGSLCounter()
+			const { device } = counter
+			const session = createWGSLSession(device)
+			const statement = await session.prepare(fill)
+			const buffer = device.createBuffer({
+				size: 256,
+				usage: WGSL_USAGE.storage | WGSL_USAGE.source,
+			})
+			const binding = statement.bind({ destination: { buffer } })
+			const first = session.batch()
+			first.encode(binding, { rows: 64 }, [1, 1, 1])
+			first.submit()
+			expect(first.submitted).toBe(true)
+			expect(counter.count('queue.submit')).toBe(1)
+			const second = session.batch()
+			expect(() => session.batch()).toThrow(expect.objectContaining({ code: 'VALIDATION' }))
+			const pending = second.read(buffer, 0, 256)
+			second.abort()
+			const rejection: unknown = await pending.catch((error: unknown) => error)
+			expect(isWGSLError(rejection)).toBe(true)
+			expect(rejection).toMatchObject({ code: 'ABORT' })
+			await first.execute()
+			expect(second.submitted).toBe(false)
+			expect(counter.count('queue.submit')).toBe(1)
+		})
+
+		it('links WGSL_HALF and WGSL_SUM and renders the subgroups variant only when it is active', async () => {
+			const program = createWGSLProgram({
+				name: 'total',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet index = invocation.local_invocation_index;',
+						'\tdestination[index] = sum(invocation, widen(source[index]));',
+					].join('\n'),
+				},
+				slots: {
+					source: { access: 'read', element: 'u32' },
+					destination: { access: 'read_write', element: 'f32' },
+				},
+				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { count: 'u32' }) },
+				uses: [WGSL_HALF, WGSL_SUM],
+			})
+			expect(program.fragments).toStrictEqual([WGSL_HALF, WGSL_SUM])
+			const plain = renderWGSLProgram(program, { f16: false, subgroups: false })
+			expect(plain).toContain('\tdestination[index] = sum(invocation, widen(source[index]));')
+			expect(plain).toContain(WGSL_HALF.source)
+			expect(plain).toContain(WGSL_SUM.source)
+			expect(plain).not.toContain('enable ')
+			const active = renderWGSLProgram(program, { f16: false, subgroups: true })
+			expect(active.startsWith('enable subgroups;\n')).toBe(true)
+			expect(active).toContain(requireValue(WGSL_SUM.variant).source)
+			expect(active).toContain(WGSL_HALF.source)
+			const counter = new WGSLCounter({ features: ['subgroups'] })
+			await createWGSLSession(counter.device).prepare(program)
+			expect(counter.shaders.calls).toStrictEqual([[active]])
 		})
 	})
 })

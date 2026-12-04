@@ -6,10 +6,20 @@ import {
 	createWGSLProgram,
 	createWGSLStruct,
 	renderWGSLProgram,
+	WGSL_HALF,
+	WGSL_PEAK,
+	WGSL_PLACE,
+	WGSL_SUM,
 } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
+	WGSL_COMPOSED_PROGRAM,
+	WGSL_DIAMOND_PROGRAM,
+	WGSL_HALF_PROGRAM,
+	WGSL_PEAK_PROGRAM,
+	WGSL_PLACE_PROGRAM,
+	WGSL_SUM_PROGRAM,
 	createWGSLCycle,
 	WGSL_DIAMOND_BASE,
 	WGSL_DIAMOND_LEFT,
@@ -258,5 +268,40 @@ describe('renderWGSLProgram', () => {
 		const text = renderWGSLProgram(DIAMOND, { f16: true, subgroups: true })
 		expect(text).not.toContain('enable ')
 		expect(text).not.toContain('subgroup_size')
+	})
+
+	it('renders WGSL_SUM and WGSL_PEAK with their subgroups variants only when subgroups are active', () => {
+		const sum = renderWGSLProgram(WGSL_SUM_PROGRAM, { f16: true, subgroups: true })
+		const peak = renderWGSLProgram(WGSL_PEAK_PROGRAM, { f16: false, subgroups: false })
+		expect(sum.startsWith('enable subgroups;\n\n')).toBe(true)
+		expect(sum).toContain(requireValue(WGSL_SUM.variant).source)
+		expect(sum).toContain('\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,')
+		expect(peak).toContain(WGSL_PEAK.source)
+		expect(peak).not.toContain('subgroupMax')
+	})
+
+	it('renders WGSL_PLACE and WGSL_HALF with no directive under any extension set', () => {
+		const place = renderWGSLProgram(WGSL_PLACE_PROGRAM, { f16: true, subgroups: true })
+		const half = renderWGSLProgram(WGSL_HALF_PROGRAM, { f16: true, subgroups: true })
+		expect(place).not.toContain('enable ')
+		expect(place).toContain(WGSL_PLACE.source)
+		expect(half).not.toContain('enable ')
+		expect(half).toContain(WGSL_HALF.source)
+	})
+
+	it('renders WGSL_HALF once in a diamond that reaches it directly and through WGSL_SUM beside it', () => {
+		const text = renderWGSLProgram(WGSL_DIAMOND_PROGRAM, { f16: false, subgroups: true })
+		expect(text.split(WGSL_HALF.source)).toHaveLength(2)
+		expect(text.indexOf(WGSL_HALF.source)).toBeLessThan(text.indexOf('fn total('))
+		expect(text).toContain(requireValue(WGSL_SUM.variant).source)
+		expect(
+			renderWGSLProgram(WGSL_COMPOSED_PROGRAM, { f16: false, subgroups: false }).indexOf(
+				WGSL_PEAK.source,
+			),
+		).toBeLessThan(
+			renderWGSLProgram(WGSL_COMPOSED_PROGRAM, { f16: false, subgroups: false }).indexOf(
+				WGSL_PLACE.source,
+			),
+		)
 	})
 })

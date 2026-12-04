@@ -1,8 +1,38 @@
 import { requireValue } from '@orkestrel/test'
-import { renderWGSLProgram } from '@src/core'
+import * as core from '@src/core'
 import { createContext, runInContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
+import { WGSL_BROKEN_MARKER, WGSL_STORAGE_USAGE, WGSLCounter } from './setup.js'
 import {
+	buildDawnBindings,
+	createDawnAddRun,
+	createDawnBuffers,
+	createDawnComposedRun,
+	createDawnCounter,
+	createDawnDiamondRun,
+	createDawnPrimitiveRun,
+	createDawnWriteRun,
+	DAWN_BROKEN_RUN,
+	DAWN_FAULT_RUN,
+	DAWN_FLUSH_RUN,
+	DAWN_HALF_RUN,
+	DAWN_LONG_RUN,
+	DAWN_PAGE_FUNCTIONS,
+	DAWN_PEAK_RUN,
+	DAWN_PLACE_RUN,
+	DAWN_POOL_RUN,
+	DAWN_REWRITE_RUN,
+	DAWN_STEADY_RUN,
+	DAWN_SUM_RUN,
+	DAWN_WRITE_RUN,
+	executeDawnBatches,
+	executeDawnProgram,
+	inferDawnFailure,
+	readDawnBuffer,
+	readDawnCode,
+	readDawnFaults,
+	readDawnRejection,
+	renderDawnScenarios,
 	buildDawnCore,
 	createDawnAliasPlan,
 	createDawnEntryProgram,
@@ -58,7 +88,7 @@ describe('resolveDawnLaunch', () => {
 
 describe('createDawnEntryProgram', () => {
 	it('renders the S13 builtins and no subgroup builtin with subgroups off', () => {
-		const code = renderWGSLProgram(createDawnEntryProgram(), DAWN_ENTRY_EXTENSIONS.plain)
+		const code = core.renderWGSLProgram(createDawnEntryProgram(), DAWN_ENTRY_EXTENSIONS.plain)
 		expect(code).toContain('\t@builtin(local_invocation_index) local_invocation_index: u32,')
 		expect(code).toContain('\t@builtin(workgroup_id) workgroup_id: vec3u,')
 		expect(code).toContain('\t@builtin(num_workgroups) num_workgroups: vec3u,')
@@ -68,7 +98,7 @@ describe('createDawnEntryProgram', () => {
 	})
 
 	it('renders enable subgroups and both subgroup builtins with subgroups on', () => {
-		const code = renderWGSLProgram(createDawnEntryProgram(), DAWN_ENTRY_EXTENSIONS.subgroups)
+		const code = core.renderWGSLProgram(createDawnEntryProgram(), DAWN_ENTRY_EXTENSIONS.subgroups)
 		expect(code.startsWith('enable subgroups;\n')).toBe(true)
 		expect(code).toContain('\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,')
 		expect(code).toContain('\t@builtin(subgroup_size) subgroup_size: u32,')
@@ -80,7 +110,7 @@ describe('createDawnEntryProgram', () => {
 describe('createDawnRouteProgram', () => {
 	it('declares an 8-byte Shape uniform at group 1 and an f32 destination at group 0', () => {
 		const program = createDawnRouteProgram()
-		const code = renderWGSLProgram(program, DAWN_ENTRY_EXTENSIONS.plain)
+		const code = core.renderWGSLProgram(program, DAWN_ENTRY_EXTENSIONS.plain)
 		expect(program.uniform.struct.size).toBe(8)
 		expect(program.uniform.struct.offsets).toStrictEqual({ scale: 0, count: 4 })
 		expect(code).toContain(
@@ -182,6 +212,316 @@ describe('DawnSuite', () => {
 
 	it('resolves destroy before start without closing anything', async () => {
 		await expect(new DawnSuite().destroy()).resolves.toBeUndefined()
+	})
+})
+
+describe('createDawnCounter', () => {
+	it('logs device, queue, encoder, and pass calls under the names WGSLCounter counts', () => {
+		const counter = new WGSLCounter()
+		const log: string[] = []
+		const device = createDawnCounter(counter.device, log, '')
+		device.createBuffer({ size: 4, usage: WGSL_STORAGE_USAGE })
+		const encoder = device.createCommandEncoder()
+		const pass = encoder.beginComputePass()
+		pass.dispatchWorkgroups(1)
+		pass.end()
+		device.queue.submit([encoder.finish()])
+		expect(log).toStrictEqual([
+			'createBuffer',
+			'createCommandEncoder',
+			'encoder.beginComputePass',
+			'pass.dispatchWorkgroups',
+			'pass.end',
+			'encoder.finish',
+			'queue.submit',
+		])
+		expect(counter.calls.calls.map(([method]) => method)).toStrictEqual(log)
+	})
+
+	it('passes non-function members through unchanged', () => {
+		const counter = new WGSLCounter()
+		const device = createDawnCounter(counter.device, [], '')
+		expect(device.limits).toBe(counter.device.limits)
+		expect(device.lost).toBe(counter.device.lost)
+	})
+})
+
+describe('readDawnBuffer', () => {
+	it('returns the buffer at an index and throws past the end', () => {
+		const buffer = new WGSLCounter().buffer({ size: 4, usage: WGSL_STORAGE_USAGE })
+		expect(readDawnBuffer([buffer], 0)).toBe(buffer)
+		expect(() => readDawnBuffer([buffer], 1)).toThrow('names buffer 1 of 1')
+	})
+})
+
+describe('createDawnBuffers', () => {
+	it('creates storage buffers and writes each seed at its start', () => {
+		const counter = new WGSLCounter()
+		const buffers = createDawnBuffers(core, counter.device, [
+			{ size: 16, words: [5, 6] },
+			{ size: 8, words: [] },
+		])
+		const [first, second] = counter.buffers
+		expect(buffers).toStrictEqual([first, second])
+		expect(Array.from(new Uint32Array(requireValue(first).bytes.buffer))).toStrictEqual([
+			5, 6, 0, 0,
+		])
+		expect(requireValue(second).usage).toBe(WGSL_STORAGE_USAGE)
+	})
+})
+
+describe('buildDawnBindings', () => {
+	it('maps each slot to its buffer and range', () => {
+		const buffer = new WGSLCounter().buffer({ size: 512, usage: WGSL_STORAGE_USAGE })
+		expect(
+			buildDawnBindings({ values: { buffer: 0, offset: 256, size: 16 } }, [buffer]),
+		).toStrictEqual({
+			values: { buffer, offset: 256, size: 16 },
+		})
+	})
+})
+
+describe('inferDawnFailure', () => {
+	it('projects a WGSLError and marks any other value UNKNOWN', () => {
+		const error = new core.WGSLError('The batch was aborted.', {
+			code: 'ABORT',
+			context: { at: 1 },
+		})
+		expect(inferDawnFailure(core, error)).toStrictEqual({
+			code: 'ABORT',
+			message: 'The batch was aborted.',
+			context: { at: 1 },
+		})
+		expect(inferDawnFailure(core, new Error('lost'))).toStrictEqual({
+			code: 'UNKNOWN',
+			message: 'Error: lost',
+			context: undefined,
+		})
+	})
+})
+
+describe('readDawnCode', () => {
+	it('returns the thrown code, or undefined when the call returns', () => {
+		expect(readDawnCode(core, () => core.computeWGSLGrid(-1, 4))).toBe('ARGUMENT')
+		expect(readDawnCode(core, () => core.computeWGSLGrid(1, 4))).toBeUndefined()
+	})
+})
+
+describe('readDawnRejection', () => {
+	it('returns the rejection code, or undefined when the promise fulfills', async () => {
+		const error = new core.WGSLError('The session was destroyed.', { code: 'DESTROYED' })
+		await expect(readDawnRejection(core, Promise.reject(error))).resolves.toBe('DESTROYED')
+		await expect(readDawnRejection(core, Promise.resolve(1))).resolves.toBeUndefined()
+	})
+})
+
+describe('executeDawnBatches', () => {
+	it('reads each batch and slices the log to its own calls', async () => {
+		const counter = new WGSLCounter()
+		const log: string[] = []
+		const device = createDawnCounter(counter.device, log, '')
+		const session = core.createWGSLSession(device)
+		const buffers = createDawnBuffers(core, device, DAWN_POOL_RUN.buffers)
+		const statement = await session.prepare(DAWN_POOL_RUN.program)
+		const binding = statement.bind(buildDawnBindings(DAWN_POOL_RUN.slots, buffers))
+		const [first, second] = await executeDawnBatches(
+			session,
+			binding,
+			DAWN_POOL_RUN.batches,
+			buffers,
+			log,
+		)
+		expect(requireValue(first).reads).toStrictEqual(
+			[0, 16, 32, 48].map((start) => Array.from({ length: 16 }, (_, index) => start + index + 1)),
+		)
+		expect(requireValue(first).distinct).toBe(true)
+		expect(requireValue(first).calls.filter((call) => call === 'createBuffer')).toHaveLength(4)
+		expect(requireValue(second).calls.filter((call) => call === 'createBuffer')).toHaveLength(2)
+		expect(requireValue(second).reads).toStrictEqual(requireValue(first).reads)
+		await session.destroy()
+	})
+
+	it.for([
+		['an unflushed', DAWN_WRITE_RUN, ['queue.writeBuffer', 'queue.writeBuffer', 'queue.submit']],
+		[
+			'a flushed',
+			DAWN_REWRITE_RUN,
+			[
+				'queue.writeBuffer',
+				'queue.submit',
+				'queue.writeBuffer',
+				'queue.writeBuffer',
+				'queue.submit',
+			],
+		],
+	] as const)(
+		'writes the declared words while %s batch is open, before its last submission',
+		async ([, run, order]) => {
+			const counter = new WGSLCounter()
+			const log: string[] = []
+			const device = createDawnCounter(counter.device, log, '')
+			const session = core.createWGSLSession(device, run.options)
+			const buffers = createDawnBuffers(core, device, run.buffers)
+			const statement = await session.prepare(run.program)
+			const binding = statement.bind(buildDawnBindings(run.slots, buffers))
+			const [batch] = await executeDawnBatches(session, binding, run.batches, buffers, log)
+			const queue = requireValue(batch).calls.filter((call) =>
+				['queue.writeBuffer', 'queue.submit'].includes(call),
+			)
+			expect(queue).toStrictEqual(order)
+			// The counting device computes no dispatch, so word 0 holds the words the write put there.
+			expect(requireValue(batch).reads).toStrictEqual([[100]])
+			await session.destroy()
+		},
+	)
+})
+
+describe('executeDawnProgram', () => {
+	it('executes a run and destroys every buffer it created', async () => {
+		const counter = new WGSLCounter()
+		const log: string[] = []
+		const result = await executeDawnProgram(
+			core,
+			createDawnCounter(counter.device, log, ''),
+			DAWN_STEADY_RUN,
+			log,
+		)
+		expect(result.failure).toBeUndefined()
+		expect(result.error).toBeUndefined()
+		expect(result.batches).toHaveLength(3)
+		const steady = requireValue(result.batches[1]).calls
+		expect(steady.filter((call) => call === 'pass.dispatchWorkgroups')).toHaveLength(100)
+		expect(steady.filter((call) => call === 'pass.setPipeline')).toHaveLength(1)
+		expect(
+			steady.filter((call) => call.startsWith('create') && call !== 'createCommandEncoder'),
+		).toStrictEqual([])
+		expect(counter.buffers.every((buffer) => buffer.destroyed)).toBe(true)
+	})
+
+	it('returns a COMPILE failure with its line and column for a module the compiler refuses', async () => {
+		const counter = new WGSLCounter()
+		counter.shader(WGSL_BROKEN_MARKER, {
+			messages: [
+				{ type: 'error', lineNum: 17, linePos: 6, length: 1, offset: 0, message: 'refused' },
+			],
+		})
+		const result = await executeDawnProgram(core, counter.device, DAWN_BROKEN_RUN, [])
+		expect(result.failure).toStrictEqual({
+			code: 'COMPILE',
+			message: expect.stringContaining('line 17, column 6'),
+			context: { name: 'broken', line: 17, column: 6, message: 'refused' },
+		})
+		expect(result.batches).toStrictEqual([])
+	})
+
+	it.for([
+		['place', DAWN_PLACE_RUN],
+		['sum', DAWN_SUM_RUN],
+		['peak', DAWN_PEAK_RUN],
+		['half', DAWN_HALF_RUN],
+		['diamond', createDawnDiamondRun(false)],
+		['composed', createDawnComposedRun(true)],
+		['flush', DAWN_FLUSH_RUN],
+		['long', DAWN_LONG_RUN],
+		['write', DAWN_WRITE_RUN],
+		['rewrite', DAWN_REWRITE_RUN],
+	] as const)('executes the %s run on a fake device without a failure', async ([, run]) => {
+		const result = await executeDawnProgram(core, new WGSLCounter().device, run, [])
+		expect(result.failure).toBeUndefined()
+		expect(result.error).toBeUndefined()
+		expect(result.batches).toHaveLength(run.batches.length)
+	})
+})
+
+describe('createDawnPrimitiveRun', () => {
+	it('seeds one 256-byte values slot and reads at least 6 words', () => {
+		const run = createDawnPrimitiveRun(DAWN_PLACE_RUN.program, [1, 2], [2, 1, 1], 2)
+		expect(run.buffers).toStrictEqual([{ size: 256, words: [1, 2] }])
+		expect(run.slots).toStrictEqual({ values: { buffer: 0, offset: 0, size: 256 } })
+		expect(requireValue(run.batches[0]).reads).toStrictEqual([{ buffer: 0, offset: 0, count: 6 }])
+	})
+})
+
+describe('createDawnAddRun', () => {
+	it('reads word 0 in the last batch alone', () => {
+		const run = createDawnAddRun([[1, 2], []], { uniform: { size: 512 } })
+		expect(run.batches.map((batch) => batch.reads.length)).toStrictEqual([0, 1])
+		expect(requireValue(run.batches[0]).steps.map((step) => step.values)).toStrictEqual([
+			{ count: 1 },
+			{ count: 2 },
+		])
+		expect(run.options).toStrictEqual({ uniform: { size: 512 } })
+	})
+})
+
+describe('createDawnWriteRun', () => {
+	it('declares one batch whose write follows its first dispatches and whose read is word 0', () => {
+		const run = createDawnWriteRun([1, 2, 3], 2, [100], 512)
+		const batch = requireValue(run.batches[0])
+		expect(run.batches).toHaveLength(1)
+		expect(run.options).toStrictEqual({ uniform: { size: 512 } })
+		expect(batch.steps.map((step) => step.values)).toStrictEqual([
+			{ count: 1 },
+			{ count: 2 },
+			{ count: 3 },
+		])
+		expect(batch.write).toStrictEqual({ buffer: 0, offset: 0, words: [100], after: 2 })
+		expect(batch.reads).toStrictEqual([{ buffer: 0, offset: 0, count: 1 }])
+	})
+
+	it('declares 300 dispatches adding 1 to 300 through a 32,768-byte slab for the long run', () => {
+		const [batch] = DAWN_LONG_RUN.batches
+		expect(requireValue(batch).steps.map((step) => step.values['count'])).toStrictEqual(
+			Array.from({ length: 300 }, (_, index) => index + 1),
+		)
+		expect(DAWN_LONG_RUN.options).toStrictEqual({ uniform: { size: 32_768 } })
+	})
+})
+
+describe('createDawnDiamondRun', () => {
+	it('switches subgroups through the session option', () => {
+		expect(createDawnDiamondRun(true).options).toStrictEqual({ extensions: { subgroups: true } })
+		expect(createDawnComposedRun(false).options).toStrictEqual({ extensions: { subgroups: false } })
+	})
+})
+
+describe('readDawnFaults', () => {
+	it('reports each fault code and a live device after destroy', async () => {
+		const counter = new WGSLCounter()
+		const log: string[] = []
+		const faults = await readDawnFaults(
+			core,
+			createDawnCounter(counter.device, log, ''),
+			DAWN_FAULT_RUN,
+			log,
+		)
+		expect(faults).toStrictEqual({
+			second: 'VALIDATION',
+			late: 'VALIDATION',
+			aborted: 'ABORT',
+			discarded: 'ABORT',
+			alias: 'VALIDATION',
+			status: 'destroyed',
+			flight: [0, 0, 0, 0],
+			prepare: 'DESTROYED',
+			batch: 'DESTROYED',
+			alive: [41, 0, 0, 0],
+			calls: expect.any(Array),
+		})
+		expect(faults.calls).not.toContain('destroy')
+	})
+})
+
+describe('renderDawnScenarios', () => {
+	it('assigns each page function to a global of its own name', () => {
+		const script = renderDawnScenarios()
+		for (const install of DAWN_PAGE_FUNCTIONS) {
+			expect(script).toContain(`globalThis[${JSON.stringify(install.name)}] = `)
+		}
+		const context = createContext({})
+		runInContext(script, context)
+		expect(runInContext('typeof readDawnFaults', context)).toBe('function')
+		expect(runInContext('typeof createDawnCounter', context)).toBe('function')
 	})
 })
 

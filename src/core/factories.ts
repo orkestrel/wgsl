@@ -5,6 +5,8 @@ import type {
 	WGSLGrid,
 	WGSLProgram,
 	WGSLProgramInput,
+	WGSLSessionInterface,
+	WGSLSessionOptions,
 	WGSLSlotMap,
 	WGSLStruct,
 } from './types.js'
@@ -12,6 +14,7 @@ import { isNonEmptyString, isRecord, isString, preview } from '@orkestrel/contra
 import { WGSLError } from './errors.js'
 import { collectWGSLFragments } from './helpers.js'
 import { isWGSLAccess, isWGSLExtension, isWGSLGrid, isWGSLScalar } from './validators.js'
+import { WGSLSession } from './WGSLSession.js'
 
 /**
  * Creates a frozen uniform struct with its scalar layout and its rendered WGSL declaration.
@@ -206,4 +209,28 @@ export function createWGSLProgram(input: WGSLProgramInput<WGSLSlotMap, WGSLField
 		uniform: Object.freeze({ name: uniform.name, struct: uniform.struct }),
 		fragments: collectWGSLFragments(input.uses ?? []),
 	})
+}
+
+/**
+ * Creates an open session that prepares programs and runs batches on a borrowed device.
+ *
+ * @remarks
+ * The session never requests or destroys the device; its `destroy` releases only the buffers it
+ * created. Thrown with code `ARGUMENT` when `uniform.size` is not a positive safe multiple of 4.
+ *
+ * @param device - The device the session borrows
+ * @param options - The extensions to switch off and the uniform slab's byte size
+ * @returns The session
+ *
+ * @example
+ * ```ts
+ * const session = createWGSLSession(device, { extensions: { f16: false } })
+ * session.status // 'open'
+ * ```
+ */
+export function createWGSLSession(
+	device: GPUDevice,
+	options?: WGSLSessionOptions,
+): WGSLSessionInterface {
+	return new WGSLSession(device, options)
 }

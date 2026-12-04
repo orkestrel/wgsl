@@ -1,6 +1,6 @@
 # WGSL
 
-> Typed WGSL compute declarations, fragment linking, and a uniform slab for a borrowed `GPUDevice`.
+> Typed WGSL compute declarations, fragment linking, and prepared batch execution on a borrowed `GPUDevice`.
 
 `@orkestrel/wgsl` declares WGSL compute programs in TypeScript and links WGSL text an author wrote.
 `createWGSLStruct` lays out a uniform struct of `u32`, `i32`, and `f32` members and renders its
@@ -18,9 +18,12 @@ the compiler is the only WGSL parser. `src/core` reads no host global: the devic
 argument, and `WGSL_USAGE`, `WGSL_MAP`, and `WGSL_STAGE` mirror the WebGPU bit values the
 TypeScript library declares only as types. The source is [`src/core`](../src/core).
 
-The session, statement, and batch contracts in [`types.ts`](../src/core/types.ts) declare the
-prepared execution path. No class in version 0.0.1 implements `WGSLSessionInterface`,
-`WGSLStatementInterface`, or `WGSLBatchInterface`.
+`createWGSLSession` borrows a device and returns a `WGSLSession`. `prepare` compiles a program
+once per rendered text and returns a `WGSLStatement`, whose `bind` caches one storage bind group
+per set of slot ranges. `batch` opens the session's one `WGSLBatch`, which keeps a compute pass open between reads and
+flushes, flushes when the slab is full, copies `read` ranges into pooled staging buffers, and
+submits the remaining commands together. `WGSL_PLACE`, `WGSL_SUM`, `WGSL_PEAK`, and `WGSL_HALF` are
+fragments a program can use as written. The session never requests or destroys the device.
 
 ## Surface
 
@@ -30,52 +33,61 @@ Every table uses `Name | Kind | Signature | Summary`, in that order.
 
 The declarations every factory and class conforms to, from [`types.ts`](../src/core/types.ts).
 
-| Name                     | Kind      | Signature                                                       | Summary                                                                                           |
-| ------------------------ | --------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `WGSLErrorCode`          | type      | `(typeof WGSL_ERROR_CODES)[number]`                             | Names the condition a `WGSLError` reports.                                                        |
-| `WGSLErrorOptions`       | interface | `{ code, context?, cause? }`                                    | Configures one WGSL failure's condition, optional context, and optional cause.                    |
-| `WGSLScalar`             | type      | `(typeof WGSL_SCALARS)[number]`                                 | Names a scalar type a uniform struct member holds.                                                |
-| `WGSLAccess`             | type      | `(typeof WGSL_ACCESSES)[number]`                                | Names the access mode of a storage slot.                                                          |
-| `WGSLExtension`          | type      | `keyof typeof WGSL_EXTENSIONS`                                  | Names a WGSL extension a fragment variant can enable.                                             |
-| `WGSLGrid`               | type      | `readonly [x: number, y: number, z: number]`                    | Holds a count on each of the x, y, and z axes: a workgroup size or a dispatch's workgroup counts. |
-| `WGSLFieldMap`           | type      | `Readonly<Record<string, WGSLScalar>>`                          | Maps each uniform struct field name to its scalar type, in declaration order.                     |
-| `WGSLValueMap`           | type      | `{ readonly [K in keyof F]: number; }`                          | Maps each field of a uniform struct to the number one dispatch writes for it.                     |
-| `WGSLMember`             | interface | `{ name, element, word }`                                       | Describes one uniform struct member: its name, its scalar type, and its offset in 32-bit words.   |
-| `WGSLStruct`             | interface | `{ name, fields, size, offsets, members, source }`              | Describes a uniform struct: its fields, its byte layout, and its rendered WGSL declaration.       |
-| `WGSLVariant`            | interface | `{ extension, source }`                                         | Describes a fragment body that replaces the default body when its extension is active.            |
-| `WGSLFragment`           | interface | `{ name, source, uses, variant? }`                              | Describes a named piece of author-written WGSL text and the fragments it uses.                    |
-| `WGSLFragmentInput`      | interface | `{ name, source, uses?, variant? }`                             | Carries the input `createWGSLFragment` builds a fragment from.                                    |
-| `WGSLSlot`               | interface | `{ access, element }`                                           | Declares one storage slot of a program: its access mode and its array element type.               |
-| `WGSLSlotMap`            | type      | `Readonly<Record<string, WGSLSlot>>`                            | Maps each storage slot name of a program to its declaration, in binding order.                    |
-| `WGSLEntry`              | interface | `{ name, size, source }`                                        | Declares a program's compute entry point: its function name, its workgroup size, and its body.    |
-| `WGSLUniform`            | interface | `{ name, struct }`                                              | Declares a program's uniform: the variable name its text reads and the struct it holds.           |
-| `WGSLProgram`            | interface | `{ name, entry, slots, uniform, fragments }`                    | Describes one compute program: its entry point, its slots, its uniform, and its linked fragments. |
-| `WGSLProgramInput`       | interface | `{ name, entry, slots, uniform, uses? }`                        | Carries the input `createWGSLProgram` builds a program from.                                      |
-| `WGSLSessionStatus`      | type      | `'open' \| 'failed' \| 'destroyed'`                             | Names the lifecycle status of a session.                                                          |
-| `WGSLSessionOptions`     | interface | `{ extensions?, uniform? }`                                     | Configures a session's extensions and its uniform slab.                                           |
-| `WGSLSessionInterface`   | interface | `{ device, extensions, status, prepare(), batch(), destroy() }` | Prepares programs on a borrowed device and opens batches of dispatches.                           |
-| `WGSLBinding`            | interface | `{ statement, group }`                                          | Holds a statement's storage bind group for one set of slot buffers.                               |
-| `WGSLStatementInterface` | interface | `{ program, pipeline, uniform, bind(), execute() }`             | Runs one prepared program on its session's device.                                                |
-| `WGSLBatchInterface`     | interface | `{ submitted, encode(), read(), submit(), execute(), abort() }` | Records dispatches and buffer reads into one submission.                                          |
-| `WGSLSlabOptions`        | interface | `{ buffer, capacity }`                                          | Configures a uniform slab: the uniform buffer it uploads to and its byte capacity.                |
-| `WGSLSlabInterface`      | interface | `{ capacity, used, write(), upload(), clear() }`                | Packs each dispatch's uniform values at aligned offsets and uploads them in one write.            |
+| Name                     | Kind      | Signature                                                                                  | Summary                                                                                                                                        |
+| ------------------------ | --------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WGSLErrorCode`          | type      | `(typeof WGSL_ERROR_CODES)[number]`                                                        | Names the condition a `WGSLError` reports.                                                                                                     |
+| `WGSLErrorOptions`       | interface | `{ code, context?, cause? }`                                                               | Configures one WGSL failure's condition, optional context, and optional cause.                                                                 |
+| `WGSLScalar`             | type      | `(typeof WGSL_SCALARS)[number]`                                                            | Names a scalar type a uniform struct member holds.                                                                                             |
+| `WGSLAccess`             | type      | `(typeof WGSL_ACCESSES)[number]`                                                           | Names the access mode of a storage slot.                                                                                                       |
+| `WGSLExtension`          | type      | `keyof typeof WGSL_EXTENSIONS`                                                             | Names a WGSL extension a fragment variant can enable.                                                                                          |
+| `WGSLGrid`               | type      | `readonly [x: number, y: number, z: number]`                                               | Holds a count on each of the x, y, and z axes: a workgroup size or a dispatch's workgroup counts.                                              |
+| `WGSLFieldMap`           | type      | `Readonly<Record<string, WGSLScalar>>`                                                     | Maps each uniform struct field name to its scalar type, in declaration order.                                                                  |
+| `WGSLValueMap`           | type      | `{ readonly [K in keyof F]: number; }`                                                     | Maps each field of a uniform struct to the number one dispatch writes for it.                                                                  |
+| `WGSLMember`             | interface | `{ name, element, word }`                                                                  | Describes one uniform struct member: its name, its scalar type, and its offset in 32-bit words.                                                |
+| `WGSLStruct`             | interface | `{ name, fields, size, offsets, members, source }`                                         | Describes a uniform struct: its fields, its byte layout, and its rendered WGSL declaration.                                                    |
+| `WGSLVariant`            | interface | `{ extension, source }`                                                                    | Describes a fragment body that replaces the default body when its extension is active.                                                         |
+| `WGSLFragment`           | interface | `{ name, source, uses, variant? }`                                                         | Describes a named piece of author-written WGSL text and the fragments it uses.                                                                 |
+| `WGSLFragmentInput`      | interface | `{ name, source, uses?, variant? }`                                                        | Carries the input `createWGSLFragment` builds a fragment from.                                                                                 |
+| `WGSLSlot`               | interface | `{ access, element }`                                                                      | Declares one storage slot of a program: its access mode and its array element type.                                                            |
+| `WGSLSlotMap`            | type      | `Readonly<Record<string, WGSLSlot>>`                                                       | Maps each storage slot name of a program to its declaration, in binding order.                                                                 |
+| `WGSLEntry`              | interface | `{ name, size, source }`                                                                   | Declares a program's compute entry point: its function name, its workgroup size, and its body.                                                 |
+| `WGSLUniform`            | interface | `{ name, struct }`                                                                         | Declares a program's uniform: the variable name its text reads and the struct it holds.                                                        |
+| `WGSLProgram`            | interface | `{ name, entry, slots, uniform, fragments }`                                               | Describes one compute program: its entry point, its slots, its uniform, and its linked fragments.                                              |
+| `WGSLProgramInput`       | interface | `{ name, entry, slots, uniform, uses? }`                                                   | Carries the input `createWGSLProgram` builds a program from.                                                                                   |
+| `WGSLSessionStatus`      | type      | `'open' \| 'failed' \| 'destroyed'`                                                        | Names the lifecycle status of a session.                                                                                                       |
+| `WGSLBatchStatus`        | type      | `'open' \| 'submitted' \| 'aborted'`                                                       | Names the lifecycle status of a batch.                                                                                                         |
+| `WGSLSessionOptions`     | interface | `{ extensions?, uniform? }`                                                                | Configures a session's extensions and its uniform slab.                                                                                        |
+| `WGSLSessionInterface`   | interface | `{ device, extensions, status, prepare(), batch(), destroy() }`                            | Prepares programs on a borrowed device and opens batches of dispatches.                                                                        |
+| `WGSLBinding`            | interface | `{ statement, group }`                                                                     | Holds a statement's storage bind group for one set of slot buffers.                                                                            |
+| `WGSLBindingNode`        | interface | `{ next, binding }`                                                                        | Holds one level of a statement's bind cache: the next level for each slot's buffer, offset, and size, and the binding a complete path reaches. |
+| `WGSLStatementInterface` | interface | `{ program, pipeline, uniform, bind(), execute() }`                                        | Runs one prepared program on its session's device.                                                                                             |
+| `WGSLStatementOptions`   | interface | `{ program, pipeline, layout, uniform }`                                                   | Configures a statement: its program, its compute pipeline, its storage bind-group layout, and its uniform bind group.                          |
+| `WGSLBatchInterface`     | interface | `{ submitted, encode(), read(), submit(), execute(), abort() }`                            | Records dispatches and buffer reads into one submission.                                                                                       |
+| `WGSLRead`               | type      | `readonly [ staging: GPUBuffer, size: number, result: PromiseWithResolvers<ArrayBuffer> ]` | Holds one read a batch recorded: the staging buffer its copy lands in, its byte count, and the caller's promise.                               |
+| `WGSLBatchOptions`       | interface | `{ slab, check, lease, restore, release, fail, track }`                                    | Configures a batch: the session's slab and the session hooks the batch reports its lifecycle to.                                               |
+| `WGSLSlabOptions`        | interface | `{ buffer, capacity }`                                                                     | Configures a uniform slab: the uniform buffer it uploads to and its byte capacity.                                                             |
+| `WGSLSlabInterface`      | interface | `{ capacity, used, write(), upload(), clear() }`                                           | Packs each dispatch's uniform values at aligned offsets and uploads them in one write.                                                         |
 
 ### Constants
 
 The frozen code lists, extension map, WebGPU bit mirrors, and slab default, from
 [`constants.ts`](../src/core/constants.ts).
 
-| Name                | Kind  | Signature                                                                                                                                                                                   | Summary                                                                                      |
-| ------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `WGSL_ERROR_CODES`  | const | `readonly ["ARGUMENT", "COMPILE", "VALIDATION", "LIMIT", "HOST", "DESTROYED", "ABORT"]`                                                                                                     | Lists the condition codes a `WGSLError` carries.                                             |
-| `WGSL_ERROR_BRAND`  | const | `unique symbol`                                                                                                                                                                             | Keys the global brand a `WGSLError` carries, so another installed copy recognizes it.        |
-| `WGSL_SCALARS`      | const | `readonly ["u32", "i32", "f32"]`                                                                                                                                                            | Lists the scalar types a uniform struct member can hold.                                     |
-| `WGSL_ACCESSES`     | const | `readonly ["read", "read_write"]`                                                                                                                                                           | Lists the access modes a storage slot can declare.                                           |
-| `WGSL_EXTENSIONS`   | const | `Readonly<{ readonly f16: 'shader-f16'; readonly subgroups: 'subgroups'; }>`                                                                                                                | Maps each WGSL extension a fragment variant can enable to the device feature that admits it. |
-| `WGSL_USAGE`        | const | `Readonly<{ readonly read: 1; readonly write: 2; readonly source: 4; readonly destination: 8; readonly uniform: 64; readonly storage: 128; readonly indirect: 256; readonly query: 512; }>` | Mirrors the WebGPU `GPUBufferUsage` bit values under one-word members.                       |
-| `WGSL_MAP`          | const | `Readonly<{ readonly read: 1; readonly write: 2; }>`                                                                                                                                        | Mirrors the WebGPU `GPUMapMode` bit values under one-word members.                           |
-| `WGSL_STAGE`        | const | `Readonly<{ readonly compute: 4; }>`                                                                                                                                                        | Mirrors the WebGPU `GPUShaderStage` bit value of the compute stage.                          |
-| `WGSL_UNIFORM_SIZE` | const | `65536`                                                                                                                                                                                     | Holds the default byte capacity of a session's uniform slab.                                 |
+| Name                | Kind  | Signature                                                                                                                                                                                   | Summary                                                                                                    |
+| ------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `WGSL_ERROR_CODES`  | const | `readonly ["ARGUMENT", "COMPILE", "VALIDATION", "LIMIT", "HOST", "DESTROYED", "ABORT"]`                                                                                                     | Lists the condition codes a `WGSLError` carries.                                                           |
+| `WGSL_ERROR_BRAND`  | const | `unique symbol`                                                                                                                                                                             | Keys the global brand a `WGSLError` carries, so another installed copy recognizes it.                      |
+| `WGSL_SCALARS`      | const | `readonly ["u32", "i32", "f32"]`                                                                                                                                                            | Lists the scalar types a uniform struct member can hold.                                                   |
+| `WGSL_ACCESSES`     | const | `readonly ["read", "read_write"]`                                                                                                                                                           | Lists the access modes a storage slot can declare.                                                         |
+| `WGSL_EXTENSIONS`   | const | `Readonly<{ readonly f16: 'shader-f16'; readonly subgroups: 'subgroups'; }>`                                                                                                                | Maps each WGSL extension a fragment variant can enable to the device feature that admits it.               |
+| `WGSL_USAGE`        | const | `Readonly<{ readonly read: 1; readonly write: 2; readonly source: 4; readonly destination: 8; readonly uniform: 64; readonly storage: 128; readonly indirect: 256; readonly query: 512; }>` | Mirrors the WebGPU `GPUBufferUsage` bit values under one-word members.                                     |
+| `WGSL_MAP`          | const | `Readonly<{ readonly read: 1; readonly write: 2; }>`                                                                                                                                        | Mirrors the WebGPU `GPUMapMode` bit values under one-word members.                                         |
+| `WGSL_STAGE`        | const | `Readonly<{ readonly compute: 4; }>`                                                                                                                                                        | Mirrors the WebGPU `GPUShaderStage` bit value of the compute stage.                                        |
+| `WGSL_UNIFORM_SIZE` | const | `65536`                                                                                                                                                                                     | Holds the default byte capacity of a session's uniform slab.                                               |
+| `WGSL_PLACE`        | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that reads a workgroup's two-axis index from the entry input struct.                    |
+| `WGSL_SUM`          | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that sums one `f32` value from each invocation of a 64-invocation workgroup.            |
+| `WGSL_PEAK`         | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that finds the largest `f32` value across the invocations of a 64-invocation workgroup. |
+| `WGSL_HALF`         | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that widens the IEEE 754 half-precision bits in the low 16 bits of a `u32` to an `f32`. |
 
 ### Errors
 
@@ -117,6 +129,7 @@ The frozen-data factories, from [`factories.ts`](../src/core/factories.ts).
 | `createWGSLStruct`   | function | `<F extends WGSLFieldMap>(name: string, fields: F) => WGSLStruct<F>`                                  | Creates a frozen uniform struct with its scalar layout and its rendered WGSL declaration. |
 | `createWGSLFragment` | function | `(input: WGSLFragmentInput) => WGSLFragment`                                                          | Creates a frozen fragment from author-written WGSL text and the fragments it uses.        |
 | `createWGSLProgram`  | function | `<S extends WGSLSlotMap, F extends WGSLFieldMap>(input: WGSLProgramInput<S, F>) => WGSLProgram<S, F>` | Creates a frozen compute program and links every fragment its entry body reaches.         |
+| `createWGSLSession`  | function | `(device: GPUDevice, options?: WGSLSessionOptions) => WGSLSessionInterface`                           | Creates an open session that prepares programs and runs batches on a borrowed device.     |
 
 ### Classes
 
@@ -125,6 +138,17 @@ The uniform slab, from [`WGSLSlab.ts`](../src/core/WGSLSlab.ts).
 | Name       | Kind  | Signature                                                                | Summary                                                                                                                           |
 | ---------- | ----- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
 | `WGSLSlab` | class | `new (device: GPUDevice, options: WGSLSlabOptions) => WGSLSlabInterface` | Packs each dispatch's uniform values into one host buffer at the device's uniform offset alignment and uploads them in one write. |
+
+### Execution
+
+The session, its statements, and its batches, from [`WGSLSession.ts`](../src/core/WGSLSession.ts),
+[`WGSLStatement.ts`](../src/core/WGSLStatement.ts), and [`WGSLBatch.ts`](../src/core/WGSLBatch.ts).
+
+| Name            | Kind  | Signature                                                                                                                                                 | Summary                                                                                                   |
+| --------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `WGSLSession`   | class | `new (device: GPUDevice, options?: WGSLSessionOptions) => WGSLSessionInterface`                                                                           | Prepares programs as statements on a borrowed device and opens one batch of dispatches at a time.         |
+| `WGSLStatement` | class | `new <S extends WGSLSlotMap, F extends WGSLFieldMap>(session: WGSLSessionInterface, options: WGSLStatementOptions<S, F>) => WGSLStatementInterface<S, F>` | Runs one prepared program on its session's device and caches a storage bind group per set of slot ranges. |
+| `WGSLBatch`     | class | `new (device: GPUDevice, options: WGSLBatchOptions) => WGSLBatchInterface`                                                                                | Records one command encoder's worth of dispatches and buffer reads, then submits them together.           |
 
 ## Methods
 
@@ -185,6 +209,24 @@ helpers, and the slab raise these codes:
 - `VALIDATION` for a link the package refuses: two distinct fragments of one name, and a cycle,
   whose names in order sit in `context.cycle`.
 - `LIMIT` for a workgroup total past `limit * limit`.
+
+The session, its statements, and its batches add these codes:
+
+- `ARGUMENT` for a uniform size that is not a positive safe multiple of 4, a `bind` whose slot
+  names differ from the program's, a slot buffer without the `storage` usage, a storage offset off
+  the device's `minStorageBufferOffsetAlignment`, a range under 4 bytes, off a multiple of 4, or
+  past its buffer's end, a malformed dispatch grid, and a malformed `read` range.
+- `COMPILE` for a module the compiler refuses, with `line` and `column` in `context`. The session
+  caches the rejection for that text and stays `open`.
+- `VALIDATION` for a second `batch()` while one is open, a call other than `abort` or `execute` on
+  a submitted or aborted batch, a `read_write` slot that shares its `GPUBuffer` with another slot
+  even over disjoint ranges, and a device error on a submitted batch, which moves the session to
+  `failed`.
+- `LIMIT` for a workgroup size or a slot count past the device's limits, a range past
+  `maxStorageBufferBindingSize`, and a grid axis past `maxComputeWorkgroupsPerDimension`.
+- `HOST` for a lost device, which moves the session to `failed`.
+- `DESTROYED` for `prepare`, `batch`, `encode`, `read`, or `submit` after `destroy`.
+- `ABORT` for an aborted signal and for each pending read of an aborted batch.
 
 `isWGSLError` recognizes an error from another installed copy of this package through the
 `WGSL_ERROR_BRAND` symbol, and refuses a plain object that carries only the brand.
@@ -326,43 +368,104 @@ slab.upload()
 slab.clear()
 ```
 
-### Read the execution contracts
+### Run a program on a session
 
-The session, statement, and batch interfaces fix the call sequence a later class implements. The
-following function reads only those declared types.
+A session prepares each program once and binds each set of slot ranges once, so a warm dispatch
+creates no buffer, bind group, module, or pipeline. `statement.execute` runs one dispatch to
+completion; a batch records many, and `read` resolves to a copy of the bytes the caller owns.
 
 ```ts
-import type { WGSLProgram, WGSLSessionInterface } from '@orkestrel/wgsl'
+import { createWGSLProgram, createWGSLSession, createWGSLStruct, WGSL_USAGE } from '@orkestrel/wgsl'
 
-async function clearRows(
-	session: WGSLSessionInterface,
-	program: WGSLProgram<{ destination: { access: 'read_write'; element: 'f32' } }, { rows: 'u32' }>,
-	buffer: GPUBuffer,
-): Promise<ArrayBuffer> {
-	const statement = await session.prepare(program)
-	const binding = statement.bind({ destination: { buffer } })
-	await statement.execute(binding, { rows: 64 }, [1, 1, 1])
-	const batch = session.batch()
-	batch.encode(binding, { rows: 64 }, [1, 1, 1])
-	const bytes = batch.read(buffer, 0, 256)
-	batch.submit()
-	const second = session.batch()
-	second.encode(binding, { rows: 32 }, [1, 1, 1])
-	await second.execute()
-	session.batch().abort()
-	await session.destroy()
-	return bytes
-}
+const session = createWGSLSession(device, { extensions: { f16: false } })
+const program = createWGSLProgram({
+	name: 'fill',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: '\tdestination[invocation.local_invocation_index] = shape.rows;',
+	},
+	slots: { destination: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+})
+const statement = await session.prepare(program)
+const buffer = device.createBuffer({ size: 256, usage: WGSL_USAGE.storage | WGSL_USAGE.source })
+const binding = statement.bind({ destination: { buffer } })
+await statement.execute(binding, { rows: 64 }, [1, 1, 1])
+
+const batch = session.batch()
+batch.encode(binding, { rows: 32 }, [1, 1, 1])
+batch.encode(binding, { rows: 16 }, [1, 1, 1])
+const bytes = batch.read(buffer, 0, 256)
+await batch.execute()
+await bytes
+await session.destroy()
+```
+
+### Submit or abort a batch
+
+`submit` hands the commands to the queue and returns at once, and `execute` also waits for the
+device. `abort` discards the commands a batch has not submitted and rejects its pending reads with
+`ABORT`. A session holds one open batch at a time.
+
+```ts
+import { createWGSLSession } from '@orkestrel/wgsl'
+
+const session = createWGSLSession(device)
+const first = session.batch()
+first.encode(binding, { rows: 64 }, [1, 1, 1])
+first.submit()
+const second = session.batch()
+const pending = second.read(buffer, 0, 256)
+second.abort()
+await pending.catch((error) => error.code) // 'ABORT'
+```
+
+### Use the primitive fragments
+
+`WGSL_PLACE`, `WGSL_SUM`, `WGSL_PEAK`, and `WGSL_HALF` take the entry's `invocation` parameter or
+plain values, so a program lists them in `uses` and calls them by name. `WGSL_SUM` and `WGSL_PEAK`
+need a 64-invocation workgroup and carry a `subgroups` variant.
+
+```ts
+import { createWGSLProgram, createWGSLStruct, WGSL_HALF, WGSL_SUM } from '@orkestrel/wgsl'
+
+const program = createWGSLProgram({
+	name: 'total',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet index = invocation.local_invocation_index;',
+			'\tdestination[index] = sum(invocation, widen(source[index]));',
+		].join('\n'),
+	},
+	slots: {
+		source: { access: 'read', element: 'u32' },
+		destination: { access: 'read_write', element: 'f32' },
+	},
+	uniform: { name: 'shape', struct: createWGSLStruct('Shape', { count: 'u32' }) },
+	uses: [WGSL_HALF, WGSL_SUM],
+})
 ```
 
 ## Tests
 
-The Node suites prove the layout fixtures, the slab bytes, the linker, and the renderer:
+The Node suites prove the layout fixtures, the slab bytes, the linker, the renderer, and the
+session, statement, and batch over a counting device, and the `service:dawn` suites prove them on
+Chromium's WebGPU device:
 
 - [`tests/src/core`](../tests/src/core)
 - [`factories.test.ts`](../tests/src/core/factories.test.ts)
 - [`helpers.test.ts`](../tests/src/core/helpers.test.ts)
 - [`WGSLSlab.test.ts`](../tests/src/core/WGSLSlab.test.ts)
+- [`WGSLSession.test.ts`](../tests/src/core/WGSLSession.test.ts)
+- [`WGSLStatement.test.ts`](../tests/src/core/WGSLStatement.test.ts)
+- [`WGSLBatch.test.ts`](../tests/src/core/WGSLBatch.test.ts)
+- [`integration.test.ts`](../tests/src/core/integration.test.ts)
+- [`execution.test.ts`](../tests/services/dawn/execution.test.ts)
+- [`probes.test.ts`](../tests/services/dawn/probes.test.ts)
+- [`setupServices.test.ts`](../tests/setupServices.test.ts)
 - [`errors.test.ts`](../tests/src/core/errors.test.ts)
 - [`validators.test.ts`](../tests/src/core/validators.test.ts)
 - [`index.test.ts`](../tests/src/core/index.test.ts)

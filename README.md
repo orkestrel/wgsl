@@ -1,6 +1,6 @@
 # @orkestrel/wgsl
 
-> Typed WGSL compute declarations, fragment linking, and a uniform slab for a borrowed `GPUDevice`.
+> Typed WGSL compute declarations, fragment linking, and prepared batch execution on a borrowed `GPUDevice`.
 
 ## Development
 

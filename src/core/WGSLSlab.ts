@@ -8,7 +8,6 @@ import type {
 import { isSafeInteger, preview } from '@orkestrel/contract'
 import { WGSL_USAGE } from './constants.js'
 import { WGSLError } from './errors.js'
-import { computeWGSLOffset } from './helpers.js'
 
 /**
  * Packs each dispatch's uniform values into one host buffer at the device's uniform offset alignment and uploads them in one write.
@@ -18,9 +17,9 @@ import { computeWGSLOffset } from './helpers.js'
  * steps a struct's frozen `members` for each write. An `f32` member writes through the float view,
  * so `-0` and subnormals keep their binary32 patterns; a `u32` or `i32` member writes through the
  * unsigned view, so `-5` stores `0xFFFFFFFB`. Each write starts at the next multiple of the
- * device's `minUniformBufferOffsetAlignment`. A write checks every member's value before it writes
- * any, so a refused write leaves the buffer unchanged. `clear` zeroes the bytes the written values
- * spanned.
+ * device's `minUniformBufferOffsetAlignment`. A write that meets a missing value zeroes the span it
+ * started and throws, so the bytes past `used` stay zero. `clear` zeroes the bytes the written
+ * values spanned.
  * The constructor throws with code `ARGUMENT` when `capacity` is not a positive safe multiple of 4
  * or passes the buffer's size, when the buffer lacks the `uniform` or `destination` usage, and when
  * the device reports an alignment that is not a positive safe multiple of 4.
@@ -37,6 +36,7 @@ export class WGSLSlab implements WGSLSlabInterface {
 	readonly #buffer: GPUBuffer
 	readonly #capacity: number
 	readonly #alignment: number
+	readonly #mask: number
 	readonly #bytes: ArrayBuffer
 	readonly #words: Uint32Array
 	readonly #floats: Float32Array
@@ -82,6 +82,10 @@ export class WGSLSlab implements WGSLSlabInterface {
 		this.#buffer = buffer
 		this.#capacity = capacity
 		this.#alignment = alignment
+		this.#mask =
+			capacity <= 0x4000_0000 && alignment <= 0x4000_0000 && (alignment & (alignment - 1)) === 0
+				? alignment - 1
+				: -1
 		this.#bytes = new ArrayBuffer(capacity)
 		this.#words = new Uint32Array(this.#bytes)
 		this.#floats = new Float32Array(this.#bytes)
@@ -99,27 +103,49 @@ export class WGSLSlab implements WGSLSlabInterface {
 		struct: WGSLStruct<F>,
 		values: WGSLValueMap<F>,
 	): number | undefined {
-		if (struct.size > this.#capacity) {
-			throw new WGSLError(
-				`The struct ${preview(struct.name)} takes ${struct.size} bytes, more than the slab's ${this.#capacity}; raise the uniform size.`,
-				{ code: 'ARGUMENT', context: { name: struct.name, size: struct.size } },
-			)
+		const offset =
+			this.#mask >= 0
+				? (this.#used + this.#mask) & ~this.#mask
+				: this.#used % this.#alignment === 0
+					? this.#used
+					: this.#used + (this.#alignment - (this.#used % this.#alignment))
+		if (offset + struct.size > this.#capacity) {
+			if (struct.size > this.#capacity) {
+				throw new WGSLError(
+					`The struct ${preview(struct.name)} takes ${struct.size} bytes, more than the slab's ${this.#capacity}; raise the uniform size.`,
+					{ code: 'ARGUMENT', context: { name: struct.name, size: struct.size } },
+				)
+			}
+			return undefined
 		}
-		const offset = computeWGSLOffset(this.#used, this.#alignment)
-		if (offset + struct.size > this.#capacity) return undefined
 		const record: Readonly<Record<string, number>> = values
-		for (const member of struct.members) {
-			if (typeof record[member.name] !== 'number') {
+		const base = this.#mask >= 0 ? offset >>> 2 : offset / 4
+		const { members } = struct
+		const first = members[0]
+		if (members.length === 1 && first !== undefined) {
+			const value = record[first.name]
+			if (typeof value !== 'number') {
+				throw new WGSLError(
+					`The values for ${preview(struct.name)} carry no number for the field ${preview(first.name)}.`,
+					{ code: 'ARGUMENT', context: { name: struct.name, field: first.name } },
+				)
+			}
+			// `typeof value === 'number'` preserves `-0` and `NaN` when assigned through the float view.
+			if (first.element === 'f32') this.#floats[base + first.word] = value
+			else this.#words[base + first.word] = value
+			this.#used = offset + struct.size
+			return offset
+		}
+		for (const member of members) {
+			const value = record[member.name]
+			if (typeof value !== 'number') {
+				this.#words.fill(0, base, base + struct.size / 4)
 				throw new WGSLError(
 					`The values for ${preview(struct.name)} carry no number for the field ${preview(member.name)}.`,
 					{ code: 'ARGUMENT', context: { name: struct.name, field: member.name } },
 				)
 			}
-		}
-		const base = offset / 4
-		for (const member of struct.members) {
-			// The check above leaves a number for every member, and `Number` keeps `-0` and `NaN` as they are.
-			const value = Number(record[member.name])
+			// `typeof value === 'number'` preserves `-0` and `NaN` when assigned through the float view.
 			if (member.element === 'f32') this.#floats[base + member.word] = value
 			else this.#words[base + member.word] = value
 		}
