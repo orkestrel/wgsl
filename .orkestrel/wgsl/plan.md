@@ -100,10 +100,9 @@ Exit gates:
 
 Tasks:
 
-1. Write `src/core/constants.ts`: `WGSL_ERROR_CODES`, `WGSL_SCALARS`, `WGSL_ACCESSES`, `WGSL_EXTENSIONS`, `WGSL_USAGE`, `WGSL_MAP`, `WGSL_STAGE`, and `WGSL_UNIFORM_SIZE`.
-2. Write `src/core/types.ts` with the contracts in `research/architecture.md` § Proposed `src/core/types.ts`.
-3. Write `src/core/errors.ts` (`WGSLError`, `isWGSLError`), `src/core/validators.ts`, `src/core/helpers.ts` (`collectWGSLFragments`, `renderWGSLProgram`, `computeWGSLGrid`, `computeWGSLOffset`), and `src/core/factories.ts` (`createWGSLStruct`, `createWGSLFragment`, `createWGSLProgram`).
-4. Write `src/core/WGSLSlab.ts`, the dual-view uniform writer, tested in Node over a recorder `GPUDevice` that captures `queue.writeBuffer` bytes.
+1. Write `src/core/constants.ts` and `src/core/types.ts` first (`WGSL_ERROR_CODES`, `WGSL_SCALARS`, `WGSL_ACCESSES`, `WGSL_EXTENSIONS`, `WGSL_USAGE`, `WGSL_MAP`, `WGSL_STAGE`, `WGSL_UNIFORM_SIZE`, plus every `*Interface`, `*Options`, `*Input`, and `*Result` contract from `research/architecture.md`), and audit both against `AGENTS.md`, `names.md`, `writing.md`, `patterns.md`, `npm run check`, and `npx scaffold surface` before implementing classes or helpers.
+2. Write `src/core/errors.ts` (`WGSLError`, `isWGSLError`), `src/core/validators.ts`, `src/core/helpers.ts` (`collectWGSLFragments`, `renderWGSLProgram`, `computeWGSLGrid`, `computeWGSLOffset`), and `src/core/factories.ts` (`createWGSLStruct`, `createWGSLFragment`, `createWGSLProgram`).
+3. Write `src/core/WGSLSlab.ts` implementing `WGSLSlabInterface` in strict signature parity, tested in Node over a recorder `GPUDevice` that captures `queue.writeBuffer` bytes.
 5. Export every file from `src/core/index.ts` and replace the empty-barrel assertion at `tests/src/core/index.test.ts:6`.
 6. Write `guides/wgsl.md`, link it from `guides/README.md`, add `test:guides` to the `test` chain (and `test:setup` when a `tests/setup.test.ts` lands), and replace the placeholder description at `package.json:4`.
 
@@ -132,7 +131,7 @@ Exit gates:
 
 Tasks:
 
-1. Write `src/core/WGSLStatement.ts`, `src/core/WGSLBatch.ts`, and `src/core/WGSLSession.ts`, and add `createWGSLSession` to `factories.ts`.
+1. Audit and freeze every execution interface in `src/core/types.ts` (`WGSLSessionInterface`, `WGSLStatementInterface`, `WGSLBatchInterface`, `WGSLBinding`, options, inputs, and result types) against `AGENTS.md`, `names.md`, `writing.md`, `patterns.md`, and `npx scaffold surface` first, then implement `src/core/WGSLStatement.ts`, `src/core/WGSLBatch.ts`, and `src/core/WGSLSession.ts` with each class implementing its `*Interface` in strict parity, and add `createWGSLSession` to `factories.ts`.
 2. Add `WGSL_PLACE`, `WGSL_SUM`, `WGSL_PEAK`, and `WGSL_HALF` to `constants.ts`, with infer's statements verbatim and the signatures recast onto the entry input struct.
 3. Write the state matrix `tests/fixtures/matrices/session.md`: states `open`, `batched`, `failed`, and `destroyed`, against `prepare`, `batch`, `encode`, `read`, `submit`, `execute`, `abort`, and `destroy`, run by `orkestrel-matrix` from `tests/tree.test.ts`.
 4. Write Node tests over a recorder `GPUDevice` and the Dawn suite under `tests/services/dawn/`.
