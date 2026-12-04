@@ -62,11 +62,12 @@
 		"test:distribution": "vitest run --config vite.config.ts --no-cache --project distribution",
 		"test:guides": "node --experimental-strip-types tests/guides.test.ts",
 		"test:setup": "vitest run --config vite.config.ts --no-cache --project setup",
+		"test:service:dawn": "vitest run --config vite.config.ts --no-cache --project service:dawn",
 		"build": "npm run clean && npm run build:src",
 		"build:src": "npm run build:src:core",
 		"build:src:core": "vite build --config configs/src/vite.core.config.ts && npm run copy dist/src/core/index.d.ts dist/src/core/index.d.cts",
 		"prepack": "npm run build",
-		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release"
+		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release && npm run test:service:dawn"
 	},
 	"dependencies": {
 		"@orkestrel/contract": "^0.0.28"
