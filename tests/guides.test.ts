@@ -1,0 +1,240 @@
+// The consumer-side guides-parity entry runs `@orkestrel/guide` against this repository's own
+// `guides/README.md` manifest. The constants that follow are this package's own, as is the
+// executed section that closes the file.
+
+import { GuideCommand } from '@orkestrel/guide/server'
+import { readInventory } from '@orkestrel/test/server'
+import { createVitest } from 'vitest/node'
+
+/** Every fence language this package's guide uses. */
+const FENCE_LANGUAGES = Object.freeze(['ts', 'wgsl'])
+/** The fence language whose blocks count as worked examples. */
+const EXAMPLE_LANGUAGE = 'ts'
+/** The one guide this package sources. */
+const GUIDE_SPEC = 'guides/wgsl.md'
+/** Each import specifier this package's own guide resolves against. */
+const MODULES = Object.freeze({ '@orkestrel/wgsl': 'src/core', '@src/core': 'src/core' })
+/** The heading whose rendered-text fence the program transcription is compared with. */
+const PROGRAM_TITLE = 'Link fragments into a program'
+/** Lists the fence lines whose claims the executed cases assert, so a fence that drops one fails. */
+const FENCE_LINES: readonly string[] = Object.freeze([
+	"const shape = createWGSLStruct('Shape', { rows: 'u32', epsilon: 'f32', past: 'i32' })",
+	'shape.size // 12',
+	'shape.offsets // { rows: 0, epsilon: 4, past: 8 }',
+	"shape.source // 'struct Shape {\\n\\trows: u32,\\n\\tepsilon: f32,\\n\\tpast: i32,\\n}'",
+	"source: 'fn square(value: f32) -> f32 { return value * value; }',",
+	"'\\t\\tdestination[index] = square(source[index]);',",
+	'const text = renderWGSLProgram(program, { f16: false, subgroups: false })',
+	"source: 'fn total(value: f32) -> f32 { return subgroupAdd(value); }',",
+	'computeWGSLGrid(70_000, 65_535) // [65535, 2, 1]',
+	'computeWGSLOffset(36, 256) // 256',
+	'const slab = new WGSLSlab(device, { buffer, capacity: 65_536 })',
+	"const shape = createWGSLStruct('Shape', { rows: 'u32', epsilon: 'f32' })",
+	'slab.write(shape, { rows: 64, epsilon: 1e-6 }) // 0',
+	'slab.write(shape, { rows: 32, epsilon: 1e-6 }) // 256 on a device whose alignment is 256',
+	'slab.upload()',
+	'slab.clear()',
+])
+
+await new GuideCommand({
+	root: new URL('../', import.meta.url),
+	patterns: ['src/**/*.ts', 'tests/**/*.ts', 'guides/*.md', '*.md'],
+	modules: MODULES,
+	languages: FENCE_LANGUAGES,
+	language: EXAMPLE_LANGUAGE,
+	reader: readInventory,
+	runner: createVitest,
+}).execute(async ({ files, report, rows }) => {
+	const { computeSymbolKey, createGuide, findMissingSymbols } = await import('@orkestrel/guide')
+	const { requireValue } = await import('@orkestrel/test')
+	const {
+		computeWGSLGrid,
+		computeWGSLOffset,
+		createWGSLFragment,
+		createWGSLProgram,
+		createWGSLStruct,
+		renderWGSLProgram,
+		WGSL_USAGE,
+		WGSLSlab,
+	} = await import('@src/core')
+	const { createWGSLRecorder } = await import('./setup.js')
+	const { describe, expect, it } = await import('vitest')
+	const guideText = requireValue(files[GUIDE_SPEC], `Missing file: ${GUIDE_SPEC}`)
+	const rendered = requireValue(
+		createGuide(guideText)
+			.fences()
+			.find((fence) => fence.language === 'wgsl' && fence.title === PROGRAM_TITLE),
+		`Missing wgsl fence under ${PROGRAM_TITLE}`,
+	)
+
+	it('lists at least one guide in the manifest', () => {
+		expect(report.input).toEqual([])
+		expect(rows.length).toBeGreaterThan(0)
+		expect(rows.map((row) => row.entry.spec)).toContain(GUIDE_SPEC)
+	})
+
+	it('opens the README with the guide tagline', () => {
+		expect(report.pitch).toEqual([])
+	})
+
+	describe.for(rows)('$entry.concept', ({ entry, guide, source }) => {
+		it('uses only listed fence languages', () => {
+			expect(report.fences.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('extracts a non-empty documented surface', () => {
+			expect(guide.surface().length).toBeGreaterThan(0)
+		})
+
+		it('carries a summary for every documented and declared symbol', () => {
+			expect(guide.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
+			expect(source.surface().filter((symbol) => symbol.summary === undefined)).toEqual([])
+		})
+
+		it('re-exports every direct declaration', () => {
+			expect(findMissingSymbols(source.exports(), source.surface())).toEqual([])
+		})
+
+		it('re-exports only direct declarations', () => {
+			expect(findMissingSymbols(source.surface(), source.exports())).toEqual([])
+		})
+
+		it('documents every barrel export', () => {
+			expect(findMissingSymbols(source.surface(), guide.surface())).toEqual([])
+		})
+
+		it('documents only barrel exports', () => {
+			expect(findMissingSymbols(guide.surface(), source.surface())).toEqual([])
+		})
+
+		it('exposes no hidden module-scope declarations', () => {
+			expect(source.hidden().map(computeSymbolKey)).toEqual([])
+		})
+
+		it('documents a populated method group', () => {
+			expect(report.sections.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('keeps behavioral interfaces and implementing classes in parity', () => {
+			expect(report.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			expect(report.declarations.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('keeps every compared summary and signature equal to its source', () => {
+			expect(report.drift.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('documents an example for every Surface function', () => {
+			expect(report.examples.fences.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			expect(report.examples.functions.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('documents an example for every method', () => {
+			expect(report.examples.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('imports only real exports in every ```ts fence', () => {
+			expect(report.imports.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('resolves every relative link', () => {
+			expect(report.links.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+
+		it('links only to test files that exist', () => {
+			expect(report.tests.filter((finding) => finding.spec === entry.spec)).toEqual([])
+		})
+	})
+
+	// The executed half. Every preceding check reads a name from guide or source text; these cases
+	// run the guide's fences and assert what each fence's comments and rendered text claim.
+	describe('flagship fences', () => {
+		it('carries the fence lines the transcriptions copy', () => {
+			for (const line of FENCE_LINES) expect(guideText).toContain(line)
+		})
+
+		it('lays out the struct the struct fence documents', () => {
+			const shape = createWGSLStruct('Shape', { rows: 'u32', epsilon: 'f32', past: 'i32' })
+			expect(shape.size).toBe(12)
+			expect(shape.offsets).toStrictEqual({ rows: 0, epsilon: 4, past: 8 })
+			expect(shape.source).toBe('struct Shape {\n\trows: u32,\n\tepsilon: f32,\n\tpast: i32,\n}')
+		})
+
+		it('renders the program fence to the text the guide shows', () => {
+			const square = createWGSLFragment({
+				name: 'square',
+				source: 'fn square(value: f32) -> f32 { return value * value; }',
+			})
+			const program = createWGSLProgram({
+				name: 'squares',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet index = invocation.local_invocation_index;',
+						'\tif (index < shape.rows) {',
+						'\t\tdestination[index] = square(source[index]);',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					source: { access: 'read', element: 'f32' },
+					destination: { access: 'read_write', element: 'f32' },
+				},
+				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+				uses: [square],
+			})
+			const text = renderWGSLProgram(program, { f16: false, subgroups: false })
+			expect(text.trimEnd()).toBe(rendered.code.trimEnd())
+		})
+
+		it('enables subgroups and adds its builtins for the variant fence', () => {
+			const total = createWGSLFragment({
+				name: 'total',
+				source: 'fn total(value: f32) -> f32 { return value; }',
+				variant: {
+					extension: 'subgroups',
+					source: 'fn total(value: f32) -> f32 { return subgroupAdd(value); }',
+				},
+			})
+			const program = createWGSLProgram({
+				name: 'sums',
+				entry: { name: 'main', size: [64, 1, 1], source: '' },
+				slots: { destination: { access: 'read_write', element: 'f32' } },
+				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+				uses: [total],
+			})
+			const active = renderWGSLProgram(program, { f16: true, subgroups: true })
+			expect(active.startsWith('enable subgroups;\n\n')).toBe(true)
+			expect(active).toContain('return subgroupAdd(value);')
+			expect(active).toContain('@builtin(subgroup_size) subgroup_size: u32,')
+			const inactive = renderWGSLProgram(program, { f16: true, subgroups: false })
+			expect(inactive).not.toContain('enable ')
+			expect(inactive).toContain('fn total(value: f32) -> f32 { return value; }')
+		})
+
+		it('sizes the dispatch the grid fence documents', () => {
+			expect(computeWGSLGrid(70_000, 65_535)).toStrictEqual([65_535, 2, 1])
+			expect(computeWGSLOffset(36, 256)).toBe(256)
+		})
+
+		it('packs the slab fence at 0 and 256 and uploads it in one write', () => {
+			const { device, writes } = createWGSLRecorder(256)
+			const buffer = device.createBuffer({
+				size: 65_536,
+				usage: WGSL_USAGE.uniform | WGSL_USAGE.destination,
+			})
+			const slab = new WGSLSlab(device, { buffer, capacity: 65_536 })
+			const shape = createWGSLStruct('Shape', { rows: 'u32', epsilon: 'f32' })
+			expect(slab.write(shape, { rows: 64, epsilon: 1e-6 })).toBe(0)
+			expect(slab.write(shape, { rows: 32, epsilon: 1e-6 })).toBe(256)
+			slab.upload()
+			expect(writes.count).toBe(1)
+			const [target, , , , size] = requireValue(writes.calls[0])
+			expect(target).toBe(buffer)
+			expect(size).toBe(264)
+			slab.clear()
+			expect(slab.used).toBe(0)
+		})
+	})
+})

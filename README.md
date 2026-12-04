@@ -1,6 +1,6 @@
 # @orkestrel/wgsl
 
-The @orkestrel/wgsl package.
+> Typed WGSL compute declarations, fragment linking, and a uniform slab for a borrowed `GPUDevice`.
 
 ## Development
 

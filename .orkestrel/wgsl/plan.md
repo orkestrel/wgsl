@@ -106,7 +106,7 @@ Tasks:
 5. Export every file from `src/core/index.ts` and replace the empty-barrel assertion at `tests/src/core/index.test.ts:6`.
 6. Write `guides/wgsl.md`, link it from `guides/README.md`, add `test:guides` to the `test` chain (and `test:setup` when a `tests/setup.test.ts` lands), and replace the placeholder description at `package.json:4`.
 
-Files: `src/core/{constants,types,errors,validators,helpers,factories,WGSLSlab,index}.ts`, `tests/src/core/{constants,errors,validators,helpers,factories,WGSLSlab,index}.test.ts`, `guides/wgsl.md`, `guides/README.md`, `package.json`.
+Files: `src/core/{constants,types,errors,validators,helpers,factories,WGSLSlab,index}.ts`, `tests/src/core/{errors,validators,helpers,factories,WGSLSlab,index}.test.ts`, `tests/setup.ts`, `tests/setup.test.ts`, `guides/wgsl.md`, `guides/README.md`, `README.md`, `package.json`. No `constants.test.ts` exists: `tests.md:62` forbids a test file for `constants.ts` alone, so the W3C bit values of `WGSL_USAGE`, `WGSL_MAP`, and `WGSL_STAGE`, with `WGSL_UNIFORM_SIZE`, `WGSL_EXTENSIONS`, and `WGSL_ERROR_BRAND`, are asserted in `tests/src/core/index.test.ts` (`wgsl-m1-audit` D6 ruling, 2026-12-03).
 
 Verification commands:
 
@@ -119,8 +119,8 @@ npx scaffold surface
 
 Exit gates:
 
-- Scalar struct layouts equal hand-written fixtures for at least 3 of infer's uniform blocks (`infer/src/core/constants.ts:431-440`), member by member.
-- `WGSLSlab` upload bytes equal `buildPassUniforms` output word for word on the same 3 blocks, including `-0`, a subnormal, and a negative `i32`.
+- Scalar struct layouts equal hand-written fixtures for at least 3 of infer's uniform blocks (`infer/src/core/constants.ts:431-440`, `:1825-1837`, `:1902-1912`), member by member, every member a `u32` as in infer.
+- `WGSLSlab` upload bytes equal `buildPassUniforms` (`infer/src/core/helpers.ts:30394-30406`) output word for word on the same 3 blocks, and on a mixed `u32`, `f32`, and `i32` block carrying `-0`, a subnormal, and a negative `i32`, because no infer block declares an `f32` or `i32` member.
 - A diamond DAG renders its shared fragment exactly 1 time; a cycle throws `VALIDATION` naming the cycle path; 2 distinct fragments with one name throw `VALIDATION`.
 - `enable f16;` precedes `enable subgroups;` when both are active, and neither appears when no linked fragment's active variant needs it.
 - `test:src:core` reports `0` failures, with a `tests` duration of at most 300 ms.

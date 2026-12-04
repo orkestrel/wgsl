@@ -1,0 +1,453 @@
+import type { WGSL_ACCESSES, WGSL_ERROR_CODES, WGSL_EXTENSIONS, WGSL_SCALARS } from './constants.js'
+
+/**
+ * Names the condition a `WGSLError` reports.
+ *
+ * @example
+ * ```ts
+ * const code: WGSLErrorCode = 'VALIDATION'
+ * ```
+ */
+export type WGSLErrorCode = (typeof WGSL_ERROR_CODES)[number]
+
+/**
+ * Configures one WGSL failure's condition, optional context, and optional cause.
+ *
+ * @example
+ * ```ts
+ * const options: WGSLErrorOptions = { code: 'LIMIT', context: { total: 70000 } }
+ * ```
+ */
+export interface WGSLErrorOptions {
+	/** Names the failure's condition. */
+	readonly code: WGSLErrorCode
+	/** Holds the values that locate the failure. */
+	readonly context?: Readonly<Record<string, unknown>>
+	/** Holds the failure this one wraps, kept without coercion. */
+	readonly cause?: unknown
+}
+
+/**
+ * Names a scalar type a uniform struct member holds.
+ *
+ * @example
+ * ```ts
+ * const element: WGSLScalar = 'f32'
+ * ```
+ */
+export type WGSLScalar = (typeof WGSL_SCALARS)[number]
+
+/**
+ * Names the access mode of a storage slot.
+ *
+ * @example
+ * ```ts
+ * const access: WGSLAccess = 'read_write'
+ * ```
+ */
+export type WGSLAccess = (typeof WGSL_ACCESSES)[number]
+
+/**
+ * Names a WGSL extension a fragment variant can enable.
+ *
+ * @example
+ * ```ts
+ * const extension: WGSLExtension = 'subgroups'
+ * ```
+ */
+export type WGSLExtension = keyof typeof WGSL_EXTENSIONS
+
+/**
+ * Holds a count on each of the x, y, and z axes: a workgroup size or a dispatch's workgroup counts.
+ *
+ * @example
+ * ```ts
+ * const grid: WGSLGrid = [64, 1, 1]
+ * ```
+ */
+export type WGSLGrid = readonly [x: number, y: number, z: number]
+
+/**
+ * Maps each uniform struct field name to its scalar type, in declaration order.
+ *
+ * @example
+ * ```ts
+ * const fields: WGSLFieldMap = { rows: 'u32', epsilon: 'f32' }
+ * ```
+ */
+export type WGSLFieldMap = Readonly<Record<string, WGSLScalar>>
+
+/**
+ * Maps each field of a uniform struct to the number one dispatch writes for it.
+ *
+ * @example
+ * ```ts
+ * const values: WGSLValueMap<{ rows: 'u32'; epsilon: 'f32' }> = { rows: 64, epsilon: 1e-6 }
+ * ```
+ */
+export type WGSLValueMap<F extends WGSLFieldMap> = { readonly [K in keyof F]: number }
+
+/**
+ * Describes one uniform struct member: its name, its scalar type, and its offset in 32-bit words.
+ *
+ * @example
+ * ```ts
+ * const member: WGSLMember = { name: 'epsilon', element: 'f32', word: 1 }
+ * ```
+ */
+export interface WGSLMember {
+	/** Names the member. */
+	readonly name: string
+	/** Names the member's scalar type. */
+	readonly element: WGSLScalar
+	/** Holds the member's offset from the struct's start, in 32-bit words. */
+	readonly word: number
+}
+
+/**
+ * Describes a uniform struct: its fields, its byte layout, and its rendered WGSL declaration.
+ *
+ * @remarks
+ * `size` is the struct's byte size, `offsets` maps each field to its byte offset, `members` lists
+ * the fields in declaration order with their word offsets, and `source` holds the rendered
+ * `struct` declaration.
+ *
+ * @example
+ * ```ts
+ * const struct: WGSLStruct<{ rows: 'u32' }> = createWGSLStruct('Shape', { rows: 'u32' })
+ * ```
+ */
+export interface WGSLStruct<F extends WGSLFieldMap = WGSLFieldMap> {
+	/** Names the struct in WGSL. */
+	readonly name: string
+	/** Maps each field to its scalar type, in declaration order. */
+	readonly fields: F
+	/** Holds the struct's size in bytes. */
+	readonly size: number
+	/** Maps each field to its offset from the struct's start, in bytes. */
+	readonly offsets: Readonly<Record<keyof F, number>>
+	/** Lists the struct's members in declaration order. */
+	readonly members: readonly WGSLMember[]
+	/** Holds the rendered WGSL `struct` declaration. */
+	readonly source: string
+}
+
+/**
+ * Describes a fragment body that replaces the default body when its extension is active.
+ *
+ * @example
+ * ```ts
+ * const variant: WGSLVariant = { extension: 'subgroups', source: 'fn total(value: f32) -> f32 { return subgroupAdd(value); }' }
+ * ```
+ */
+export interface WGSLVariant {
+	/** Names the extension the variant needs. */
+	readonly extension: WGSLExtension
+	/** Holds the variant's WGSL text, with the same signatures as the default body. */
+	readonly source: string
+}
+
+/**
+ * Describes a named piece of author-written WGSL text and the fragments it uses.
+ *
+ * @example
+ * ```ts
+ * const fragment: WGSLFragment = createWGSLFragment({ name: 'square', source: 'fn square(value: f32) -> f32 { return value * value; }' })
+ * ```
+ */
+export interface WGSLFragment {
+	/** Names the fragment; a linked program holds one fragment per name. */
+	readonly name: string
+	/** Holds the fragment's default WGSL text. */
+	readonly source: string
+	/** Lists the fragments this fragment's text calls. */
+	readonly uses: readonly WGSLFragment[]
+	/** Holds the body that replaces `source` when its extension is active. */
+	readonly variant?: WGSLVariant
+}
+
+/**
+ * Carries the input `createWGSLFragment` builds a fragment from.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLFragmentInput = { name: 'square', source: 'fn square(value: f32) -> f32 { return value * value; }' }
+ * ```
+ */
+export interface WGSLFragmentInput {
+	/** Names the fragment. */
+	readonly name: string
+	/** Holds the fragment's default WGSL text. */
+	readonly source: string
+	/** Lists the fragments this fragment's text calls. Default: none. */
+	readonly uses?: readonly WGSLFragment[]
+	/** Holds the body that replaces `source` when its extension is active. */
+	readonly variant?: WGSLVariant
+}
+
+/**
+ * Declares one storage slot of a program: its access mode and its array element type.
+ *
+ * @example
+ * ```ts
+ * const slot: WGSLSlot = { access: 'read_write', element: 'f32' }
+ * ```
+ */
+export interface WGSLSlot {
+	/** Names the slot's access mode. */
+	readonly access: WGSLAccess
+	/** Names the scalar type of the slot's array elements. */
+	readonly element: WGSLScalar
+}
+
+/**
+ * Maps each storage slot name of a program to its declaration, in binding order.
+ *
+ * @example
+ * ```ts
+ * const slots: WGSLSlotMap = { source: { access: 'read', element: 'f32' } }
+ * ```
+ */
+export type WGSLSlotMap = Readonly<Record<string, WGSLSlot>>
+
+/**
+ * Declares a program's compute entry point: its function name, its workgroup size, and its body.
+ *
+ * @example
+ * ```ts
+ * const entry: WGSLEntry = { name: 'main', size: [64, 1, 1], source: 'destination[invocation.local_invocation_index] = 0.0;' }
+ * ```
+ */
+export interface WGSLEntry {
+	/** Names the entry point function. */
+	readonly name: string
+	/** Holds the workgroup size on each axis. */
+	readonly size: WGSLGrid
+	/** Holds the entry point's WGSL body. */
+	readonly source: string
+}
+
+/**
+ * Declares a program's uniform: the variable name its text reads and the struct it holds.
+ *
+ * @example
+ * ```ts
+ * const uniform: WGSLUniform<{ rows: 'u32' }> = { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) }
+ * ```
+ */
+export interface WGSLUniform<F extends WGSLFieldMap = WGSLFieldMap> {
+	/** Names the uniform variable in WGSL. */
+	readonly name: string
+	/** Holds the uniform's struct. */
+	readonly struct: WGSLStruct<F>
+}
+
+/**
+ * Describes one compute program: its entry point, its slots, its uniform, and its linked fragments.
+ *
+ * @remarks
+ * `fragments` lists every fragment the program reaches, each once, in dependency order.
+ *
+ * @example
+ * ```ts
+ * const program: WGSLProgram = createWGSLProgram({ name: 'clear', entry, slots, uniform })
+ * ```
+ */
+export interface WGSLProgram<
+	S extends WGSLSlotMap = WGSLSlotMap,
+	F extends WGSLFieldMap = WGSLFieldMap,
+> {
+	/** Names the program. */
+	readonly name: string
+	/** Declares the program's entry point. */
+	readonly entry: WGSLEntry
+	/** Declares the program's storage slots. */
+	readonly slots: S
+	/** Declares the program's uniform. */
+	readonly uniform: WGSLUniform<F>
+	/** Lists the linked fragments, each once, in dependency order. */
+	readonly fragments: readonly WGSLFragment[]
+}
+
+/**
+ * Carries the input `createWGSLProgram` builds a program from.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLProgramInput<typeof slots, { rows: 'u32' }> = { name: 'clear', entry, slots, uniform }
+ * ```
+ */
+export interface WGSLProgramInput<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+	/** Names the program. */
+	readonly name: string
+	/** Declares the program's entry point. */
+	readonly entry: WGSLEntry
+	/** Declares the program's storage slots. */
+	readonly slots: S
+	/** Declares the program's uniform. */
+	readonly uniform: WGSLUniform<F>
+	/** Lists the fragments the entry body calls. Default: none. */
+	readonly uses?: readonly WGSLFragment[]
+}
+
+/**
+ * Names the lifecycle status of a session.
+ *
+ * @example
+ * ```ts
+ * const status: WGSLSessionStatus = 'open'
+ * ```
+ */
+export type WGSLSessionStatus = 'open' | 'failed' | 'destroyed'
+
+/**
+ * Configures a session's extensions and its uniform slab.
+ *
+ * @remarks
+ * `extensions` switches an extension the device supports off; it never switches one on.
+ * `uniform.size` sets the slab's byte capacity. Default: `WGSL_UNIFORM_SIZE`.
+ *
+ * @example
+ * ```ts
+ * const options: WGSLSessionOptions = { extensions: { f16: false }, uniform: { size: 16384 } }
+ * ```
+ */
+export interface WGSLSessionOptions {
+	/** Switches each named extension off when `false`. */
+	readonly extensions?: Partial<Readonly<Record<WGSLExtension, boolean>>>
+	/** Configures the uniform slab. */
+	readonly uniform?: { readonly size?: number }
+}
+
+/**
+ * Prepares programs on a borrowed device and opens batches of dispatches.
+ *
+ * @example
+ * ```ts
+ * const session: WGSLSessionInterface = createWGSLSession(device)
+ * ```
+ */
+export interface WGSLSessionInterface {
+	/** Holds the borrowed device. */
+	readonly device: GPUDevice
+	/** Reports whether each extension is active on this session. */
+	readonly extensions: Readonly<Record<WGSLExtension, boolean>>
+	/** Reports the session's lifecycle status. */
+	readonly status: WGSLSessionStatus
+	/** Prepares a program as a statement on the session's device. */
+	prepare<S extends WGSLSlotMap, F extends WGSLFieldMap>(
+		program: WGSLProgram<S, F>,
+	): Promise<WGSLStatementInterface<S, F>>
+	/** Opens the session's one batch. */
+	batch(): WGSLBatchInterface
+	/** Releases every resource the session created, leaving the device open. */
+	destroy(): Promise<void>
+}
+
+/**
+ * Holds a statement's storage bind group for one set of slot buffers.
+ *
+ * @example
+ * ```ts
+ * const binding: WGSLBinding<typeof slots, { rows: 'u32' }> = statement.bind({ destination: { buffer } })
+ * ```
+ */
+export interface WGSLBinding<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+	/** Holds the statement the binding belongs to. */
+	readonly statement: WGSLStatementInterface<S, F>
+	/** Holds the storage bind group. */
+	readonly group: GPUBindGroup
+}
+
+/**
+ * Runs one prepared program on its session's device.
+ *
+ * @example
+ * ```ts
+ * const statement: WGSLStatementInterface<typeof slots, { rows: 'u32' }> = await session.prepare(program)
+ * ```
+ */
+export interface WGSLStatementInterface<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+	/** Holds the prepared program. */
+	readonly program: WGSLProgram<S, F>
+	/** Holds the compute pipeline. */
+	readonly pipeline: GPUComputePipeline
+	/** Holds the uniform bind group over the session's slab. */
+	readonly uniform: GPUBindGroup
+	/** Binds one buffer range to each slot. */
+	bind(buffers: { readonly [K in keyof S]: GPUBufferBinding }): WGSLBinding<S, F>
+	/** Dispatches the statement once and resolves when the device finishes it. */
+	execute(
+		binding: WGSLBinding<S, F>,
+		values: WGSLValueMap<F>,
+		grid: WGSLGrid,
+		signal?: AbortSignal,
+	): Promise<void>
+}
+
+/**
+ * Records dispatches and buffer reads into one submission.
+ *
+ * @example
+ * ```ts
+ * const batch: WGSLBatchInterface = session.batch()
+ * ```
+ */
+export interface WGSLBatchInterface {
+	/** Reports whether the batch has been submitted. */
+	readonly submitted: boolean
+	/** Records one dispatch of a bound statement. */
+	encode<S extends WGSLSlotMap, F extends WGSLFieldMap>(
+		binding: WGSLBinding<S, F>,
+		values: WGSLValueMap<F>,
+		grid: WGSLGrid,
+	): void
+	/** Records a copy of a buffer range and resolves to its bytes after submission. */
+	read(buffer: GPUBuffer, offset: number, size: number): Promise<ArrayBuffer>
+	/** Hands the recorded commands to the device queue. */
+	submit(): void
+	/** Submits the batch and resolves when the device finishes it. */
+	execute(signal?: AbortSignal): Promise<void>
+	/** Discards the unsubmitted commands and rejects pending reads. */
+	abort(): void
+}
+
+/**
+ * Configures a uniform slab: the uniform buffer it uploads to and its byte capacity.
+ *
+ * @remarks
+ * `buffer` must carry the `uniform` and `destination` usages, and `capacity` must not pass its
+ * size.
+ *
+ * @example
+ * ```ts
+ * const options: WGSLSlabOptions = { buffer, capacity: 65536 }
+ * ```
+ */
+export interface WGSLSlabOptions {
+	/** Holds the uniform buffer the slab uploads to. */
+	readonly buffer: GPUBuffer
+	/** Holds the slab's byte capacity. */
+	readonly capacity: number
+}
+
+/**
+ * Packs each dispatch's uniform values at aligned offsets and uploads them in one write.
+ *
+ * @example
+ * ```ts
+ * const slab: WGSLSlabInterface = new WGSLSlab(device, { buffer, capacity: 65536 })
+ * ```
+ */
+export interface WGSLSlabInterface {
+	/** Holds the slab's byte capacity. */
+	readonly capacity: number
+	/** Reports the byte length the written values span. */
+	readonly used: number
+	/** Writes one dispatch's values and returns their byte offset, or `undefined` when full. */
+	write<F extends WGSLFieldMap>(struct: WGSLStruct<F>, values: WGSLValueMap<F>): number | undefined
+	/** Uploads the written values to the slab's buffer. */
+	upload(): void
+	/** Empties the slab for the next batch. */
+	clear(): void
+}
