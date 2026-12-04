@@ -14,14 +14,14 @@ The architectural boundaries for `@orkestrel/wgsl`, set by the deep-round brief 
 - No abstract-syntax-tree or math-DSL transpiler from TypeScript or JavaScript functions to WGSL.
 - No WGSL lexer, parser, or uniformity analyzer written in TypeScript.
 - No runtime source patching through `.includes`, `.replace`, `.replaceAll`, or a regular expression.
-- No `new Function` or `eval` code generation. The `infer-pwa` content security policy admits `wasm-unsafe-eval` and refuses `unsafe-eval` (`infer/.orkestrel/infer/plan.md:241`), and Chromium extensions refuse it too.
+- No `new Function` or `eval` code generation. The `infer-pwa` content security policy admits `wasm-unsafe-eval` and refuses `unsafe-eval` (recorded in `@orkestrel/infer` `.orkestrel/infer/tenets.md` and `infer-pwa`), and Chromium extensions refuse it too.
 - No Vite plugin and no build step for `.wgsl` imports.
 - No `@webgpu/types`, `typegpu`, or `webgpu` package. WebGPU types resolve from `lib.webworker.d.ts` under `configs/src/tsconfig.core.json` (`"lib": ["ESNext", "WebWorker"]`, `"types": []`). The frozen `WGSL_USAGE`, `WGSL_MAP`, and `WGSL_STAGE` constants mirror the W3C bit values that the library declares only as types.
 
 ## Borrowed device, zero host globals
 
 - **The session borrows its `GPUDevice`.** `createWGSLSession(device, options?)` takes the device as its primary dependency. The package never requests an adapter or a device and never calls `device.destroy()`.
-- **`src/core` reads no host global.** No `navigator`, no `globalThis.navigator`, no `self`, and no `GPUBufferUsage` value. The permitted-globals row for `src:core` in `scaffold/.claude/rules/workspace.md:311` governs, and it names no WebGPU global.
+- **`src/core` reads no host global.** No `navigator`, no `globalThis.navigator`, no `self`, and no `GPUBufferUsage` value. The permitted-globals row for `src:core` in `@orkestrel/scaffold` `.claude/rules/workspace.md` § Typechecking and environment isolation governs, and it names no WebGPU global.
 - **Limits and extensions derive from the device.** `device.limits` and `device.features` are the single source; no option duplicates them.
 - **The package ships `--src core` only**, with `@orkestrel/contract` as its sole runtime dependency.
 
@@ -34,7 +34,7 @@ The architectural boundaries for `@orkestrel/wgsl`, set by the deep-round brief 
 ## `0`-ULP parity invariants
 
 - **The package never rewrites fragment text.** No algebraic rewrite, no `fma` fusion, no reordering, and no constant folding.
-- **Slab writes are bit-exact.** A `Float32Array` view write produces the same IEEE-754 binary32 pattern as `readFloatBits` (`infer/src/core/helpers.ts:22057`), and a `Uint32Array` view write of `value >>> 0` produces the two's-complement pattern for `i32` and the plain pattern for `u32`.
+- **Slab writes are bit-exact.** A `Float32Array` view write produces the same IEEE-754 binary32 pattern as `readFloatBits` in `@orkestrel/infer` `src/core/helpers.ts`, and a `Uint32Array` view write of `value >>> 0` produces the two's-complement pattern for `i32` and the plain pattern for `u32`.
 - **Identical linked text gives an identical pipeline** on the same Dawn build and driver. Any other text change is evidence only; the sealed digest decides.
 - **A moved sealed digest stops the unit.** Nothing reopens it; the change is wrong.
 
