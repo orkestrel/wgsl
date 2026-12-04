@@ -402,6 +402,7 @@ export type WGSLMethod =
 	| 'queue.onSubmittedWorkDone'
 	| 'encoder.beginComputePass'
 	| 'encoder.copyBufferToBuffer'
+	| 'encoder.clearBuffer'
 	| 'encoder.finish'
 	| 'pass.setPipeline'
 	| 'pass.setBindGroup'
@@ -431,6 +432,9 @@ export type WGSLCopyCall = readonly [
 	to: number,
 	size: number,
 ]
+
+/** Holds one `clearBuffer` call: the buffer, its byte offset, and its byte size, defaults resolved. */
+export type WGSLClearCall = readonly [buffer: GPUBuffer, offset: number, size: number]
 
 /** Holds one `dispatchWorkgroups` call's workgroup counts. */
 export type WGSLDispatchCall = readonly [x: number, y: number, z: number]
@@ -555,6 +559,7 @@ export class WGSLCounter {
 	readonly calls = createRecorder<WGSLCall>()
 	readonly bindings = createRecorder<WGSLBindCall>()
 	readonly copies = createRecorder<WGSLCopyCall>()
+	readonly clears = createRecorder<WGSLClearCall>()
 	readonly dispatches = createRecorder<WGSLDispatchCall>()
 	readonly shaders = createRecorder<readonly [code: string]>()
 	readonly device: GPUDevice
@@ -631,6 +636,7 @@ export class WGSLCounter {
 		this.calls.clear()
 		this.bindings.clear()
 		this.copies.clear()
+		this.clears.clear()
 		this.dispatches.clear()
 		this.shaders.clear()
 	}
@@ -751,7 +757,8 @@ export class WGSLCounter {
 			beginRenderPass: () => {
 				throw new Error(WGSL_RECORDER_UNUSED)
 			},
-			clearBuffer: () => undefined,
+			clearBuffer: (buffer: GPUBuffer, offset?: number, size?: number) =>
+				this.#clear(buffer, offset, size),
 			copyBufferToBuffer: (
 				source: GPUBuffer,
 				second: GPUBuffer | number,
@@ -838,6 +845,14 @@ export class WGSLCounter {
 		if (from instanceof WGSLCounterBuffer && to instanceof WGSLCounterBuffer) {
 			to.bytes.set(from.bytes.subarray(start, start + size), at)
 		}
+	}
+
+	// Records a clear and zeroes its range of a counter buffer.
+	#clear(buffer: GPUBuffer, offset = 0, size?: number): void {
+		this.calls.handler('encoder.clearBuffer')
+		const length = size ?? buffer.size - offset
+		this.clears.handler(buffer, offset, length)
+		if (buffer instanceof WGSLCounterBuffer) buffer.bytes.fill(0, offset, offset + length)
 	}
 
 	// Records an encoder finish.
@@ -1018,7 +1033,7 @@ export const WGSL_PLACE_PROGRAM = createWGSLProgram({
 		name: 'main',
 		size: [1, 1, 1],
 		source: [
-			'\tlet index = place(invocation);',
+			'\tlet index = readPlace(dispatch);',
 			'\tif (index < shape.count) {',
 			'\t\tvalues[index] = index + 1u;',
 			'\t}',
@@ -1037,7 +1052,7 @@ export const WGSL_SUM_PROGRAM = createWGSLProgram({
 		size: [64, 1, 1],
 		source: [
 			'\tlet index = invocation.local_invocation_index;',
-			'\tlet total = sum(invocation, values[index]);',
+			'\tlet total = sumPartials(invocation, values[index]);',
 			'\tvalues[index] = total;',
 		].join('\n'),
 	},
@@ -1054,7 +1069,7 @@ export const WGSL_PEAK_PROGRAM = createWGSLProgram({
 		size: [64, 1, 1],
 		source: [
 			'\tlet index = invocation.local_invocation_index;',
-			'\tlet largest = peak(invocation, values[index]);',
+			'\tlet largest = peakPartials(invocation, values[index]);',
 			'\tvalues[index] = largest;',
 		].join('\n'),
 	},
@@ -1072,7 +1087,7 @@ export const WGSL_HALF_PROGRAM = createWGSLProgram({
 		source: [
 			'\tlet index = invocation.local_invocation_index;',
 			'\tif (index < shape.count) {',
-			'\t\tvalues[index] = bitcast<u32>(widen(values[index]));',
+			'\t\tvalues[index] = bitcast<u32>(widenHalf(values[index]));',
 			'\t}',
 		].join('\n'),
 	},
@@ -1085,7 +1100,7 @@ export const WGSL_HALF_PROGRAM = createWGSLProgram({
 export const WGSL_TOTAL_FRAGMENT = createWGSLFragment({
 	name: 'total',
 	source:
-		'fn total(invocation: Invocation, bits: u32) -> f32 {\n\treturn sum(invocation, widen(bits));\n}',
+		'fn total(invocation: Invocation, bits: u32) -> f32 {\n\treturn sumPartials(invocation, widenHalf(bits));\n}',
 	uses: [WGSL_HALF, WGSL_SUM],
 })
 
@@ -1097,7 +1112,7 @@ export const WGSL_DIAMOND_PROGRAM = createWGSLProgram({
 		size: [64, 1, 1],
 		source: [
 			'\tlet index = invocation.local_invocation_index;',
-			'\tdestination[index] = total(invocation, source[index]) - widen(source[index]);',
+			'\tdestination[index] = total(invocation, source[index]) - widenHalf(source[index]);',
 		].join('\n'),
 	},
 	slots: {
@@ -1115,9 +1130,9 @@ export const WGSL_COMPOSED_PROGRAM = createWGSLProgram({
 		name: 'main',
 		size: [64, 1, 1],
 		source: [
-			'\tlet tile = place(invocation);',
+			'\tlet tile = readPlace(dispatch);',
 			'\tlet index = invocation.local_invocation_index;',
-			'\tlet largest = peak(invocation, source[tile * 64u + index]);',
+			'\tlet largest = peakPartials(invocation, source[tile * 64u + index]);',
 			'\tif (index == 0u) {',
 			'\t\tdestination[tile] = largest;',
 			'\t}',
@@ -1129,6 +1144,111 @@ export const WGSL_COMPOSED_PROGRAM = createWGSLProgram({
 	},
 	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
 	uses: [WGSL_PEAK, WGSL_PLACE],
+})
+
+/**
+ * Holds a program whose `WGSL_PLACE` index returns early past `shape.count`, then bounds a barrier loop, so place `i` writes its `i + 1` loop passes.
+ *
+ * @remarks
+ * Tint accepts the barriers only when `readPlace(dispatch)` reads uniform values, because both the
+ * early return and the loop bound depend on it.
+ */
+export const WGSL_BARRIER_PROGRAM = createWGSLProgram({
+	name: 'barrier',
+	entry: {
+		name: 'main',
+		size: [4, 1, 1],
+		source: [
+			'\tlet placeIndex = readPlace(dispatch);',
+			'\tif (placeIndex >= shape.count) {',
+			'\t\treturn;',
+			'\t}',
+			'\tvar passes = 0u;',
+			'\tfor (var lap = 0u; lap <= placeIndex; lap += 1u) {',
+			'\t\tworkgroupBarrier();',
+			'\t\tpasses += 1u;',
+			'\t}',
+			'\tworkgroupBarrier();',
+			'\tif (invocation.local_invocation_index == 0u) {',
+			'\t\tvalues[placeIndex] = passes;',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uses: [WGSL_PLACE],
+})
+
+/** Holds a program that returns early on `local_invocation_index` before a barrier, which Tint refuses as non-uniform control flow. */
+export const WGSL_DIVERGENT_PROGRAM = createWGSLProgram({
+	name: 'divergent',
+	entry: {
+		name: 'main',
+		size: [4, 1, 1],
+		source: [
+			'\tlet local = invocation.local_invocation_index;',
+			'\tif (local >= shape.count) {',
+			'\t\treturn;',
+			'\t}',
+			'\tworkgroupBarrier();',
+			'\tvalues[local] = local + 1u;',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+})
+
+/** Holds a fragment that declares one `f32` of workgroup storage and no function. */
+export const WGSL_CELL_FRAGMENT = createWGSLFragment({
+	name: 'cell',
+	source: 'var<workgroup> cellShared: f32;',
+})
+
+/**
+ * Holds a program that links `WGSL_SUM` and `WGSL_PLACE`, takes a `ptr<workgroup, f32>` to `WGSL_CELL_FRAGMENT` storage in its entry, and writes the workgroup total through it to every value.
+ *
+ * @remarks
+ * The pointer type names the `workgroup` address space inside an entry whose parameters are
+ * `invocation` and `dispatch`, so no parameter hides it.
+ */
+export const WGSL_POINTER_PROGRAM = createWGSLProgram({
+	name: 'pointer',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet local = invocation.local_invocation_index;',
+			'\tlet index = readPlace(dispatch) * 64u + local;',
+			'\tlet total = sumPartials(invocation, values[index]);',
+			'\tlet cell: ptr<workgroup, f32> = &cellShared;',
+			'\tif (local == 0u) {',
+			'\t\t*cell = total;',
+			'\t}',
+			'\tworkgroupBarrier();',
+			'\tvalues[index] = *cell;',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'f32' } },
+	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uses: [WGSL_SUM, WGSL_PLACE, WGSL_CELL_FRAGMENT],
+})
+
+/** Holds the uniform struct of `WGSL_SLICE_PROGRAM`: the first word a dispatch writes and the value it writes there. */
+export const WGSL_SLICE_SHAPE = createWGSLStruct('Slice', { base: 'u32', value: 'u32' })
+
+/** Holds a 4-invocation program that writes `slice.value + i` to `destination[slice.base + i]`, so each dispatch fills one 16-byte slice. */
+export const WGSL_SLICE_PROGRAM = createWGSLProgram({
+	name: 'slice',
+	entry: {
+		name: 'main',
+		size: [4, 1, 1],
+		source: [
+			'\tlet local = invocation.local_invocation_index;',
+			'\tdestination[slice.base + local] = slice.value + local;',
+		].join('\n'),
+	},
+	slots: { destination: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'slice', struct: WGSL_SLICE_SHAPE },
 })
 
 /**
@@ -1208,6 +1328,8 @@ export const WGSL_SESSION_CALLS = Object.freeze([
 export const WGSL_BATCH_CALLS = Object.freeze([
 	'encode',
 	'read',
+	'copy',
+	'clear',
 	'submit',
 	'execute',
 	'abort',
@@ -1341,8 +1463,10 @@ export interface WGSLSessionParts {
 	readonly counter: WGSLCounter
 	/** Holds the session over the counting device. */
 	readonly session: WGSLSessionInterface
-	/** Holds the storage buffer the binding writes and a `read` event copies. */
+	/** Holds the storage buffer the binding writes, a `read` or `copy` event copies, and a `clear` event zeroes. */
 	readonly buffer: WGSLCounterBuffer
+	/** Holds the second storage buffer a `copy` event writes. */
+	readonly spare: WGSLCounterBuffer
 	/** Holds the binding of `WGSL_FILL_PROGRAM` over `buffer`. */
 	readonly binding: WGSLFillBinding
 	/** Holds the batch the session opened last. */
@@ -1362,6 +1486,7 @@ export class WGSLSessionFixture {
 	readonly counter: WGSLCounter
 	readonly session: WGSLSessionInterface
 	readonly #buffer: WGSLCounterBuffer
+	readonly #spare: WGSLCounterBuffer
 	readonly #binding: WGSLFillBinding
 	#last: WGSLBatchInterface
 	#failure: unknown
@@ -1369,12 +1494,13 @@ export class WGSLSessionFixture {
 	/**
 	 * Creates a fixture over parts whose last batch has settled.
 	 *
-	 * @param parts - The device, the session, the buffer, the binding, and the last batch
+	 * @param parts - The device, the session, the buffers, the binding, and the last batch
 	 */
 	constructor(parts: WGSLSessionParts) {
 		this.counter = parts.counter
 		this.session = parts.session
 		this.#buffer = parts.buffer
+		this.#spare = parts.spare
 		this.#binding = parts.binding
 		this.#last = parts.batch
 	}
@@ -1441,6 +1567,10 @@ export class WGSLSessionFixture {
 			case 'read':
 				this.#last.read(this.#buffer, 0, 16)
 				return undefined
+			case 'copy':
+				return this.#last.copy({ buffer: this.#buffer }, { buffer: this.#spare }, 16)
+			case 'clear':
+				return this.#last.clear(this.#buffer)
 			case 'submit':
 				return this.#last.submit()
 			case 'execute':
@@ -1472,11 +1602,12 @@ export async function createWGSLSessionFixture(): Promise<WGSLSessionFixture> {
 	const session = createWGSLSession(counter.device)
 	const statement = await session.prepare(WGSL_FILL_PROGRAM)
 	const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+	const spare = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
 	const binding = statement.bind({ destination: { buffer } })
 	const batch = session.batch()
 	batch.encode(binding, { count: 1 }, [1, 1, 1])
 	await batch.execute()
-	return new WGSLSessionFixture({ counter, session, buffer, binding, batch })
+	return new WGSLSessionFixture({ counter, session, buffer, spare, binding, batch })
 }
 
 /**

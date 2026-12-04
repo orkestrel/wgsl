@@ -83,10 +83,10 @@ describe('src core entry', () => {
 	it('freezes the 4 primitive fragments and their uses, each with no used fragment', () => {
 		const fragments = [entry.WGSL_PLACE, entry.WGSL_SUM, entry.WGSL_PEAK, entry.WGSL_HALF]
 		expect(fragments.map((fragment) => fragment.name)).toStrictEqual([
-			'place',
-			'sum',
-			'peak',
-			'half',
+			'readPlace',
+			'sumPartials',
+			'peakPartials',
+			'widenHalf',
 		])
 		expect(
 			fragments.every((fragment) => Object.isFrozen(fragment) && Object.isFrozen(fragment.uses)),
@@ -104,34 +104,60 @@ describe('src core entry', () => {
 	})
 
 	it('declares the signature each primitive fragment documents', () => {
-		expect(entry.WGSL_PLACE.source).toContain('fn place(invocation: Invocation) -> u32 {')
-		expect(entry.WGSL_SUM.source).toContain('var<workgroup> sums: array<f32, 64>;')
-		expect(entry.WGSL_SUM.source).toContain('fn sum(invocation: Invocation, value: f32) -> f32 {')
-		expect(entry.WGSL_PEAK.source).toContain('var<workgroup> peaks: array<f32, 64>;')
-		expect(entry.WGSL_PEAK.source).toContain('fn peak(invocation: Invocation, value: f32) -> f32 {')
-		expect(entry.WGSL_HALF.source).toContain('fn widen(bits: u32) -> f32 {')
+		expect(entry.WGSL_PLACE.source).toBe(
+			[
+				'fn readPlace(dispatch: Dispatch) -> u32 {',
+				'\treturn dispatch.workgroup_id.x + dispatch.workgroup_id.y * dispatch.num_workgroups.x;',
+				'}',
+			].join('\n'),
+		)
+		expect(entry.WGSL_SUM.source).toContain('var<workgroup> sumShared: array<f32, 64>;')
+		expect(entry.WGSL_SUM.source).toContain(
+			'fn sumPartials(invocation: Invocation, value: f32) -> f32 {',
+		)
+		expect(entry.WGSL_PEAK.source).toContain('var<workgroup> peakShared: array<f32, 64>;')
+		expect(entry.WGSL_PEAK.source).toContain(
+			'fn peakPartials(invocation: Invocation, value: f32) -> f32 {',
+		)
+		expect(entry.WGSL_HALF.source).toContain('fn widenHalf(bits: u32) -> f32 {')
+	})
+
+	it('keeps the retired bare identifiers out of every primitive body and variant', () => {
+		const bodies = [entry.WGSL_PLACE, entry.WGSL_SUM, entry.WGSL_PEAK, entry.WGSL_HALF].flatMap(
+			(fragment) => [fragment.source, fragment.variant?.source ?? ''],
+		)
+		const retired = [
+			'fn place(',
+			'fn sum(',
+			'fn peak(',
+			'fn widen(',
+			'sums[',
+			'peaks[',
+			'Invocation) -> u32',
+		]
+		expect(bodies.filter((body) => retired.some((name) => body.includes(name)))).toStrictEqual([])
 	})
 
 	// The texts that follow are the settled alignment of the wgsl-m2-tests brief, written out by hand.
 	it('holds the 3-barrier subgroup reduction in the WGSL_SUM variant', () => {
 		expect(entry.WGSL_SUM.variant?.source).toBe(
 			[
-				'var<workgroup> sums: array<f32, 64>;',
+				'var<workgroup> sumShared: array<f32, 64>;',
 				'',
-				'fn sum(invocation: Invocation, value: f32) -> f32 {',
+				'fn sumPartials(invocation: Invocation, value: f32) -> f32 {',
 				'\tlet local = invocation.local_invocation_index;',
 				'\tlet partial = subgroupAdd(value);',
-				'\tsums[local] = select(0.0, partial, invocation.subgroup_invocation_id == 0u);',
+				'\tsumShared[local] = select(0.0, partial, invocation.subgroup_invocation_id == 0u);',
 				'\tworkgroupBarrier();',
 				'\tif (local == 0u) {',
 				'\t\tvar acc = 0.0;',
 				'\t\tfor (var i = 0u; i < 64u; i += 1u) {',
-				'\t\t\tacc = acc + sums[i];',
+				'\t\t\tacc = acc + sumShared[i];',
 				'\t\t}',
-				'\t\tsums[0] = acc;',
+				'\t\tsumShared[0] = acc;',
 				'\t}',
 				'\tworkgroupBarrier();',
-				'\tlet total = sums[0];',
+				'\tlet total = sumShared[0];',
 				'\tworkgroupBarrier();',
 				'\treturn total;',
 				'}',
@@ -142,22 +168,22 @@ describe('src core entry', () => {
 	it('holds the 3-barrier subgroup maximum in the WGSL_PEAK variant', () => {
 		expect(entry.WGSL_PEAK.variant?.source).toBe(
 			[
-				'var<workgroup> peaks: array<f32, 64>;',
+				'var<workgroup> peakShared: array<f32, 64>;',
 				'',
-				'fn peak(invocation: Invocation, value: f32) -> f32 {',
+				'fn peakPartials(invocation: Invocation, value: f32) -> f32 {',
 				'\tlet local = invocation.local_invocation_index;',
 				'\tlet partial = subgroupMax(value);',
-				'\tpeaks[local] = select(-3.4028234663852886e38, partial, invocation.subgroup_invocation_id == 0u);',
+				'\tpeakShared[local] = select(-3.4028234663852886e38, partial, invocation.subgroup_invocation_id == 0u);',
 				'\tworkgroupBarrier();',
 				'\tif (local == 0u) {',
 				'\t\tvar acc = -3.4028234663852886e38;',
 				'\t\tfor (var i = 0u; i < 64u; i += 1u) {',
-				'\t\t\tacc = max(acc, peaks[i]);',
+				'\t\t\tacc = max(acc, peakShared[i]);',
 				'\t\t}',
-				'\t\tpeaks[0] = acc;',
+				'\t\tpeakShared[0] = acc;',
 				'\t}',
 				'\tworkgroupBarrier();',
-				'\tlet largest = peaks[0];',
+				'\tlet largest = peakShared[0];',
 				'\tworkgroupBarrier();',
 				'\treturn largest;',
 				'}',
@@ -168,7 +194,7 @@ describe('src core entry', () => {
 	it('holds the firstLeadingBit subnormal reconstruction in WGSL_HALF', () => {
 		expect(entry.WGSL_HALF.source).toBe(
 			[
-				'fn widen(bits: u32) -> f32 {',
+				'fn widenHalf(bits: u32) -> f32 {',
 				'\tlet sign = (bits & 0x8000u) << 16u;',
 				'\tlet exponent = (bits >> 10u) & 0x1fu;',
 				'\tlet fraction = bits & 0x3ffu;',

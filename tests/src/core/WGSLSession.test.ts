@@ -64,6 +64,38 @@ describe('WGSLSession', () => {
 		})
 	})
 
+	it.for([
+		{ label: 'a non-record options value', raw: 'bad' },
+		{ label: 'a non-record extensions group', raw: { extensions: 'bad' } },
+		{ label: 'a non-record uniform group', raw: { uniform: 128 } },
+		{ label: 'an unknown top-level key', raw: { extra: true } },
+		{ label: 'an unknown extensions key', raw: { extensions: { atomic: true } } },
+		{ label: 'an unknown uniform key', raw: { uniform: { align: 256 } } },
+		{ label: 'a non-boolean extension flag', raw: { extensions: { f16: 1 } } },
+		{ label: 'a null uniform size', raw: { uniform: { size: null } } },
+	])('refuses $label with ARGUMENT and a cause error', ({ raw }) => {
+		const counter = new WGSLCounter()
+		expect(() => Reflect.construct(WGSLSession, [counter.device, raw])).toThrow(
+			expect.objectContaining({
+				name: 'WGSLError',
+				code: 'ARGUMENT',
+				cause: expect.any(Error),
+			}),
+		)
+		expect(counter.count('createBuffer')).toBe(0)
+	})
+
+	it.for([0, -4, 6, 3.5, Number.NaN])(
+		'refuses an invalid uniform size %s with ARGUMENT',
+		(size) => {
+			const counter = new WGSLCounter()
+			expect(() => createWGSLSession(counter.device, { uniform: { size } })).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT', context: { size } }),
+			)
+			expect(counter.count('createBuffer')).toBe(0)
+		},
+	)
+
 	it('`prepare` returns one pipeline for identical text and compiles it once, concurrent or warm', async () => {
 		const counter = new WGSLCounter()
 		const session = createWGSLSession(counter.device)

@@ -12,7 +12,9 @@ import {
 	createDawnDiamondRun,
 	createDawnPrimitiveRun,
 	createDawnWriteRun,
+	DAWN_BARRIER_RUN,
 	DAWN_BROKEN_RUN,
+	DAWN_DIVERGENT_RUN,
 	DAWN_FAULT_RUN,
 	DAWN_FLUSH_RUN,
 	DAWN_HALF_RUN,
@@ -20,8 +22,10 @@ import {
 	DAWN_PAGE_FUNCTIONS,
 	DAWN_PEAK_RUN,
 	DAWN_PLACE_RUN,
+	DAWN_POINTER_RUN,
 	DAWN_POOL_RUN,
 	DAWN_REWRITE_RUN,
+	DAWN_SLICE_RUN,
 	DAWN_STEADY_RUN,
 	DAWN_SUM_RUN,
 	DAWN_WRITE_RUN,
@@ -103,7 +107,7 @@ describe('createDawnEntryProgram', () => {
 		expect(code).toContain('\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,')
 		expect(code).toContain('\t@builtin(subgroup_size) subgroup_size: u32,')
 		expect(code).toContain('(invocation.subgroup_size << 16u) | invocation.subgroup_invocation_id')
-		expect(code).toContain('fn place(invocation: Invocation) -> u32 {')
+		expect(code).toContain('fn place(invocation: Invocation, dispatch: Dispatch) -> u32 {')
 	})
 })
 
@@ -425,11 +429,49 @@ describe('executeDawnProgram', () => {
 		['long', DAWN_LONG_RUN],
 		['write', DAWN_WRITE_RUN],
 		['rewrite', DAWN_REWRITE_RUN],
+		['barrier', DAWN_BARRIER_RUN],
+		['divergent', DAWN_DIVERGENT_RUN],
+		['pointer', DAWN_POINTER_RUN],
+		['slice', DAWN_SLICE_RUN],
 	] as const)('executes the %s run on a fake device without a failure', async ([, run]) => {
 		const result = await executeDawnProgram(core, new WGSLCounter().device, run, [])
 		expect(result.failure).toBeUndefined()
 		expect(result.error).toBeUndefined()
 		expect(result.batches).toHaveLength(run.batches.length)
+	})
+})
+
+describe('DAWN_SLICE_RUN', () => {
+	it('clears both buffers, copies three work slices into one readout range, and reads it once on a counting device', async () => {
+		const counter = new WGSLCounter()
+		const log: string[] = []
+		const result = await executeDawnProgram(
+			core,
+			createDawnCounter(counter.device, log, ''),
+			DAWN_SLICE_RUN,
+			log,
+		)
+		expect(result.failure).toBeUndefined()
+		const batch = requireValue(result.batches[0])
+		const encoder = batch.calls.filter((call) => call.startsWith('encoder.'))
+		expect(encoder).toStrictEqual([
+			'encoder.clearBuffer',
+			'encoder.clearBuffer',
+			'encoder.beginComputePass',
+			'encoder.copyBufferToBuffer',
+			'encoder.copyBufferToBuffer',
+			'encoder.copyBufferToBuffer',
+			'encoder.copyBufferToBuffer',
+			'encoder.finish',
+		])
+		// A counting device computes nothing, so the readout holds the three cleared work slices.
+		expect(batch.reads).toStrictEqual([Array.from({ length: 16 }, () => 0)])
+		// The session creates its uniform buffer first, so the run's buffers follow it.
+		const [, work, readout] = counter.buffers
+		expect(counter.clears.calls).toStrictEqual([
+			[work, 0, 256],
+			[readout, 0, 256],
+		])
 	})
 })
 

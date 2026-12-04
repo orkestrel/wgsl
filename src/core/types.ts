@@ -305,8 +305,9 @@ export type WGSLSessionStatus = 'open' | 'failed' | 'destroyed'
  * Names the lifecycle status of a batch.
  *
  * @remarks
- * `open` records dispatches and reads, `submitted` has handed its commands to the queue, and
- * `aborted` discarded its unsubmitted commands.
+ * `open` records dispatches, reads, copies, and clears, `submitted` has handed its commands to the
+ * queue, and `aborted` discarded its unsubmitted commands. A `copy` or `clear` on a `submitted` or
+ * `aborted` batch throws with code `VALIDATION`.
  *
  * @example
  * ```ts
@@ -320,7 +321,10 @@ export type WGSLBatchStatus = 'open' | 'submitted' | 'aborted'
  *
  * @remarks
  * `extensions` switches an extension the device supports off; it never switches one on.
- * `uniform.size` sets the slab's byte capacity. Default: `WGSL_UNIFORM_SIZE`.
+ * `uniform.size` sets the slab's byte capacity. Default: `WGSL_UNIFORM_SIZE`. The session
+ * constructor reads these options through `resolveOptions` and throws with code `ARGUMENT` for an
+ * unknown key at any level, an `extensions` value that is not a boolean, a `uniform.size` that is
+ * `null` or not a positive safe multiple of 4, and an `options` value that is not a record.
  *
  * @example
  * ```ts
@@ -444,7 +448,30 @@ export interface WGSLStatementOptions<S extends WGSLSlotMap, F extends WGSLField
 }
 
 /**
- * Records dispatches and buffer reads into one submission.
+ * Locates a byte range's start inside a buffer.
+ *
+ * @remarks
+ * `offset` defaults to `0` and must be a non-negative safe multiple of 4 bytes. A slice carries no
+ * length; the operation that takes it supplies the byte count.
+ *
+ * @example
+ * ```ts
+ * const slice: WGSLSlice = { buffer, offset: 256 }
+ * ```
+ */
+export interface WGSLSlice {
+	/** Holds the buffer the range sits in. */
+	readonly buffer: GPUBuffer
+	/** Holds the range's byte offset from the buffer's start. Default: `0`. */
+	readonly offset?: number
+}
+
+/**
+ * Records dispatches, copies, clears, and reads into one submission.
+ *
+ * @remarks
+ * Each `copy`, `clear`, and `read` ends the open compute pass, and the next `encode` begins a new
+ * one, so the commands run in the order the batch recorded them.
  *
  * @example
  * ```ts
@@ -462,6 +489,42 @@ export interface WGSLBatchInterface {
 	): void
 	/** Records a copy of a buffer range and resolves to its bytes after submission. */
 	read(buffer: GPUBuffer, offset: number, size: number): Promise<ArrayBuffer>
+	/**
+	 * Records a buffer-to-buffer copy of `size` bytes from `source` to `destination` outside any compute pass.
+	 *
+	 * @remarks
+	 * Mirrors `GPUCommandEncoder.copyBufferToBuffer`. The source buffer needs `WGSL_USAGE.source`, the
+	 * destination buffer needs `WGSL_USAGE.destination`, and the two must be distinct buffers. Default:
+	 * `0` for each slice's `offset`. Thrown when a slice is not an object, a buffer lacks its usage,
+	 * both slices hold one buffer, an offset is not a non-negative safe multiple of 4, `size` is not a
+	 * safe multiple of 4 and at least 4, or either range passes its buffer's end, with code `ARGUMENT`.
+	 * Thrown when the batch is `submitted` or `aborted`, with code `VALIDATION`. Thrown when the
+	 * session is destroyed, with code `DESTROYED`, and when the session has failed, with the failure's
+	 * own code.
+	 *
+	 * @param source - The buffer and byte offset to copy from
+	 * @param destination - The buffer and byte offset to copy to
+	 * @param size - The byte count to copy
+	 */
+	copy(source: WGSLSlice, destination: WGSLSlice, size: number): void
+	/**
+	 * Records a zero fill of a range of `buffer` outside any compute pass.
+	 *
+	 * @remarks
+	 * Mirrors `GPUCommandEncoder.clearBuffer`. The buffer needs `WGSL_USAGE.destination`. Default: `0`
+	 * for `offset`, and `buffer.size - offset` for `size`, so `clear(buffer)` zeroes the whole buffer.
+	 * Thrown when the buffer lacks its usage, `offset` is not a non-negative safe multiple of 4, the
+	 * resolved size is not a safe multiple of 4 and at least 4, or the range passes the buffer's end,
+	 * with code `ARGUMENT`; `clear(buffer, buffer.size)` resolves a size of `0` and throws with code
+	 * `ARGUMENT`. Thrown when the batch is `submitted` or `aborted`, with code `VALIDATION`. Thrown
+	 * when the session is destroyed, with code `DESTROYED`, and when the session has failed, with the
+	 * failure's own code.
+	 *
+	 * @param buffer - The buffer to zero
+	 * @param offset - The byte offset where the zero fill starts
+	 * @param size - The byte count to zero
+	 */
+	clear(buffer: GPUBuffer, offset?: number, size?: number): void
 	/** Hands the recorded commands to the device queue. */
 	submit(): void
 	/** Submits the batch and resolves when the device finishes it. */

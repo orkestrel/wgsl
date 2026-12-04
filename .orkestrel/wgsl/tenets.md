@@ -5,7 +5,7 @@ The architectural boundaries for `@orkestrel/wgsl`, set by the deep-round brief 
 ## Real WGSL, TypeScript declarations
 
 - **Every statement is WGSL text an author wrote.** TypeScript declares shapes and links fragments; it never writes a statement.
-  - The package generates exactly four kinds of text: the uniform `struct` declaration, the `@group`/`@binding` lines, the `enable` directives, and the `@compute @workgroup_size(...)` attribute with the entry input struct.
+  - The package generates exactly four kinds of text: the uniform `struct` declaration, the `@group`/`@binding` lines, the `enable` directives, and the `@compute @workgroup_size(...)` attribute with the entry input structs.
   - Function bodies, helper functions, and entry bodies arrive as WGSL strings and reach Dawn unchanged.
 - **Dawn is the only WGSL parser.** Tint's compiler and `GPUShaderModule.getCompilationInfo()` validate syntax, types, and uniformity. The package reads their messages and maps them to `WGSLError` code `COMPILE`.
 

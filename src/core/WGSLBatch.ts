@@ -7,16 +7,23 @@ import type {
 	WGSLGrid,
 	WGSLRead,
 	WGSLSlabInterface,
+	WGSLSlice,
 	WGSLSlotMap,
 	WGSLStruct,
 	WGSLValueMap,
 } from './types.js'
-import { errorToMessage, isNonNegativeInteger, isSafeInteger, preview } from '@orkestrel/contract'
+import {
+	errorToMessage,
+	isNonNegativeInteger,
+	isObject,
+	isSafeInteger,
+	preview,
+} from '@orkestrel/contract'
 import { WGSL_MAP, WGSL_USAGE } from './constants.js'
 import { WGSLError } from './errors.js'
 
 /**
- * Records one command encoder's worth of dispatches and buffer reads, then submits them together.
+ * Records one command encoder's worth of dispatches, copies, clears, and reads, then submits them together.
  *
  * @remarks
  * The batch owns its command encoder and its compute pass, and keeps one pass open across
@@ -24,14 +31,19 @@ import { WGSLError } from './errors.js'
  * previous one. Each dispatch writes its uniform values to the session's slab and binds them through
  * the 5-argument `setBindGroup(1, group, offsets, 0, 1)` overload. When the slab is full, the batch
  * ends its pass, uploads the slab, submits, clears the slab, and opens a fresh encoder. The pass
- * ends before each `read` copy. Every upload and submit sits between a synchronous push and pop of a
- * `validation` and an `out-of-memory` error scope; a device error on a submitted command buffer
- * moves the session to `failed` with code `VALIDATION`. `read` resolves after the submission to a
- * caller-owned copy of the bytes. Thrown with code `VALIDATION` when a call other than `abort` or
- * `execute` arrives after `submit` or `abort`; with code `ARGUMENT` for a malformed grid or read
- * range; and with code `LIMIT` when a grid axis passes the device's
- * `maxComputeWorkgroupsPerDimension`. Open a batch through `session.batch()`, which supplies the
- * options.
+ * ends before each `read`, `copy`, and `clear`, which record `copyBufferToBuffer` and `clearBuffer`
+ * on the encoder; the next `encode` begins a new pass and sets its pipeline and groups again. Every
+ * upload and submit sits between a synchronous push and pop of a `validation` and an `out-of-memory`
+ * error scope; a device error on a submitted command buffer moves the session to `failed` with code
+ * `VALIDATION`. `read` resolves after the submission to a caller-owned copy of the bytes. Each
+ * `read`, `copy`, and `clear` checks the session, the batch, its buffers' usages, and its offsets,
+ * sizes, and ranges before it records anything, so a refused call leaves the open pass in place.
+ * Thrown with code `VALIDATION` when a call other than `abort` or `execute` arrives after `submit`
+ * or `abort`; with code `ARGUMENT` for a malformed grid, a malformed `read`, `copy`, or `clear`
+ * range, a buffer without the usage the call needs, or a `copy` between one buffer and itself; with
+ * code `DESTROYED` after the session's `destroy`; and with code `LIMIT` when a grid axis passes the
+ * device's `maxComputeWorkgroupsPerDimension`. Open a batch through `session.batch()`, which
+ * supplies the options.
  *
  * @example
  * ```ts
@@ -138,30 +150,10 @@ export class WGSLBatch implements WGSLBatchInterface {
 
 	read(buffer: GPUBuffer, offset: number, size: number): Promise<ArrayBuffer> {
 		this.#check()
-		if ((buffer.usage & WGSL_USAGE.source) === 0) {
-			throw new WGSLError(
-				`A read needs a buffer with the source usage (WGSL_USAGE.source), so the batch can copy it; its usage is ${buffer.usage}.`,
-				{ code: 'ARGUMENT', context: { usage: buffer.usage } },
-			)
-		}
-		if (!isNonNegativeInteger(offset) || !isSafeInteger(offset) || offset % 4 !== 0) {
-			throw new WGSLError(
-				`A read starts at ${preview(offset)}; a read offset must be a non-negative safe multiple of 4 bytes.`,
-				{ code: 'ARGUMENT', context: { offset } },
-			)
-		}
-		if (!isSafeInteger(size) || size < 4 || size % 4 !== 0) {
-			throw new WGSLError(
-				`A read spans ${preview(size)} bytes; a read size must be a safe multiple of 4 bytes, at least 4.`,
-				{ code: 'ARGUMENT', context: { size } },
-			)
-		}
-		if (offset + size > buffer.size) {
-			throw new WGSLError(
-				`A read ends at byte ${offset + size}, past its buffer's ${buffer.size} bytes; shorten the range.`,
-				{ code: 'ARGUMENT', context: { offset, size, length: buffer.size } },
-			)
-		}
+		this.#checkUsage(buffer, 'source', 'read')
+		this.#checkOffset(offset, 'read')
+		this.#checkSize(size, 'read')
+		this.#checkRange(buffer, offset, size, 'read')
 		this.#close()
 		const staging = this.#options.lease(size)
 		this.#encoder.copyBufferToBuffer(buffer, offset, staging, 0, size)
@@ -170,6 +162,35 @@ export class WGSLBatch implements WGSLBatchInterface {
 		result.promise.catch(() => undefined)
 		this.#reads.push([staging, size, result])
 		return result.promise
+	}
+
+	copy(source: WGSLSlice, destination: WGSLSlice, size: number): void {
+		this.#check()
+		const [from, start] = this.#readSlice(source, 'source', 'copy source')
+		const [to, at] = this.#readSlice(destination, 'destination', 'copy destination')
+		if (from === to) {
+			throw new WGSLError(
+				'A copy reads and writes one buffer; copy between two distinct buffers, or stage the range through a second buffer.',
+				{ code: 'ARGUMENT', context: { label: from.label } },
+			)
+		}
+		this.#checkSize(size, 'copy')
+		this.#checkRange(from, start, size, 'copy source')
+		this.#checkRange(to, at, size, 'copy destination')
+		this.#close()
+		this.#encoder.copyBufferToBuffer(from, start, to, at, size)
+	}
+
+	clear(buffer: GPUBuffer, offset?: number, size?: number): void {
+		this.#check()
+		this.#checkUsage(buffer, 'destination', 'clear')
+		const start = offset ?? 0
+		this.#checkOffset(start, 'clear')
+		const length = size ?? buffer.size - start
+		this.#checkSize(length, 'clear')
+		this.#checkRange(buffer, start, length, 'clear')
+		this.#close()
+		this.#encoder.clearBuffer(buffer, start, length)
 	}
 
 	submit(): void {
@@ -218,6 +239,61 @@ export class WGSLBatch implements WGSLBatchInterface {
 				{ code: 'VALIDATION', context: { status: this.#status } },
 			)
 		}
+	}
+
+	// Throws an ARGUMENT error unless the value is a buffer carrying the named WGSL_USAGE bit.
+	#checkUsage(buffer: GPUBuffer, usage: keyof typeof WGSL_USAGE, operation: string): void {
+		if (isObject(buffer) && (buffer.usage & WGSL_USAGE[usage]) !== 0) return
+		const received = isObject(buffer) ? buffer.usage : undefined
+		throw new WGSLError(
+			`A ${operation} needs a buffer with the ${usage} usage (WGSL_USAGE.${usage}); its usage is ${preview(received)}.`,
+			{ code: 'ARGUMENT', context: { usage: received } },
+		)
+	}
+
+	// Throws an ARGUMENT error unless the offset is a non-negative safe multiple of 4 bytes.
+	#checkOffset(offset: number, operation: string): void {
+		if (isNonNegativeInteger(offset) && isSafeInteger(offset) && offset % 4 === 0) return
+		throw new WGSLError(
+			`A ${operation} starts at ${preview(offset)}; a ${operation} offset must be a non-negative safe multiple of 4 bytes.`,
+			{ code: 'ARGUMENT', context: { offset } },
+		)
+	}
+
+	// Throws an ARGUMENT error unless the size is a safe multiple of 4 bytes, at least 4.
+	#checkSize(size: number, operation: string): void {
+		if (isSafeInteger(size) && size >= 4 && size % 4 === 0) return
+		throw new WGSLError(
+			`A ${operation} spans ${preview(size)} bytes; a ${operation} size must be a safe multiple of 4 bytes, at least 4.`,
+			{ code: 'ARGUMENT', context: { size } },
+		)
+	}
+
+	// Throws an ARGUMENT error when the range passes the buffer's end.
+	#checkRange(buffer: GPUBuffer, offset: number, size: number, operation: string): void {
+		if (offset + size <= buffer.size) return
+		throw new WGSLError(
+			`A ${operation} ends at byte ${offset + size}, past its buffer's ${buffer.size} bytes; shorten the range.`,
+			{ code: 'ARGUMENT', context: { offset, size, length: buffer.size } },
+		)
+	}
+
+	// Reads a slice's buffer and offset once, refusing a non-object slice, a missing usage, and a malformed offset.
+	#readSlice(
+		slice: WGSLSlice,
+		usage: keyof typeof WGSL_USAGE,
+		operation: string,
+	): readonly [buffer: GPUBuffer, offset: number] {
+		if (!isObject(slice)) {
+			throw new WGSLError(
+				`A ${operation} must be a slice such as { buffer, offset: 0 }; received ${preview(slice)}.`,
+				{ code: 'ARGUMENT', context: { slice } },
+			)
+		}
+		const { buffer, offset = 0 } = slice
+		this.#checkUsage(buffer, usage, operation)
+		this.#checkOffset(offset, operation)
+		return [buffer, offset]
 	}
 
 	// Throws an ARGUMENT error for a malformed dispatch grid.

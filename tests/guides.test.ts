@@ -49,8 +49,11 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'const pending = second.read(buffer, 0, 256)',
 	'second.abort()',
 	"await pending.catch((error) => error.code) // 'ABORT'",
-	"'\\tdestination[index] = sum(invocation, widen(source[index]));',",
+	"'\\tdestination[index] = sumPartials(invocation, widenHalf(source[index]));',",
 	'uses: [WGSL_HALF, WGSL_SUM],',
+	'batch.copy({ buffer: work, offset: 256 }, { buffer: stash }, 256)',
+	'batch.clear(work, 256, 256)',
+	'const bytes = batch.read(stash, 0, 256)',
 ])
 
 await new GuideCommand({
@@ -331,6 +334,31 @@ await new GuideCommand({
 			expect(counter.count('queue.submit')).toBe(1)
 		})
 
+		it('records the copy and the clear the batch fence documents, then the read', async () => {
+			const counter = new WGSLCounter()
+			const { device } = counter
+			const session = createWGSLSession(device)
+			const usage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+			const work = device.createBuffer({ size: 1024, usage })
+			const stash = device.createBuffer({ size: 1024, usage })
+			const batch = session.batch()
+			batch.copy({ buffer: work, offset: 256 }, { buffer: stash }, 256)
+			batch.clear(work, 256, 256)
+			batch.clear(work)
+			const bytes = batch.read(stash, 0, 256)
+			await batch.execute()
+			expect((await bytes).byteLength).toBe(256)
+			expect(counter.copies.calls.slice(0, 1)).toStrictEqual([[work, 256, stash, 0, 256]])
+			expect(counter.clears.calls).toStrictEqual([
+				[work, 256, 256],
+				[work, 0, 1024],
+			])
+			expect(() => batch.copy({ buffer: work }, { buffer: work }, 4)).toThrow(
+				expect.objectContaining({ code: 'VALIDATION' }),
+			)
+			await session.destroy()
+		})
+
 		it('links WGSL_HALF and WGSL_SUM and renders the subgroups variant only when it is active', async () => {
 			const program = createWGSLProgram({
 				name: 'total',
@@ -339,7 +367,7 @@ await new GuideCommand({
 					size: [64, 1, 1],
 					source: [
 						'\tlet index = invocation.local_invocation_index;',
-						'\tdestination[index] = sum(invocation, widen(source[index]));',
+						'\tdestination[index] = sumPartials(invocation, widenHalf(source[index]));',
 					].join('\n'),
 				},
 				slots: {
@@ -351,7 +379,9 @@ await new GuideCommand({
 			})
 			expect(program.fragments).toStrictEqual([WGSL_HALF, WGSL_SUM])
 			const plain = renderWGSLProgram(program, { f16: false, subgroups: false })
-			expect(plain).toContain('\tdestination[index] = sum(invocation, widen(source[index]));')
+			expect(plain).toContain(
+				'\tdestination[index] = sumPartials(invocation, widenHalf(source[index]));',
+			)
 			expect(plain).toContain(WGSL_HALF.source)
 			expect(plain).toContain(WGSL_SUM.source)
 			expect(plain).not.toContain('enable ')

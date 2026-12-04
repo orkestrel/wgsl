@@ -10,15 +10,19 @@ import {
 import {
 	createDawnComposedRun,
 	createDawnDiamondRun,
+	DAWN_BARRIER_RUN,
 	DAWN_BROKEN_RUN,
+	DAWN_DIVERGENT_RUN,
 	DAWN_FAULT_RUN,
 	DAWN_FLUSH_RUN,
 	DAWN_HALF_RUN,
 	DAWN_LONG_RUN,
 	DAWN_PEAK_RUN,
 	DAWN_PLACE_RUN,
+	DAWN_POINTER_RUN,
 	DAWN_POOL_RUN,
 	DAWN_REWRITE_RUN,
+	DAWN_SLICE_RUN,
 	DAWN_STEADY_RUN,
 	DAWN_SUM_RUN,
 	DAWN_WRITE_RUN,
@@ -39,7 +43,7 @@ const DAWN_CREATIONS: readonly string[] = Object.freeze([
 // The queue calls whose order shows where a write made while a batch is open lands among its submissions.
 const DAWN_QUEUE_ORDER: readonly string[] = Object.freeze(['queue.writeBuffer', 'queue.submit'])
 
-describe('Dawn M2 execution', () => {
+describe('Dawn execution', () => {
 	beforeAll(async () => {
 		const { page } = await DAWN_SUITE.start()
 		await installDawnScenarios(page)
@@ -227,6 +231,49 @@ describe('Dawn M2 execution', () => {
 			expect(requireValue(second).reads).toStrictEqual(expected)
 			expect(requireValue(second).distinct).toBe(true)
 			expect(requireValue(second).calls.filter((call) => call === 'createBuffer')).toHaveLength(2)
+		})
+	})
+
+	describe('uniform dispatch builtins, workgroup pointers, and batch copy and clear', () => {
+		it('compiles readPlace(dispatch) ahead of an early return and a barrier loop and writes each place its loop passes', async () => {
+			const { page } = await DAWN_SUITE.host
+			const result = await evaluateDawnProgram(page, DAWN_BARRIER_RUN)
+			expect(result.failure).toBeUndefined()
+			expect(result.error).toBeUndefined()
+			expect(requireValue(result.batches[0]).reads).toStrictEqual([[1, 2, 99, 0, 0, 0]])
+		})
+
+		it('refuses a barrier past a return on local_invocation_index with COMPILE', async () => {
+			const { page } = await DAWN_SUITE.host
+			const result = await evaluateDawnProgram(page, DAWN_DIVERGENT_RUN)
+			expect(requireValue(result.failure, 'the COMPILE failure').code).toBe('COMPILE')
+			expect(result.batches).toStrictEqual([])
+		})
+
+		it('takes a ptr<workgroup, f32> in an entry beside WGSL_SUM and WGSL_PLACE storage and hands every value the 2080 total', async () => {
+			const { page } = await DAWN_SUITE.host
+			const result = await evaluateDawnProgram(page, DAWN_POINTER_RUN)
+			expect(result.failure).toBeUndefined()
+			expect(result.error).toBeUndefined()
+			const [words] = requireValue(result.batches[0]).reads
+			expect(computeWGSLFloats(requireValue(words))).toStrictEqual(
+				Array.from({ length: 64 }, () => 2080),
+			)
+		})
+
+		it('reads two dispatch slices and two cleared slices through one copy-coalesced readout in one read', async () => {
+			const { page } = await DAWN_SUITE.host
+			const result = await evaluateDawnProgram(page, DAWN_SLICE_RUN)
+			expect(result.failure).toBeUndefined()
+			expect(result.error).toBeUndefined()
+			const batch = requireValue(result.batches[0])
+			expect(batch.reads).toStrictEqual([
+				[100, 101, 102, 103, 200, 201, 202, 203, 0, 0, 0, 0, 0, 0, 0, 0],
+			])
+			expect(batch.calls.filter((call) => call === 'encoder.clearBuffer')).toHaveLength(2)
+			expect(batch.calls.filter((call) => call === 'encoder.beginComputePass')).toHaveLength(1)
+			expect(batch.calls.filter((call) => call === 'encoder.copyBufferToBuffer')).toHaveLength(4)
+			expect(batch.calls.filter((call) => call === 'queue.submit')).toHaveLength(1)
 		})
 	})
 

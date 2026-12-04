@@ -11,7 +11,20 @@ import type {
 	WGSLSlotMap,
 	WGSLStatementInterface,
 } from './types.js'
-import { errorToMessage, isSafeInteger, preview } from '@orkestrel/contract'
+import type { OptionFieldsFor } from '@orkestrel/contract'
+import {
+	defaultOption,
+	errorToMessage,
+	groupOption,
+	isBoolean,
+	isNumber,
+	isSafeInteger,
+	optionalGroupOption,
+	optionalOption,
+	optionFaultToError,
+	preview,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { WGSL_EXTENSIONS, WGSL_STAGE, WGSL_UNIFORM_SIZE, WGSL_USAGE } from './constants.js'
 import { isWGSLError, WGSLError } from './errors.js'
 import { renderWGSLProgram } from './helpers.js'
@@ -33,13 +46,17 @@ import { WGSLStatement } from './WGSLStatement.js'
  * `open`. Thrown with code `LIMIT` when a program's workgroup size or slot count passes the device's
  * limits, and with code `VALIDATION` from `batch()` while another batch is open. A device failure on
  * a submitted batch, or the device's `lost` promise, moves the session to `failed`, making
- * `prepare`, `batch`, and any open batch's `encode`, `read`, and `submit` throw that failure while
+ * `prepare`, `batch`, and any open batch's `encode`, `read`, `copy`, `clear`, and `submit` throw that failure while
  * `destroy` resolves. `destroy` moves the session to `destroyed` at once, aborts the open batch,
  * waits for submitted work and reads, and destroys the uniform buffer and the staging buffers the
  * session created; a repeated `destroy` returns the same promise, settled `abort` and `execute`
  * replay their batch's own settlement, and `prepare`, `batch`, `encode`, `read`, and `submit` throw
- * with code `DESTROYED`. Thrown with code `ARGUMENT`
- * from the constructor when `uniform.size` is not a positive safe multiple of 4.
+ * with code `DESTROYED`, and so do `copy` and `clear` on its batch. The constructor reads its options
+ * through `resolveOptions` and throws with code `ARGUMENT`, carrying the option fault as `cause`,
+ * when `options` is not a record, when a key is not `extensions` or `uniform` at the top level, `f16`
+ * or `subgroups` inside `extensions`, or `size` inside `uniform`, when an `extensions` value is not a
+ * boolean, and when `uniform.size` is `null` or not a number. It throws with code `ARGUMENT` and the
+ * received `size` in `context` when `uniform.size` is not a positive safe multiple of 4.
  *
  * @example
  * ```ts
@@ -73,14 +90,35 @@ export class WGSLSession implements WGSLSessionInterface {
 	 * @param options - The extensions to switch off and the slab's byte size
 	 */
 	constructor(device: GPUDevice, options?: WGSLSessionOptions) {
-		const size = options?.uniform?.size ?? WGSL_UNIFORM_SIZE
-		if (!isSafeInteger(size) || size < 4 || size % 4 !== 0) {
-			throw new WGSLError(
-				`A session's uniform size must be a positive safe multiple of 4 bytes; received ${preview(size)}.`,
-				{ code: 'ARGUMENT', context: { size } },
-			)
-		}
-		const requested = options?.extensions
+		const resolved = resolveOptions(
+			options,
+			{
+				extensions: optionalGroupOption({
+					f16: optionalOption(isBoolean),
+					subgroups: optionalOption(isBoolean),
+				}),
+				uniform: groupOption({ size: defaultOption(isNumber, WGSL_UNIFORM_SIZE) }),
+			} satisfies OptionFieldsFor<WGSLSessionOptions>,
+			{
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'createWGSLSession')
+					return new WGSLError(`The session options are malformed: ${cause.message}`, {
+						code: 'ARGUMENT',
+						context: { reason: fault.reason, path: fault.path },
+						cause,
+					})
+				},
+				check: ({ uniform: { size } }) => {
+					if (isSafeInteger(size) && size >= 4 && size % 4 === 0) return
+					throw new WGSLError(
+						`A session's uniform size must be a positive safe multiple of 4 bytes; received ${preview(size)}.`,
+						{ code: 'ARGUMENT', context: { size } },
+					)
+				},
+			},
+		)
+		const size = resolved.uniform.size
+		const requested = resolved.extensions
 		const features = device.features
 		const usage = WGSL_USAGE.uniform | WGSL_USAGE.destination
 		const entry: GPUBindGroupLayoutEntry = {

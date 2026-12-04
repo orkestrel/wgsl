@@ -205,10 +205,13 @@ describe('renderWGSLProgram', () => {
 				'\tscale: f32,',
 				'}',
 				'',
-				'struct Invocation {',
-				'\t@builtin(local_invocation_index) local_invocation_index: u32,',
+				'struct Dispatch {',
 				'\t@builtin(workgroup_id) workgroup_id: vec3u,',
 				'\t@builtin(num_workgroups) num_workgroups: vec3u,',
+				'}',
+				'',
+				'struct Invocation {',
+				'\t@builtin(local_invocation_index) local_invocation_index: u32,',
 				'}',
 				'',
 				'@group(0) @binding(0) var<storage, read> source: array<f32>;',
@@ -220,7 +223,7 @@ describe('renderWGSLProgram', () => {
 				'}',
 				'',
 				'@compute @workgroup_size(64, 1, 1)',
-				'fn main(invocation: Invocation) {',
+				'fn main(invocation: Invocation, dispatch: Dispatch) {',
 				'\tdestination[invocation.local_invocation_index] = square(shape.scale);',
 				'}',
 				'',
@@ -247,6 +250,26 @@ describe('renderWGSLProgram', () => {
 		expect(text).not.toContain(HALF.source)
 		expect(text).toContain('\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,')
 		expect(text).toContain('\t@builtin(subgroup_size) subgroup_size: u32,')
+	})
+
+	it('keeps the subgroup builtins in Invocation and only the uniform workgroup builtins in Dispatch', () => {
+		const text = renderWGSLProgram(VARIANTS, { f16: false, subgroups: true })
+		expect(text).toContain(
+			[
+				'struct Dispatch {',
+				'\t@builtin(workgroup_id) workgroup_id: vec3u,',
+				'\t@builtin(num_workgroups) num_workgroups: vec3u,',
+				'}',
+				'',
+				'struct Invocation {',
+				'\t@builtin(local_invocation_index) local_invocation_index: u32,',
+				'\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,',
+				'\t@builtin(subgroup_size) subgroup_size: u32,',
+				'}',
+			].join('\n'),
+		)
+		expect(text).toContain('fn main(invocation: Invocation, dispatch: Dispatch) {')
+		expect(text.split('@builtin(workgroup_id)')).toHaveLength(2)
 	})
 
 	it('emits no enable directive and the default bodies when no extension is active', () => {

@@ -442,9 +442,9 @@ describe('WGSL_COPY_PROGRAM', () => {
 	it('links the diamond program with WGSL_HALF once, before WGSL_TOTAL_FRAGMENT', () => {
 		expect(WGSL_DIAMOND_PROGRAM.fragments).toStrictEqual([WGSL_HALF, WGSL_SUM, WGSL_TOTAL_FRAGMENT])
 		const text = renderWGSLProgram(WGSL_DIAMOND_PROGRAM, { f16: false, subgroups: false })
-		expect(text.split('fn widen(bits: u32) -> f32 {')).toHaveLength(2)
+		expect(text.split('fn widenHalf(bits: u32) -> f32 {')).toHaveLength(2)
 		expect(WGSL_COMPOSED_PROGRAM.fragments).toStrictEqual([WGSL_PEAK, WGSL_PLACE])
-		expect(requireValue(WGSL_COMPOSED_PROGRAM.fragments[0]).name).toBe('peak')
+		expect(requireValue(WGSL_COMPOSED_PROGRAM.fragments[0]).name).toBe('peakPartials')
 	})
 })
 

@@ -52,7 +52,7 @@ describe('session matrix', () => {
 		it('carries no structural finding or witnessed conflict', () => {
 			const findings = scanMatrix(MATRIX)
 			expect(findings).toStrictEqual([])
-			expect(MATRIX.rows).toHaveLength(43)
+			expect(MATRIX.rows).toHaveLength(51)
 		})
 
 		it('rules every state, event, device, and handle cell once, reachable from open, with destroyed terminal', () => {
@@ -140,9 +140,9 @@ describe('session matrix', () => {
 			}
 		})
 
-		it('catches an event the matrix omits', () => {
+		it.for(['lose', 'copy', 'clear'])('catches the matrix omitting the %s event', (event) => {
 			const silent = filterMatrixRows(MATRIX, (row) =>
-				row.checks.every((check) => check.value !== 'lose'),
+				row.checks.every((check) => check.value !== event),
 			)
 			expect(scanMatrixUnlisted(silent, 'event', WGSL_SESSION_EVENTS)).toHaveLength(1)
 		})

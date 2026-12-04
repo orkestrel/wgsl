@@ -144,14 +144,17 @@ export const WGSL_STAGE = Object.freeze({ compute: 0x0004 } as const)
 export const WGSL_UNIFORM_SIZE = 65_536
 
 /**
- * Holds the fragment that reads a workgroup's two-axis index from the entry input struct.
+ * Holds the fragment that reads a workgroup's two-axis index from the entry's `Dispatch` struct.
  *
  * @remarks
- * It declares `fn place(invocation: Invocation) -> u32`, which returns
- * `invocation.workgroup_id.x + invocation.workgroup_id.y * invocation.num_workgroups.x`, the
- * statement of infer's `readPlace` recast onto the `Invocation` struct. Pair it with
- * `computeWGSLGrid`, and multiply by the workgroup size and add `local_invocation_index` for an
- * invocation's index. It reads no binding and no uniform member.
+ * It declares `fn readPlace(dispatch: Dispatch) -> u32`, which returns
+ * `dispatch.workgroup_id.x + dispatch.workgroup_id.y * dispatch.num_workgroups.x`, the statement of
+ * `@orkestrel/infer`'s `readPlace`. `Dispatch` holds only values that stay uniform across a
+ * workgroup, so a call that returns early on the result stays in uniform control flow before a
+ * later `workgroupBarrier()`. `Invocation` holds the per-lane builtins and is not a parameter. Pair
+ * the fragment with `computeWGSLGrid`, and multiply by the workgroup size and add
+ * `invocation.local_invocation_index` for an invocation's index. It reads no binding and no uniform
+ * member.
  *
  * @example
  * ```ts
@@ -159,10 +162,10 @@ export const WGSL_UNIFORM_SIZE = 65_536
  * ```
  */
 export const WGSL_PLACE: WGSLFragment = Object.freeze({
-	name: 'place',
+	name: 'readPlace',
 	source: [
-		'fn place(invocation: Invocation) -> u32 {',
-		'\treturn invocation.workgroup_id.x + invocation.workgroup_id.y * invocation.num_workgroups.x;',
+		'fn readPlace(dispatch: Dispatch) -> u32 {',
+		'\treturn dispatch.workgroup_id.x + dispatch.workgroup_id.y * dispatch.num_workgroups.x;',
 		'}',
 	].join('\n'),
 	uses: Object.freeze([]),
@@ -172,13 +175,16 @@ export const WGSL_PLACE: WGSLFragment = Object.freeze({
  * Holds the fragment that sums one `f32` value from each invocation of a 64-invocation workgroup.
  *
  * @remarks
- * It declares `var<workgroup> sums: array<f32, 64>` and
- * `fn sum(invocation: Invocation, value: f32) -> f32`, which returns the workgroup's total to every
- * invocation. The entry's workgroup size must hold 64 invocations, and every invocation must call
- * it from uniform control flow. The default body reduces in a tree of halving strides. The
+ * It declares `var<workgroup> sumShared: array<f32, 64>`, 256 bytes, and
+ * `fn sumPartials(invocation: Invocation, value: f32) -> f32`, which returns the workgroup's total
+ * to every invocation. The entry's workgroup size must hold 64 invocations, and every invocation
+ * must call it from uniform control flow. It takes `Invocation` and never `Dispatch`, because it
+ * reads only `local_invocation_index` and, in the variant, `subgroup_invocation_id`. The default
+ * body reduces in a tree of halving strides. The
  * `subgroups` variant stores each subgroup's `subgroupAdd` partial at its first invocation's index
- * and `0.0` elsewhere, and invocation 0 adds the 64 entries in index order between 2 barriers, so
- * its rounding order differs from the default body's. It reads no binding and no uniform member.
+ * and `0.0` elsewhere, and invocation 0 adds the 64 entries in index order between 2 barriers; the
+ * variant is `reordered`, so its rounding order differs from the default body's. It reads no
+ * binding and no uniform member.
  *
  * @example
  * ```ts
@@ -186,21 +192,21 @@ export const WGSL_PLACE: WGSLFragment = Object.freeze({
  * ```
  */
 export const WGSL_SUM: WGSLFragment = Object.freeze({
-	name: 'sum',
+	name: 'sumPartials',
 	source: [
-		'var<workgroup> sums: array<f32, 64>;',
+		'var<workgroup> sumShared: array<f32, 64>;',
 		'',
-		'fn sum(invocation: Invocation, value: f32) -> f32 {',
+		'fn sumPartials(invocation: Invocation, value: f32) -> f32 {',
 		'\tlet local = invocation.local_invocation_index;',
-		'\tsums[local] = value;',
+		'\tsumShared[local] = value;',
 		'\tworkgroupBarrier();',
 		'\tfor (var stride = 32u; stride > 0u; stride = stride >> 1u) {',
 		'\t\tif (local < stride) {',
-		'\t\t\tsums[local] = sums[local] + sums[local + stride];',
+		'\t\t\tsumShared[local] = sumShared[local] + sumShared[local + stride];',
 		'\t\t}',
 		'\t\tworkgroupBarrier();',
 		'\t}',
-		'\tlet total = sums[0];',
+		'\tlet total = sumShared[0];',
 		'\tworkgroupBarrier();',
 		'\treturn total;',
 		'}',
@@ -209,22 +215,22 @@ export const WGSL_SUM: WGSLFragment = Object.freeze({
 	variant: Object.freeze({
 		extension: 'subgroups',
 		source: [
-			'var<workgroup> sums: array<f32, 64>;',
+			'var<workgroup> sumShared: array<f32, 64>;',
 			'',
-			'fn sum(invocation: Invocation, value: f32) -> f32 {',
+			'fn sumPartials(invocation: Invocation, value: f32) -> f32 {',
 			'\tlet local = invocation.local_invocation_index;',
 			'\tlet partial = subgroupAdd(value);',
-			'\tsums[local] = select(0.0, partial, invocation.subgroup_invocation_id == 0u);',
+			'\tsumShared[local] = select(0.0, partial, invocation.subgroup_invocation_id == 0u);',
 			'\tworkgroupBarrier();',
 			'\tif (local == 0u) {',
 			'\t\tvar acc = 0.0;',
 			'\t\tfor (var i = 0u; i < 64u; i += 1u) {',
-			'\t\t\tacc = acc + sums[i];',
+			'\t\t\tacc = acc + sumShared[i];',
 			'\t\t}',
-			'\t\tsums[0] = acc;',
+			'\t\tsumShared[0] = acc;',
 			'\t}',
 			'\tworkgroupBarrier();',
-			'\tlet total = sums[0];',
+			'\tlet total = sumShared[0];',
 			'\tworkgroupBarrier();',
 			'\treturn total;',
 			'}',
@@ -236,13 +242,14 @@ export const WGSL_SUM: WGSLFragment = Object.freeze({
  * Holds the fragment that finds the largest `f32` value across the invocations of a 64-invocation workgroup.
  *
  * @remarks
- * It declares `var<workgroup> peaks: array<f32, 64>` and
- * `fn peak(invocation: Invocation, value: f32) -> f32`, which returns the workgroup's maximum to
- * every invocation. The entry's workgroup size must hold 64 invocations, and every invocation must
- * call it from uniform control flow. The default body reduces with `max` in a tree of halving
- * strides. The `subgroups` variant stores each subgroup's `subgroupMax` partial at its first
- * invocation's index and the lowest finite `f32` (`-3.4028234663852886e38`) elsewhere, and invocation 0 folds
- * the 64 entries with `max` between 2 barriers (matching `@orkestrel/infer`, so it returns `-3.4028234663852886e38`
+ * It declares `var<workgroup> peakShared: array<f32, 64>`, 256 bytes, and
+ * `fn peakPartials(invocation: Invocation, value: f32) -> f32`, which returns the workgroup's
+ * maximum to every invocation. The entry's workgroup size must hold 64 invocations, and every
+ * invocation must call it from uniform control flow. It takes `Invocation` and never `Dispatch`. The
+ * default body reduces with `max` in a tree of halving strides. The `subgroups` variant is
+ * `reordered`: it stores each subgroup's `subgroupMax` partial at its first invocation's index and
+ * the lowest finite `f32` (`-3.4028234663852886e38`) elsewhere, and invocation 0 folds the 64 entries
+ * with `max` between 2 barriers (matching `@orkestrel/infer`, so it returns `-3.4028234663852886e38`
  * rather than `-Infinity` when every input is `-Infinity`). It reads no binding and no uniform member.
  *
  * @example
@@ -251,21 +258,21 @@ export const WGSL_SUM: WGSLFragment = Object.freeze({
  * ```
  */
 export const WGSL_PEAK: WGSLFragment = Object.freeze({
-	name: 'peak',
+	name: 'peakPartials',
 	source: [
-		'var<workgroup> peaks: array<f32, 64>;',
+		'var<workgroup> peakShared: array<f32, 64>;',
 		'',
-		'fn peak(invocation: Invocation, value: f32) -> f32 {',
+		'fn peakPartials(invocation: Invocation, value: f32) -> f32 {',
 		'\tlet local = invocation.local_invocation_index;',
-		'\tpeaks[local] = value;',
+		'\tpeakShared[local] = value;',
 		'\tworkgroupBarrier();',
 		'\tfor (var stride = 32u; stride > 0u; stride = stride >> 1u) {',
 		'\t\tif (local < stride) {',
-		'\t\t\tpeaks[local] = max(peaks[local], peaks[local + stride]);',
+		'\t\t\tpeakShared[local] = max(peakShared[local], peakShared[local + stride]);',
 		'\t\t}',
 		'\t\tworkgroupBarrier();',
 		'\t}',
-		'\tlet largest = peaks[0];',
+		'\tlet largest = peakShared[0];',
 		'\tworkgroupBarrier();',
 		'\treturn largest;',
 		'}',
@@ -274,22 +281,22 @@ export const WGSL_PEAK: WGSLFragment = Object.freeze({
 	variant: Object.freeze({
 		extension: 'subgroups',
 		source: [
-			'var<workgroup> peaks: array<f32, 64>;',
+			'var<workgroup> peakShared: array<f32, 64>;',
 			'',
-			'fn peak(invocation: Invocation, value: f32) -> f32 {',
+			'fn peakPartials(invocation: Invocation, value: f32) -> f32 {',
 			'\tlet local = invocation.local_invocation_index;',
 			'\tlet partial = subgroupMax(value);',
-			'\tpeaks[local] = select(-3.4028234663852886e38, partial, invocation.subgroup_invocation_id == 0u);',
+			'\tpeakShared[local] = select(-3.4028234663852886e38, partial, invocation.subgroup_invocation_id == 0u);',
 			'\tworkgroupBarrier();',
 			'\tif (local == 0u) {',
 			'\t\tvar acc = -3.4028234663852886e38;',
 			'\t\tfor (var i = 0u; i < 64u; i += 1u) {',
-			'\t\t\tacc = max(acc, peaks[i]);',
+			'\t\t\tacc = max(acc, peakShared[i]);',
 			'\t\t}',
-			'\t\tpeaks[0] = acc;',
+			'\t\tpeakShared[0] = acc;',
 			'\t}',
 			'\tworkgroupBarrier();',
-			'\tlet largest = peaks[0];',
+			'\tlet largest = peakShared[0];',
 			'\tworkgroupBarrier();',
 			'\treturn largest;',
 			'}',
@@ -301,7 +308,8 @@ export const WGSL_PEAK: WGSLFragment = Object.freeze({
  * Holds the fragment that widens the IEEE 754 half-precision bits in the low 16 bits of a `u32` to an `f32`.
  *
  * @remarks
- * It declares `fn widen(bits: u32) -> f32`, which builds the result from integer bit operations, so
+ * It declares `fn widenHalf(bits: u32) -> f32`, which takes neither `Invocation` nor `Dispatch`
+ * and builds the result from integer bit operations, so
  * signed zeros, subnormals, infinities, and NaN payloads widen exactly and no `f16` extension is
  * needed. An exponent of `0x1f` keeps the fraction under an all-ones `f32` exponent, so infinities
  * stay infinite and NaN payloads survive. A subnormal half rebuilds its `f32` bits from
@@ -310,13 +318,13 @@ export const WGSL_PEAK: WGSLFragment = Object.freeze({
  *
  * @example
  * ```ts
- * WGSL_HALF.name // 'half'
+ * WGSL_HALF.name // 'widenHalf'
  * ```
  */
 export const WGSL_HALF: WGSLFragment = Object.freeze({
-	name: 'half',
+	name: 'widenHalf',
 	source: [
-		'fn widen(bits: u32) -> f32 {',
+		'fn widenHalf(bits: u32) -> f32 {',
 		'\tlet sign = (bits & 0x8000u) << 16u;',
 		'\tlet exponent = (bits >> 10u) & 0x1fu;',
 		'\tlet fraction = bits & 0x3ffu;',

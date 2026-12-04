@@ -72,13 +72,15 @@ export function collectWGSLFragments(roots: readonly WGSLFragment[]): readonly W
  *
  * @remarks
  * The text holds, in order: an `enable` directive for each extension a linked fragment's active
- * variant names, in `WGSL_EXTENSIONS` order; the uniform struct declaration; the `Invocation` entry
- * input struct, which carries `local_invocation_index`, `workgroup_id`, and `num_workgroups`, plus
+ * variant names, in `WGSL_EXTENSIONS` order; the uniform struct declaration; the `Dispatch` struct,
+ * which carries the workgroup-uniform builtins `workgroup_id` and `num_workgroups`; the
+ * `Invocation` struct, which carries the per-lane builtin `local_invocation_index`, plus
  * `subgroup_invocation_id` and `subgroup_size` when `enable subgroups;` is emitted; one
  * `@group(0) @binding(N)` storage line per slot in declaration order and the `@group(1) @binding(0)`
- * uniform line; each linked fragment's active body, unchanged; and the entry function, which takes
- * the input struct as `invocation`. A fragment's variant is active when `extensions` switches its
- * extension on.
+ * uniform line; each linked fragment's active body, unchanged; and the entry function
+ * `fn <entry>(invocation: Invocation, dispatch: Dispatch)`. The split lets a helper that takes only
+ * `dispatch` return early before a barrier without a per-lane value reaching that condition. A
+ * fragment's variant is active when `extensions` switches its extension on.
  *
  * @param program - The program to render
  * @param extensions - Whether each extension is active
@@ -107,11 +109,15 @@ export function renderWGSLProgram(
 				'\t@builtin(subgroup_size) subgroup_size: u32,',
 			]
 		: []
+	const dispatch = [
+		'struct Dispatch {',
+		'\t@builtin(workgroup_id) workgroup_id: vec3u,',
+		'\t@builtin(num_workgroups) num_workgroups: vec3u,',
+		'}',
+	]
 	const invocation = [
 		'struct Invocation {',
 		'\t@builtin(local_invocation_index) local_invocation_index: u32,',
-		'\t@builtin(workgroup_id) workgroup_id: vec3u,',
-		'\t@builtin(num_workgroups) num_workgroups: vec3u,',
 		...subgroups,
 		'}',
 	]
@@ -128,13 +134,14 @@ export function renderWGSLProgram(
 	const [x, y, z] = program.entry.size
 	const entry = [
 		`@compute @workgroup_size(${x}, ${y}, ${z})`,
-		`fn ${program.entry.name}(invocation: Invocation) {`,
+		`fn ${program.entry.name}(invocation: Invocation, dispatch: Dispatch) {`,
 		program.entry.source,
 		'}',
 	]
 	const sections = [
 		enabled.map((name) => `enable ${name};`).join('\n'),
 		program.uniform.struct.source,
+		dispatch.join('\n'),
 		invocation.join('\n'),
 		bindings.join('\n'),
 		...bodies,
@@ -148,8 +155,9 @@ export function renderWGSLProgram(
  *
  * @remarks
  * A program reads its workgroup's index as
- * `invocation.workgroup_id.x + invocation.workgroup_id.y * invocation.num_workgroups.x`, so a
- * workgroup past the total finds no work. A total of 0 gives one workgroup. Thrown with code
+ * `dispatch.workgroup_id.x + dispatch.workgroup_id.y * dispatch.num_workgroups.x`, which the
+ * `WGSL_PLACE` fragment declares as `readPlace(dispatch: Dispatch)`, so a workgroup past the total
+ * finds no work. A total of 0 gives one workgroup. Thrown with code
  * `ARGUMENT` when `total` is not a non-negative safe integer, `-0` included, or `limit` is not a
  * positive safe integer, and with code `LIMIT` when the total passes `limit * limit`.
  *

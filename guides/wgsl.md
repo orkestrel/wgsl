@@ -13,17 +13,20 @@ at the device's offset alignment and uploads them in one `queue.writeBuffer` cal
 
 The package generates four kinds of text and no other: the uniform `struct` declaration, the
 `@group` and `@binding` lines, the `enable` directives, and the entry declaration with its
-`Invocation` input struct. Every fragment body and entry body reaches the compiler unchanged, and
+`Dispatch` and `Invocation` input structs. Every fragment body and entry body reaches the compiler unchanged, and
 the compiler is the only WGSL parser. `src/core` reads no host global: the device arrives as an
 argument, and `WGSL_USAGE`, `WGSL_MAP`, and `WGSL_STAGE` mirror the WebGPU bit values the
 TypeScript library declares only as types. The source is [`src/core`](../src/core).
 
 `createWGSLSession` borrows a device and returns a `WGSLSession`. `prepare` compiles a program
 once per rendered text and returns a `WGSLStatement`, whose `bind` caches one storage bind group
-per set of slot ranges. `batch` opens the session's one `WGSLBatch`, which keeps a compute pass open between reads and
-flushes, flushes when the slab is full, copies `read` ranges into pooled staging buffers, and
-submits the remaining commands together. `WGSL_PLACE`, `WGSL_SUM`, `WGSL_PEAK`, and `WGSL_HALF` are
-fragments a program can use as written. The session never requests or destroys the device.
+per set of slot ranges. `batch` opens the session's one `WGSLBatch`, which keeps one compute pass
+open across consecutive dispatches, ends it before each copy, clear, and read, flushes when the slab
+is full, copies `read` ranges into pooled staging buffers, and submits the remaining commands
+together. `copy` and `clear` record the `copyBufferToBuffer` and `clearBuffer` commands between
+dispatches. `WGSL_PLACE`, `WGSL_SUM`,
+`WGSL_PEAK`, and `WGSL_HALF` are fragments a program can use as written. The session never requests
+or destroys the device. The `## Conventions` section fixes the rules every fragment follows.
 
 ## Surface
 
@@ -62,7 +65,8 @@ The declarations every factory and class conforms to, from [`types.ts`](../src/c
 | `WGSLBindingNode`        | interface | `{ next, binding }`                                                                        | Holds one level of a statement's bind cache: the next level for each slot's buffer, offset, and size, and the binding a complete path reaches. |
 | `WGSLStatementInterface` | interface | `{ program, pipeline, uniform, bind(), execute() }`                                        | Runs one prepared program on its session's device.                                                                                             |
 | `WGSLStatementOptions`   | interface | `{ program, pipeline, layout, uniform }`                                                   | Configures a statement: its program, its compute pipeline, its storage bind-group layout, and its uniform bind group.                          |
-| `WGSLBatchInterface`     | interface | `{ submitted, encode(), read(), submit(), execute(), abort() }`                            | Records dispatches and buffer reads into one submission.                                                                                       |
+| `WGSLSlice`              | interface | `{ buffer, offset? }`                                                                      | Locates a byte range's start inside a buffer.                                                                                                  |
+| `WGSLBatchInterface`     | interface | `{ submitted, encode(), read(), copy(), clear(), submit(), execute(), abort() }`           | Records dispatches, copies, clears, and reads into one submission.                                                                             |
 | `WGSLRead`               | type      | `readonly [ staging: GPUBuffer, size: number, result: PromiseWithResolvers<ArrayBuffer> ]` | Holds one read a batch recorded: the staging buffer its copy lands in, its byte count, and the caller's promise.                               |
 | `WGSLBatchOptions`       | interface | `{ slab, check, lease, restore, release, fail, track }`                                    | Configures a batch: the session's slab and the session hooks the batch reports its lifecycle to.                                               |
 | `WGSLSlabOptions`        | interface | `{ buffer, capacity }`                                                                     | Configures a uniform slab: the uniform buffer it uploads to and its byte capacity.                                                             |
@@ -84,7 +88,7 @@ The frozen code lists, extension map, WebGPU bit mirrors, and slab default, from
 | `WGSL_MAP`          | const | `Readonly<{ readonly read: 1; readonly write: 2; }>`                                                                                                                                        | Mirrors the WebGPU `GPUMapMode` bit values under one-word members.                                         |
 | `WGSL_STAGE`        | const | `Readonly<{ readonly compute: 4; }>`                                                                                                                                                        | Mirrors the WebGPU `GPUShaderStage` bit value of the compute stage.                                        |
 | `WGSL_UNIFORM_SIZE` | const | `65536`                                                                                                                                                                                     | Holds the default byte capacity of a session's uniform slab.                                               |
-| `WGSL_PLACE`        | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that reads a workgroup's two-axis index from the entry input struct.                    |
+| `WGSL_PLACE`        | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that reads a workgroup's two-axis index from the entry's `Dispatch` struct.             |
 | `WGSL_SUM`          | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that sums one `f32` value from each invocation of a 64-invocation workgroup.            |
 | `WGSL_PEAK`         | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that finds the largest `f32` value across the invocations of a 64-invocation workgroup. |
 | `WGSL_HALF`         | const | `WGSLFragment`                                                                                                                                                                              | Holds the fragment that widens the IEEE 754 half-precision bits in the low 16 bits of a `u32` to an `f32`. |
@@ -148,7 +152,7 @@ The session, its statements, and its batches, from [`WGSLSession.ts`](../src/cor
 | --------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `WGSLSession`   | class | `new (device: GPUDevice, options?: WGSLSessionOptions) => WGSLSessionInterface`                                                                           | Prepares programs as statements on a borrowed device and opens one batch of dispatches at a time.         |
 | `WGSLStatement` | class | `new <S extends WGSLSlotMap, F extends WGSLFieldMap>(session: WGSLSessionInterface, options: WGSLStatementOptions<S, F>) => WGSLStatementInterface<S, F>` | Runs one prepared program on its session's device and caches a storage bind group per set of slot ranges. |
-| `WGSLBatch`     | class | `new (device: GPUDevice, options: WGSLBatchOptions) => WGSLBatchInterface`                                                                                | Records one command encoder's worth of dispatches and buffer reads, then submits them together.           |
+| `WGSLBatch`     | class | `new (device: GPUDevice, options: WGSLBatchOptions) => WGSLBatchInterface`                                                                                | Records one command encoder's worth of dispatches, copies, clears, and reads, then submits them together. |
 
 ## Methods
 
@@ -179,13 +183,15 @@ The public methods of each behavioral interface, one table per interface.
 
 #### `WGSLBatchInterface`
 
-| Method    | Returns                | Summary                                                                      |
-| --------- | ---------------------- | ---------------------------------------------------------------------------- |
-| `encode`  | `void`                 | Records one dispatch of a bound statement.                                   |
-| `read`    | `Promise<ArrayBuffer>` | Records a copy of a buffer range and resolves to its bytes after submission. |
-| `submit`  | `void`                 | Hands the recorded commands to the device queue.                             |
-| `execute` | `Promise<void>`        | Submits the batch and resolves when the device finishes it.                  |
-| `abort`   | `void`                 | Discards the unsubmitted commands and rejects pending reads.                 |
+| Method    | Returns                | Summary                                                                                                  |
+| --------- | ---------------------- | -------------------------------------------------------------------------------------------------------- |
+| `encode`  | `void`                 | Records one dispatch of a bound statement.                                                               |
+| `read`    | `Promise<ArrayBuffer>` | Records a copy of a buffer range and resolves to its bytes after submission.                             |
+| `copy`    | `void`                 | Records a buffer-to-buffer copy of `size` bytes from `source` to `destination` outside any compute pass. |
+| `clear`   | `void`                 | Records a zero fill of a range of `buffer` outside any compute pass.                                     |
+| `submit`  | `void`                 | Hands the recorded commands to the device queue.                                                         |
+| `execute` | `Promise<void>`        | Submits the batch and resolves when the device finishes it.                                              |
+| `abort`   | `void`                 | Discards the unsubmitted commands and rejects pending reads.                                             |
 
 ## Layout
 
@@ -212,20 +218,31 @@ helpers, and the slab raise these codes:
 
 The session, its statements, and its batches add these codes:
 
-- `ARGUMENT` for a uniform size that is not a positive safe multiple of 4, a `bind` whose slot
-  names differ from the program's, a slot buffer without the `storage` usage, a storage offset off
-  the device's `minStorageBufferOffsetAlignment`, a range under 4 bytes, off a multiple of 4, or
-  past its buffer's end, a malformed dispatch grid, and a malformed `read` range.
+- `ARGUMENT` for session options that `resolveOptions` refuses, with the option fault as `cause`: an
+  `options` value that is not a record, a key outside `extensions`, `uniform`, `f16`, `subgroups`,
+  and `size` at its level, an extension value that is not a boolean, and a `uniform.size` that is
+  `null`, not a number, or not a positive safe multiple of 4.
+- `ARGUMENT` for a `bind` whose slot names differ from the program's, a slot buffer without the
+  `storage` usage, a storage offset off the device's `minStorageBufferOffsetAlignment`, a range
+  under 4 bytes, off a multiple of 4, or past its buffer's end, a malformed dispatch grid, and a
+  malformed `read` range.
+- `ARGUMENT` for a `copy` or `clear` whose slice is not an object, whose source buffer lacks the
+  `source` usage, whose destination buffer lacks the `destination` usage, whose offset is not a
+  non-negative safe multiple of 4, whose size is not a safe multiple of 4 and at least 4, or whose
+  range passes its buffer's end, and for a `copy` whose two slices hold one buffer.
+  `clear(buffer, buffer.size)` resolves a size of `0` and throws with this code.
 - `COMPILE` for a module the compiler refuses, with `line` and `column` in `context`. The session
   caches the rejection for that text and stays `open`.
 - `VALIDATION` for a second `batch()` while one is open, a call other than `abort` or `execute` on
-  a submitted or aborted batch, a `read_write` slot that shares its `GPUBuffer` with another slot
+  a submitted or aborted batch, `copy` and `clear` included, a `read_write` slot that shares its `GPUBuffer` with another slot
   even over disjoint ranges, and a device error on a submitted batch, which moves the session to
   `failed`.
 - `LIMIT` for a workgroup size or a slot count past the device's limits, a range past
   `maxStorageBufferBindingSize`, and a grid axis past `maxComputeWorkgroupsPerDimension`.
 - `HOST` for a lost device, which moves the session to `failed`.
-- `DESTROYED` for `prepare`, `batch`, `encode`, `read`, or `submit` after `destroy`.
+- `DESTROYED` for `prepare`, `batch`, `encode`, `read`, `copy`, `clear`, or `submit` after
+  `destroy`. A buffer destroyed outside the session reaches the device, which reports it as a
+  `VALIDATION` failure on the submitted batch.
 - `ABORT` for an aborted signal and for each pending read of an aborted batch.
 
 `isWGSLError` recognizes an error from another installed copy of this package through the
@@ -250,7 +267,8 @@ shape.source // 'struct Shape {\n\trows: u32,\n\tepsilon: f32,\n\tpast: i32,\n}'
 ### Link fragments into a program
 
 A program's text reads its slots and its uniform by name, and reads the builtins through the
-`invocation` parameter of its entry.
+`invocation` and `dispatch` parameters of its entry. `Invocation` holds the per-lane builtins, and
+`Dispatch` holds the workgroup builtins that stay uniform across a workgroup.
 
 ```ts
 import {
@@ -293,10 +311,13 @@ struct Shape {
 	rows: u32,
 }
 
-struct Invocation {
-	@builtin(local_invocation_index) local_invocation_index: u32,
+struct Dispatch {
 	@builtin(workgroup_id) workgroup_id: vec3u,
 	@builtin(num_workgroups) num_workgroups: vec3u,
+}
+
+struct Invocation {
+	@builtin(local_invocation_index) local_invocation_index: u32,
 }
 
 @group(0) @binding(0) var<storage, read> source: array<f32>;
@@ -306,7 +327,7 @@ struct Invocation {
 fn square(value: f32) -> f32 { return value * value; }
 
 @compute @workgroup_size(64, 1, 1)
-fn main(invocation: Invocation) {
+fn main(invocation: Invocation, dispatch: Dispatch) {
 	let index = invocation.local_invocation_index;
 	if (index < shape.rows) {
 		destination[index] = square(source[index]);
@@ -318,7 +339,8 @@ fn main(invocation: Invocation) {
 
 A variant replaces the fragment's body when `renderWGSLProgram` reads its extension as active, and
 keeps its signature. An active `subgroups` variant emits `enable subgroups;` first and adds
-`subgroup_invocation_id` and `subgroup_size` to the `Invocation` struct. When `f16` and
+`subgroup_invocation_id` and `subgroup_size` to the `Invocation` struct and leaves the `Dispatch`
+struct unchanged. When `f16` and
 `subgroups` are both active, `enable f16;` comes first.
 
 ```ts
@@ -338,8 +360,9 @@ const total = createWGSLFragment({
 
 `computeWGSLGrid` fills the x axis up to the device's per-axis limit, then the y axis. A program
 reads its workgroup's index as
-`invocation.workgroup_id.x + invocation.workgroup_id.y * invocation.num_workgroups.x`, and a
-workgroup past the total finds no work.
+`dispatch.workgroup_id.x + dispatch.workgroup_id.y * dispatch.num_workgroups.x`, which
+`WGSL_PLACE` declares as `readPlace(dispatch: Dispatch)`, and a workgroup past the total finds no
+work.
 
 ```ts
 import { computeWGSLGrid, computeWGSLOffset } from '@orkestrel/wgsl'
@@ -402,6 +425,31 @@ await bytes
 await session.destroy()
 ```
 
+### Copy and clear inside a batch
+
+`copy` mirrors `GPUCommandEncoder.copyBufferToBuffer` and takes a source slice, a destination slice,
+and one byte count. A slice names a buffer and an `offset` that defaults to `0`. The source buffer
+needs the `source` usage, the destination buffer needs the `destination` usage, and the two must be
+distinct buffers. `clear` mirrors `GPUCommandEncoder.clearBuffer` and zeroes `size` bytes from
+`offset`; `offset` defaults to `0`, `size` defaults to `buffer.size - offset`, and the buffer needs
+the `destination` usage. Each call ends the open compute pass, so the commands run in the order the
+batch recorded them.
+
+```ts
+import { createWGSLSession, WGSL_USAGE } from '@orkestrel/wgsl'
+
+const session = createWGSLSession(device)
+const usage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+const work = device.createBuffer({ size: 1024, usage })
+const stash = device.createBuffer({ size: 1024, usage })
+const batch = session.batch()
+batch.copy({ buffer: work, offset: 256 }, { buffer: stash }, 256)
+batch.clear(work, 256, 256)
+const bytes = batch.read(stash, 0, 256)
+await batch.execute()
+await bytes
+```
+
 ### Submit or abort a batch
 
 `submit` hands the commands to the queue and returns at once, and `execute` also waits for the
@@ -423,9 +471,12 @@ await pending.catch((error) => error.code) // 'ABORT'
 
 ### Use the primitive fragments
 
-`WGSL_PLACE`, `WGSL_SUM`, `WGSL_PEAK`, and `WGSL_HALF` take the entry's `invocation` parameter or
-plain values, so a program lists them in `uses` and calls them by name. `WGSL_SUM` and `WGSL_PEAK`
-need a 64-invocation workgroup and carry a `subgroups` variant.
+`WGSL_PLACE` declares `readPlace(dispatch: Dispatch)`, `WGSL_SUM` declares
+`sumPartials(invocation: Invocation, value: f32)` over `sumShared`, `WGSL_PEAK` declares
+`peakPartials(invocation: Invocation, value: f32)` over `peakShared`, and `WGSL_HALF` declares
+`widenHalf(bits: u32)`. A program lists a fragment in `uses` and calls its function by name with the
+entry's `invocation` or `dispatch` parameter, or with a plain value. `WGSL_SUM` and `WGSL_PEAK` need
+a 64-invocation workgroup and carry a `subgroups` variant.
 
 ```ts
 import { createWGSLProgram, createWGSLStruct, WGSL_HALF, WGSL_SUM } from '@orkestrel/wgsl'
@@ -437,7 +488,7 @@ const program = createWGSLProgram({
 		size: [64, 1, 1],
 		source: [
 			'\tlet index = invocation.local_invocation_index;',
-			'\tdestination[index] = sum(invocation, widen(source[index]));',
+			'\tdestination[index] = sumPartials(invocation, widenHalf(source[index]));',
 		].join('\n'),
 	},
 	slots: {
@@ -447,6 +498,58 @@ const program = createWGSLProgram({
 	uniform: { name: 'shape', struct: createWGSLStruct('Shape', { count: 'u32' }) },
 	uses: [WGSL_HALF, WGSL_SUM],
 })
+```
+
+## Conventions
+
+The package generates no statement and parses no WGSL, so these conventions bind the author of each
+fragment, and the compiler is the only check. The conventions target three failures when fragments
+link beside one another: a name clash, a uniformity error, and a barrier fault.
+
+- **Isolate each fragment.** A fragment declares no `@group`, `@binding`, `@compute`,
+  `@workgroup_size`, `enable`, or module-scope uniform global; the renderer emits those. A fragment
+  takes value parameters only, never a `ptr<storage>` or `ptr<workgroup>` parameter.
+- **Name for the reader and the linker.** Write functions as lowerCamel `{verb}{Noun}`, and avoid a
+  predeclared WGSL identifier and a name a consumer's entry body uses as a local. Write structs in
+  PascalCase and module constants in `UPPER_SNAKE`. Declare at most one `var<workgroup>` per
+  fragment, name it for the fragment's verb stem plus `Shared`, such as `sumShared` for
+  `sumPartials`, and state its byte budget in the fragment's TSDoc.
+- **Take `Dispatch` for the grid and `Invocation` for the lane.** A workgroup or grid helper takes
+  `dispatch: Dispatch`. A per-invocation or subgroup helper takes `invocation: Invocation` first. A
+  pure value helper takes neither. Only a `variant` body reads a `subgroup_*` member.
+- **Keep a variant's signature.** A variant preserves every function name, parameter type, return
+  type, and helper struct layout of the default body, and its TSDoc states whether its result is
+  `exact` or `reordered` against the default body.
+- **Branch on `Dispatch` before a barrier, never on `Invocation`.** Never return early on an
+  `Invocation` condition before `workgroupBarrier()`, `storageBarrier()`, or a `subgroup*` call.
+  Compute `let live = ...;` and mask with `select` or a barrier-free `if (live)`. Reserve a
+  workgroup-level early return for a `Dispatch` condition, as in `readPlace(dispatch)`.
+- **Bracket shared memory and mask subgroup lanes.** End every shared-memory helper with a trailing
+  `workgroupBarrier()` after its final shared read. Call each `subgroup*` operation unconditionally
+  in uniform control flow, mask an inactive lane with `select(identity, value, live)`, and make no
+  `subgroup_size == 32u` assumption. The identity is `0.0` for a sum, `-3.4028234663852886e38` for a
+  maximum, `+3.4028234663852886e38` for a minimum, `0u` for an unsigned sum, and `0xffffffffu` for an
+  unsigned minimum.
+- **Bind with `let` and write literals in full.** Use `let` by default, and `var` only for a loop
+  index, an accumulator, and a `var<workgroup>`. Suffix each integer literal with `u` or `i`, write
+  each float literal with a decimal point as in `1.0`, and write an exact bit pattern as
+  `bitcast<f32>(0x...u)`.
+- **Guard numbers on the bit pattern.** Test for Inf and NaN with
+  `(bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u`, never `x != x`. Guard each runtime divisor, clamp
+  an `f16` staging write to `[-65504.0, 65504.0]`, and accumulate in `f32` without `fma()`. A
+  compensated operation needs a Dawn vector that proves the compiler did not fold it away.
+- **Stride for coalescing.** Assign adjacent `local_invocation_index` lanes to adjacent addresses.
+  Add shared-memory padding only with a measured gain on a named device. Declare no `vec3` member in
+  a `WGSLStruct`, because the layout allows only `u32`, `i32`, and `f32`.
+
+The following helper follows the branch rule: it masks the lane and keeps the barrier calls in
+uniform control flow.
+
+```wgsl
+fn sumLive(invocation: Invocation, value: f32, count: u32) -> f32 {
+	let live = invocation.local_invocation_index < count;
+	return sumPartials(invocation, select(0.0, value, live));
+}
 ```
 
 ## Tests

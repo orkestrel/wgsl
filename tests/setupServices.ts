@@ -14,16 +14,20 @@ import { build } from 'vite'
 import {
 	computeWGSLWords,
 	WGSL_ADD_PROGRAM,
+	WGSL_BARRIER_PROGRAM,
 	WGSL_BROKEN_PROGRAM,
 	WGSL_COMPOSED_PROGRAM,
 	WGSL_COPY_PROGRAM,
 	WGSL_DIAMOND_HALVES,
 	WGSL_DIAMOND_PROGRAM,
+	WGSL_DIVERGENT_PROGRAM,
 	WGSL_HALF_CASES,
 	WGSL_HALF_PROGRAM,
 	WGSL_PEAK_PROGRAM,
 	WGSL_PEAK_VALUES,
 	WGSL_PLACE_PROGRAM,
+	WGSL_POINTER_PROGRAM,
+	WGSL_SLICE_PROGRAM,
 	WGSL_SUM_PROGRAM,
 	WGSL_SUM_VALUES,
 } from './setup.js'
@@ -718,7 +722,7 @@ export async function readDawnRoute(page: Page): Promise<DawnRouteResult> {
  * Creates the probe (a) program: a two-axis place read through `num_workgroups`, and a `lane` fragment whose `subgroups` variant packs `subgroup_size` and `subgroup_invocation_id`.
  *
  * @remarks
- * Both fragments take the `Invocation` struct by value. The entry's workgroup size is `[4, 1, 1]`,
+ * Both fragments take the `Invocation` struct by value, and `place` also takes the `Dispatch` struct. The entry's workgroup size is `[4, 1, 1]`,
  * so a `[2, 2, 1]` grid covers the places 0 to 15 once each; place `i` writes `i + 1` to
  * `destination`, and its `lane` word to `lanes`: `0` by default, and `subgroup_size << 16 |
  * subgroup_invocation_id` under the variant.
@@ -729,7 +733,7 @@ export function createDawnEntryProgram() {
 	const place = createWGSLFragment({
 		name: 'place',
 		source:
-			'fn place(invocation: Invocation) -> u32 {\n\treturn invocation.local_invocation_index + (invocation.workgroup_id.x + invocation.workgroup_id.y * invocation.num_workgroups.x) * 4u;\n}',
+			'fn place(invocation: Invocation, dispatch: Dispatch) -> u32 {\n\treturn invocation.local_invocation_index + (dispatch.workgroup_id.x + dispatch.workgroup_id.y * dispatch.num_workgroups.x) * 4u;\n}',
 	})
 	const lane = createWGSLFragment({
 		name: 'lane',
@@ -746,7 +750,7 @@ export function createDawnEntryProgram() {
 			name: 'main',
 			size: [4, 1, 1],
 			source:
-				'\tlet index = place(invocation);\n\tif (index < shape.count) {\n\t\tdestination[index] = index + 1u;\n\t\tlanes[index] = lane(invocation);\n\t}',
+				'\tlet index = place(invocation, dispatch);\n\tif (index < shape.count) {\n\t\tdestination[index] = index + 1u;\n\t\tlanes[index] = lane(invocation);\n\t}',
 		},
 		slots: {
 			destination: { access: 'read_write', element: 'u32' },
@@ -1076,10 +1080,28 @@ export interface DawnPatch extends DawnWrite {
 	readonly after: number
 }
 
-/** Declares one batch: its dispatches, an optional write made while it is open, then its reads of `u32` words. */
+/** Declares one `batch.clear` call on a run buffer; an absent offset or size takes the batch's default. */
+export interface DawnClear {
+	readonly buffer: number
+	readonly offset?: number
+	readonly size?: number
+}
+
+/** Declares one `batch.copy` call between two run buffers. */
+export interface DawnCopy {
+	readonly source: number
+	readonly from: number
+	readonly destination: number
+	readonly to: number
+	readonly size: number
+}
+
+/** Declares one batch: its clears, its dispatches, an optional write made while it is open, its copies, then its reads of `u32` words. */
 export interface DawnBatch {
+	readonly clears?: readonly DawnClear[]
 	readonly steps: readonly DawnStep[]
 	readonly write?: DawnPatch
+	readonly copies?: readonly DawnCopy[]
 	readonly reads: readonly DawnRead[]
 }
 
@@ -1274,8 +1296,9 @@ export async function readDawnRejection(
  * Executes each batch of a run in order on one bound statement.
  *
  * @remarks
- * A batch that declares a `write` encodes its first `after` steps, writes the words through the
- * session device's `queue.writeBuffer` while the batch is still open, then encodes the rest.
+ * A batch records its `clears` first. A batch that declares a `write` encodes its first `after`
+ * steps, writes the words through the session device's `queue.writeBuffer` while the batch is still
+ * open, then encodes the rest. The batch records its `copies` after its steps and before its reads.
  *
  * @param session - The session whose batches run
  * @param binding - The statement's binding
@@ -1295,6 +1318,9 @@ export async function executeDawnBatches(
 	for (const declared of batches) {
 		const mark = log.length
 		const batch = session.batch()
+		for (const clear of declared.clears ?? []) {
+			batch.clear(readDawnBuffer(buffers, clear.buffer), clear.offset, clear.size)
+		}
 		const split = declared.write?.after ?? declared.steps.length
 		for (const step of declared.steps.slice(0, split)) {
 			batch.encode(binding, step.values, step.grid)
@@ -1305,6 +1331,13 @@ export async function executeDawnBatches(
 			session.device.queue.writeBuffer(target, offset, Uint32Array.from(words))
 		}
 		for (const step of declared.steps.slice(split)) batch.encode(binding, step.values, step.grid)
+		for (const copy of declared.copies ?? []) {
+			batch.copy(
+				{ buffer: readDawnBuffer(buffers, copy.source), offset: copy.from },
+				{ buffer: readDawnBuffer(buffers, copy.destination), offset: copy.to },
+				copy.size,
+			)
+		}
 		const reads = declared.reads.map((read) =>
 			batch.read(readDawnBuffer(buffers, read.buffer), read.offset, read.count * 4),
 		)
@@ -1595,6 +1628,62 @@ export const DAWN_HALF_RUN: DawnRun = createDawnPrimitiveRun(
 	[1, 1, 1],
 	WGSL_HALF_CASES.length,
 )
+
+/** Holds the barrier run: a `[3, 1, 1]` grid with `shape.count` 2, so places 0 and 1 write 1 and 2 loop passes and place 2 returns before its barriers, leaving its seeded 99. */
+export const DAWN_BARRIER_RUN: DawnRun = createDawnPrimitiveRun(
+	WGSL_BARRIER_PROGRAM,
+	[7, 7, 99],
+	[3, 1, 1],
+	2,
+)
+
+/** Holds the divergent run: `WGSL_DIVERGENT_PROGRAM`, which the compiler refuses for a barrier past a non-uniform return. */
+export const DAWN_DIVERGENT_RUN: DawnRun = createDawnPrimitiveRun(
+	WGSL_DIVERGENT_PROGRAM,
+	[],
+	[1, 1, 1],
+	2,
+)
+
+/** Holds the pointer run: `WGSL_POINTER_PROGRAM` over `WGSL_SUM_VALUES`, whose workgroup total 2080 reaches every value through the `ptr<workgroup, f32>`. */
+export const DAWN_POINTER_RUN: DawnRun = createDawnPrimitiveRun(
+	WGSL_POINTER_PROGRAM,
+	computeWGSLWords(WGSL_SUM_VALUES),
+	[1, 1, 1],
+	64,
+)
+
+/**
+ * Holds the slice run: one batch clears a work buffer and a readout buffer, dispatches `WGSL_SLICE_PROGRAM` twice into words 0 to 3 and 32 to 35 of the work buffer, copies three 16-byte work slices into one contiguous readout range, and reads it once.
+ *
+ * @remarks
+ * Both buffers start filled with nonzero words. The read holds `100` to `103`, `200` to `203`, the
+ * cleared work words 4 to 7, and the readout's own cleared words 12 to 15, so every zero proves a
+ * clear and every nonzero word proves a copy of a dispatch's slice.
+ */
+export const DAWN_SLICE_RUN: DawnRun = {
+	program: WGSL_SLICE_PROGRAM,
+	buffers: [
+		{ size: 256, words: Array.from({ length: 64 }, () => 0xeeee_eeee) },
+		{ size: 256, words: Array.from({ length: 64 }, () => 0xdddd_dddd) },
+	],
+	slots: { destination: { buffer: 0, offset: 0, size: 256 } },
+	batches: [
+		{
+			clears: [{ buffer: 0 }, { buffer: 1, offset: 0, size: 256 }],
+			steps: [
+				{ values: { base: 0, value: 100 }, grid: [1, 1, 1] },
+				{ values: { base: 32, value: 200 }, grid: [1, 1, 1] },
+			],
+			copies: [
+				{ source: 0, from: 0, destination: 1, to: 0, size: 16 },
+				{ source: 0, from: 128, destination: 1, to: 16, size: 16 },
+				{ source: 0, from: 16, destination: 1, to: 32, size: 16 },
+			],
+			reads: [{ buffer: 1, offset: 0, count: 16 }],
+		},
+	],
+}
 
 /**
  * Creates the diamond run: `WGSL_DIAMOND_PROGRAM` over `WGSL_DIAMOND_HALVES` with an extension switch.
