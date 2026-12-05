@@ -1,10 +1,13 @@
 import type {
 	WGSLBatchInterface,
 	WGSLBinding,
+	WGSLFieldMap,
 	WGSLFragment,
 	WGSLProgram,
 	WGSLSessionInterface,
 	WGSLSessionStatus,
+	WGSLSlotMap,
+	WGSLStatementInterface,
 	WGSLTraceMode,
 	WGSLTraceRecord,
 } from '@src/core'
@@ -12,6 +15,7 @@ import type { MatrixCase, MatrixSubject, RecorderInterface } from '@orkestrel/te
 import {
 	createWGSLFragment,
 	createWGSLProgram,
+	createWGSLReduce,
 	createWGSLSession,
 	createWGSLStruct,
 	isWGSLError,
@@ -23,7 +27,6 @@ import {
 	WGSL_MATH,
 	WGSL_PEAK,
 	WGSL_PLACE,
-	WGSL_ROW,
 	WGSL_SUM,
 	WGSL_TRACE_MODES,
 	WGSL_USAGE,
@@ -346,6 +349,59 @@ export const WGSL_MIXED_WORDS: readonly number[] = Object.freeze([
 	...Array.from({ length: 60 }, () => 0),
 ])
 
+/** Holds an eight-field mixed `u32` and `f32` uniform block used by slab and batch tests and benchmarks. */
+export const WGSL_EIGHT_FIELD_BLOCK = Object.freeze({
+	fields: Object.freeze({
+		rows: 'u32',
+		cols: 'u32',
+		depth: 'u32',
+		stride: 'u32',
+		scale: 'f32',
+		bias: 'f32',
+		alpha: 'f32',
+		beta: 'f32',
+	} as const),
+	values: Object.freeze({
+		rows: 64,
+		cols: 128,
+		depth: 4,
+		stride: 256,
+		scale: 0.5,
+		bias: -1.25,
+		alpha: 2.5,
+		beta: -0,
+	}),
+})
+
+/**
+ * Creates a frozen non-`Set` `ReadonlySet` view matching WebIDL `WGSLLanguageFeatures` setlike objects.
+ *
+ * @param entries - The entries the setlike yields
+ * @returns A `ReadonlySet` that is not an instance of `Set`
+ */
+export function createWGSLSetlike<T>(entries: readonly T[]): ReadonlySet<T> {
+	const backing = new Set(entries)
+	return Object.freeze({
+		size: backing.size,
+		has: backing.has.bind(backing),
+		forEach: (callback: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: unknown) =>
+			backing.forEach((value) => {
+				callback.call(thisArg, value, value, backing)
+			}),
+		entries: backing.entries.bind(backing),
+		keys: backing.keys.bind(backing),
+		values: backing.values.bind(backing),
+		union: backing.union.bind(backing),
+		intersection: backing.intersection.bind(backing),
+		difference: backing.difference.bind(backing),
+		symmetricDifference: backing.symmetricDifference.bind(backing),
+		isSubsetOf: backing.isSubsetOf.bind(backing),
+		isSupersetOf: backing.isSupersetOf.bind(backing),
+		isDisjointFrom: backing.isDisjointFrom.bind(backing),
+		[Symbol.iterator]: backing[Symbol.iterator].bind(backing),
+	})
+}
+
 /** Holds the fragment both sides of the diamond use. */
 export const WGSL_DIAMOND_BASE = createWGSLFragment({
 	name: 'base',
@@ -384,8 +440,18 @@ export const WGSL_DIAMOND_TOP = createWGSLFragment({
  */
 export function createWGSLCycle(): readonly [first: WGSLFragment, second: WGSLFragment] {
 	const uses: WGSLFragment[] = []
-	const first: WGSLFragment = { name: 'first', source: 'fn first() {}', uses }
-	const second: WGSLFragment = { name: 'second', source: 'fn second() {}', uses: [first] }
+	const first: WGSLFragment = {
+		name: 'first',
+		source: 'fn first() {}',
+		uses,
+		variants: Object.freeze([]),
+	}
+	const second: WGSLFragment = {
+		name: 'second',
+		source: 'fn second() {}',
+		uses: [first],
+		variants: Object.freeze([]),
+	}
 	uses.push(second)
 	return [first, second]
 }
@@ -448,6 +514,9 @@ export type WGSLCopyCall = readonly [
 /** Holds one `clearBuffer` call: the buffer, its byte offset, and its byte size, defaults resolved. */
 export type WGSLClearCall = readonly [buffer: GPUBuffer, offset: number, size: number]
 
+/** Holds one `queue.writeBuffer` call on a counting device: the buffer, its byte offset, and its written byte size. */
+export type WGSLCounterWriteCall = readonly [buffer: GPUBuffer, offset: number, size: number]
+
 /** Holds one `dispatchWorkgroups` call's workgroup counts. */
 export type WGSLDispatchCall = readonly [x: number, y: number, z: number]
 
@@ -459,12 +528,14 @@ export interface WGSLShaderRule {
 	readonly error?: string
 }
 
-/** Configures a counting device's limits and features. */
+/** Configures a counting device's limits, features, and adapter metadata. */
 export interface WGSLCounterOptions {
 	/** Replaces each named limit of `WGSL_LIMITS`. */
 	readonly limits?: Partial<GPUSupportedLimits>
 	/** Lists the features `device.features` reports. Default: none. */
 	readonly features?: readonly string[]
+	/** Replaces each named field of `WGSL_ADAPTER`. */
+	readonly adapter?: Partial<GPUAdapterInfo>
 }
 
 /** Holds one open error scope of a counting device: its filter and the errors it caught, first first. */
@@ -572,9 +643,12 @@ export class WGSLCounter {
 	readonly bindings = createRecorder<WGSLBindCall>()
 	readonly copies = createRecorder<WGSLCopyCall>()
 	readonly clears = createRecorder<WGSLClearCall>()
+	readonly writes = createRecorder<WGSLCounterWriteCall>()
 	readonly dispatches = createRecorder<WGSLDispatchCall>()
 	readonly passes = createRecorder<readonly [descriptor: GPUComputePassDescriptor | undefined]>()
 	readonly shaders = createRecorder<readonly [code: string]>()
+	readonly layouts = createRecorder<readonly [descriptor: GPUBindGroupLayoutDescriptor]>()
+	readonly pipelines = createRecorder<readonly [descriptor: GPUComputePipelineDescriptor]>()
 	readonly device: GPUDevice
 	readonly #lost = Promise.withResolvers<GPUDeviceLostInfo>()
 	readonly #buffers: WGSLCounterBuffer[] = []
@@ -584,6 +658,7 @@ export class WGSLCounter {
 	readonly #waiting = new Set<PromiseWithResolvers<void>>()
 	#refusal: string | undefined
 	#fault: readonly [filter: GPUErrorFilter, message: string] | undefined
+	#writeFault: readonly [filter: GPUErrorFilter, message: string] | undefined
 	#held = false
 
 	/**
@@ -628,9 +703,10 @@ export class WGSLCounter {
 		this.#refusal = message
 	}
 
-	/** Raises an error of `filter` into the innermost matching scope at the next `queue.submit`. */
-	raise(filter: GPUErrorFilter, message: string): void {
-		this.#fault = [filter, message]
+	/** Raises an error of `filter` into the innermost matching scope at the next `queue.submit` or `queue.writeBuffer`. */
+	raise(filter: GPUErrorFilter, message: string, target: 'submit' | 'write' = 'submit'): void {
+		if (target === 'write') this.#writeFault = [filter, message]
+		else this.#fault = [filter, message]
 	}
 
 	/** Parks every later `onSubmittedWorkDone` until `release`. */
@@ -656,16 +732,19 @@ export class WGSLCounter {
 		this.bindings.clear()
 		this.copies.clear()
 		this.clears.clear()
+		this.writes.clear()
 		this.dispatches.clear()
 		this.passes.clear()
 		this.shaders.clear()
+		this.layouts.clear()
+		this.pipelines.clear()
 	}
 
 	// Builds the device object whose members route to this counter.
 	#build(options: WGSLCounterOptions | undefined): GPUDevice {
 		return {
 			label: 'counter',
-			adapterInfo: WGSL_ADAPTER,
+			adapterInfo: Object.freeze({ ...WGSL_ADAPTER, ...options?.adapter }),
 			features: new Set(options?.features ?? []),
 			limits: { ...WGSL_LIMITS, ...options?.limits },
 			lost: this.#lost.promise,
@@ -685,12 +764,11 @@ export class WGSLCounter {
 				writeTexture: () => undefined,
 			},
 			createBindGroup: (descriptor) => this.#object('createBindGroup', descriptor.label),
-			createBindGroupLayout: (descriptor) =>
-				this.#object('createBindGroupLayout', descriptor.label),
+			createBindGroupLayout: (descriptor) => this.#layout(descriptor),
 			createBuffer: (descriptor) => this.buffer(descriptor),
 			createCommandEncoder: () => this.#encoder(),
-			createComputePipeline: (descriptor) => this.#pipeline(descriptor.label),
-			createComputePipelineAsync: (descriptor) => this.#compile(descriptor.label),
+			createComputePipeline: (descriptor) => this.#pipeline(descriptor),
+			createComputePipelineAsync: (descriptor) => this.#compile(descriptor),
 			createPipelineLayout: (descriptor) => this.#object('createPipelineLayout', descriptor.label),
 			createQuerySet: (descriptor) => this.#query(descriptor),
 			createRenderBundleEncoder: () => {
@@ -727,24 +805,32 @@ export class WGSLCounter {
 		return { label: label ?? '' }
 	}
 
+	// Records a bind group layout creation and its descriptor.
+	#layout(descriptor: GPUBindGroupLayoutDescriptor): GPUBindGroupLayout {
+		this.layouts.handler(descriptor)
+		return this.#object('createBindGroupLayout', descriptor.label)
+	}
+
 	// Returns an inert compute pipeline.
 	#create(label: string | undefined): GPUComputePipeline {
 		return { label: label ?? '', getBindGroupLayout: () => ({ label: '' }) }
 	}
 
 	// Records a synchronous pipeline creation.
-	#pipeline(label: string | undefined): GPUComputePipeline {
+	#pipeline(descriptor: GPUComputePipelineDescriptor): GPUComputePipeline {
 		this.calls.handler('createComputePipeline')
-		return this.#create(label)
+		this.pipelines.handler(descriptor)
+		return this.#create(descriptor.label)
 	}
 
 	// Records an asynchronous pipeline creation and consumes a pending refusal.
-	#compile(label: string | undefined): Promise<GPUComputePipeline> {
+	#compile(descriptor: GPUComputePipelineDescriptor): Promise<GPUComputePipeline> {
 		this.calls.handler('createComputePipelineAsync')
+		this.pipelines.handler(descriptor)
 		const refusal = this.#refusal
 		this.#refusal = undefined
 		if (refusal !== undefined) return Promise.reject(new Error(refusal))
-		return Promise.resolve(this.#create(label))
+		return Promise.resolve(this.#create(descriptor.label))
 	}
 
 	// Records a shader module and applies the first rule whose marker its code carries.
@@ -927,7 +1013,7 @@ export class WGSLCounter {
 		return { label: '' }
 	}
 
-	// Records a queue write and moves its bytes into a counter buffer.
+	// Records a queue write, moves its bytes into a counter buffer, and raises any pending write fault.
 	#write(
 		buffer: GPUBuffer,
 		offset: number,
@@ -936,7 +1022,6 @@ export class WGSLCounter {
 		size?: number,
 	): void {
 		this.calls.handler('queue.writeBuffer')
-		if (!(buffer instanceof WGSLCounterBuffer)) return
 		const unit =
 			'BYTES_PER_ELEMENT' in data && typeof data.BYTES_PER_ELEMENT === 'number'
 				? data.BYTES_PER_ELEMENT
@@ -945,7 +1030,12 @@ export class WGSLCounter {
 			? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
 			: new Uint8Array(data)
 		const end = size === undefined ? bytes.length : (start + size) * unit
-		buffer.bytes.set(bytes.subarray(start * unit, end), offset)
+		const slice = bytes.subarray(start * unit, end)
+		this.writes.handler(buffer, offset, slice.byteLength)
+		if (buffer instanceof WGSLCounterBuffer) buffer.bytes.set(slice, offset)
+		const fault = this.#writeFault
+		this.#writeFault = undefined
+		if (fault !== undefined) this.#raise(...fault)
 	}
 
 	// Records a submit and raises a pending fault.
@@ -1681,6 +1771,15 @@ export const WGSL_JOIN_PROGRAM = createWGSLProgram({
 	uses: [WGSL_JOIN],
 })
 
+/** Holds the 32-lane row-reduction fragment built by `createWGSLReduce` for 256-invocation workgroups. */
+export const WGSL_ROW_FRAGMENT = createWGSLReduce({
+	name: 'sumRow',
+	workgroup: 256,
+	width: 32,
+	operation: 'sum',
+	element: 'f32',
+})
+
 /** Holds a 256-invocation single-slot program that replaces each `f32` word with the `sumRow` total of its 32-invocation row. */
 export const WGSL_ROW_PROGRAM = createWGSLProgram({
 	name: 'row',
@@ -1689,13 +1788,13 @@ export const WGSL_ROW_PROGRAM = createWGSLProgram({
 		size: [256, 1, 1],
 		source: [
 			'\tlet local = invocation.local_invocation_index;',
-			'\tlet total = sumRow(invocation, bitcast<f32>(values[local]));',
+			'\tlet total = sumRow(invocation, dispatch, bitcast<f32>(values[local]));',
 			'\tvalues[local] = bitcast<u32>(total);',
 		].join('\n'),
 	},
 	slots: { values: { access: 'read_write', element: 'u32' } },
 	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
-	uses: [WGSL_ROW],
+	uses: [WGSL_ROW_FRAGMENT],
 })
 
 /** Holds the fragment whose barrier sits under a branch on `local_invocation_index`, which Tint refuses. */
@@ -1786,7 +1885,7 @@ export const WGSL_WIDE_PROGRAM = createWGSLProgram({
 		size: [256, 1, 1],
 		source: [
 			'\tlet index = readPlace(dispatch) * 256u + invocation.local_invocation_index;',
-			'\tlet total = sumRow(invocation, clampHalf(widenBFloat(0x3f80u)));',
+			'\tlet total = sumRow(invocation, dispatch, clampHalf(widenBFloat(0x3f80u)));',
 			'\tif (index < scratch.length) {',
 			'\t\tvalues[index] = u32(total) + narrowHalf(0.0) + readWordByte(0u, 0u) + u32(computeLogOnePlus(0.0));',
 			'\t}',
@@ -1794,7 +1893,7 @@ export const WGSL_WIDE_PROGRAM = createWGSLProgram({
 	},
 	slots: { values: { access: 'read_write', element: 'u32' } },
 	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
-	uses: [WGSL_PLACE, WGSL_HALF, WGSL_BYTES, WGSL_BFLOAT, WGSL_FLOAT, WGSL_MATH, WGSL_ROW],
+	uses: [WGSL_PLACE, WGSL_HALF, WGSL_BYTES, WGSL_BFLOAT, WGSL_FLOAT, WGSL_MATH, WGSL_ROW_FRAGMENT],
 })
 
 /**
@@ -1826,10 +1925,16 @@ export const WGSL_SESSION_CALLS = Object.freeze([
 	'destroy',
 ] as const satisfies ReadonlyArray<keyof WGSLSessionInterface>)
 
+/** Lists the `WGSLStatementInterface` methods the session matrix drives. */
+export const WGSL_STATEMENT_CALLS = Object.freeze(['bind'] as const satisfies ReadonlyArray<
+	keyof WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>
+>)
+
 /** Lists the `WGSLBatchInterface` methods the session matrix drives. */
 export const WGSL_BATCH_CALLS = Object.freeze([
 	'encode',
 	'read',
+	'write',
 	'copy',
 	'clear',
 	'flush',
@@ -1838,15 +1943,17 @@ export const WGSL_BATCH_CALLS = Object.freeze([
 	'abort',
 ] as const satisfies ReadonlyArray<keyof WGSLBatchInterface>)
 
-/** Names one session matrix event: a session call, a batch call, or `lose`, which resolves the device's `lost` promise. */
+/** Names one session matrix event: a session call, a statement call, a batch call, or `lose`, which resolves the device's `lost` promise. */
 export type WGSLSessionEvent =
 	| (typeof WGSL_SESSION_CALLS)[number]
+	| (typeof WGSL_STATEMENT_CALLS)[number]
 	| (typeof WGSL_BATCH_CALLS)[number]
 	| 'lose'
 
 /** Lists every event the session matrix reads. */
 export const WGSL_SESSION_EVENTS: readonly WGSLSessionEvent[] = Object.freeze([
 	...WGSL_SESSION_CALLS,
+	...WGSL_STATEMENT_CALLS,
 	...WGSL_BATCH_CALLS,
 	'lose',
 ])
@@ -1956,6 +2063,12 @@ export const WGSL_SESSION_ARRANGEMENTS: readonly WGSLSessionArrangement[] = Obje
 	},
 ])
 
+/** Holds the statement type `WGSL_FILL_PROGRAM` produces. */
+export type WGSLFillStatement =
+	typeof WGSL_FILL_PROGRAM extends WGSLProgram<infer S, infer F>
+		? WGSLStatementInterface<S, F>
+		: never
+
 /** Holds the binding type `WGSL_FILL_PROGRAM` produces. */
 export type WGSLFillBinding =
 	typeof WGSL_FILL_PROGRAM extends WGSLProgram<infer S, infer F> ? WGSLBinding<S, F> : never
@@ -1966,7 +2079,9 @@ export interface WGSLSessionParts {
 	readonly counter: WGSLCounter
 	/** Holds the session over the counting device. */
 	readonly session: WGSLSessionInterface
-	/** Holds the storage buffer the binding writes, a `read` or `copy` event copies, and a `clear` event zeroes. */
+	/** Holds the prepared statement of `WGSL_FILL_PROGRAM`. */
+	readonly statement: WGSLFillStatement
+	/** Holds the storage buffer the binding writes, a `read`, `write`, or `copy` event accesses, and a `clear` event zeroes. */
 	readonly buffer: WGSLCounterBuffer
 	/** Holds the second storage buffer a `copy` event writes. */
 	readonly spare: WGSLCounterBuffer
@@ -1988,6 +2103,7 @@ export interface WGSLSessionParts {
 export class WGSLSessionFixture {
 	readonly counter: WGSLCounter
 	readonly session: WGSLSessionInterface
+	readonly #statement: WGSLFillStatement
 	readonly #buffer: WGSLCounterBuffer
 	readonly #spare: WGSLCounterBuffer
 	readonly #binding: WGSLFillBinding
@@ -1997,11 +2113,12 @@ export class WGSLSessionFixture {
 	/**
 	 * Creates a fixture over parts whose last batch has settled.
 	 *
-	 * @param parts - The device, the session, the buffers, the binding, and the last batch
+	 * @param parts - The device, the session, the statement, the buffers, the binding, and the last batch
 	 */
 	constructor(parts: WGSLSessionParts) {
 		this.counter = parts.counter
 		this.session = parts.session
+		this.#statement = parts.statement
 		this.#buffer = parts.buffer
 		this.#spare = parts.spare
 		this.#binding = parts.binding
@@ -2062,6 +2179,8 @@ export class WGSLSessionFixture {
 		switch (event) {
 			case 'prepare':
 				return this.session.prepare(WGSL_FILL_PROGRAM)
+			case 'bind':
+				return this.#statement.bind({ destination: { buffer: this.#buffer } })
 			case 'batch':
 				this.#last = this.session.batch()
 				return undefined
@@ -2070,6 +2189,8 @@ export class WGSLSessionFixture {
 			case 'read':
 				this.#last.read(this.#buffer, 0, 16)
 				return undefined
+			case 'write':
+				return this.#last.write({ buffer: this.#buffer }, Uint32Array.from([1, 2, 3, 4]))
 			case 'copy':
 				return this.#last.copy({ buffer: this.#buffer }, { buffer: this.#spare }, 16)
 			case 'clear':
@@ -2112,7 +2233,7 @@ export async function createWGSLSessionFixture(): Promise<WGSLSessionFixture> {
 	const batch = session.batch()
 	batch.encode(binding, { count: 1 }, [1, 1, 1])
 	await batch.execute()
-	return new WGSLSessionFixture({ counter, session, buffer, spare, binding, batch })
+	return new WGSLSessionFixture({ counter, session, statement, buffer, spare, binding, batch })
 }
 
 /**

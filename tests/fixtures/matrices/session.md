@@ -1,6 +1,6 @@
 # Session
 
-What state a `WGSLSession` and the batch it opened last reach after each session call, batch call, or device loss, and what that call returns.
+What state a `WGSLSession`, its prepared statement, and the batch it opened last reach after each session call, statement call, batch call, or device loss, and what that call returns.
 
 ## Reading
 
@@ -17,30 +17,32 @@ What state a `WGSLSession` and the batch it opened last reach after each session
 
 ## Axes
 
-| column | part      | from                                                                                                                                                   |
-| ------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| from   | condition | `session.status` before the event, read as `batched` while `session.batch()` refuses with `VALIDATION`                                                 |
-| event  | condition | the session call (`prepare`, `batch`, `destroy`), the batch call (`encode`, `read`, `copy`, `clear`, `flush`, `submit`, `execute`, `abort`), or `lose` |
-| device | condition | `sound`, or `faulted` when `WGSLCounter.raise` puts a `validation` error into the next `queue.submit`                                                  |
-| last   | condition | how the batch the session opened last stands: `open`, `settled`, `faulted`, or `aborted`                                                               |
-| to     | outcome   | `session.status` after the event settles, read as `batched` while `session.batch()` refuses with `VALIDATION`                                          |
-| result | outcome   | `accepted`, `failure` for the session's recorded failure by identity, or the thrown `WGSLError` code                                                   |
+| column | part      | from                                                                                                                                                                                         |
+| ------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| from   | condition | `session.status` before the event, read as `batched` while `session.batch()` refuses with `VALIDATION`                                                                                       |
+| event  | condition | the session call (`prepare`, `batch`, `destroy`), the statement call (`bind`), the batch call (`encode`, `read`, `write`, `copy`, `clear`, `flush`, `submit`, `execute`, `abort`), or `lose` |
+| device | condition | `sound`, or `faulted` when `WGSLCounter.raise` puts a `validation` error into the next `queue.submit`                                                                                        |
+| last   | condition | how the batch the session opened last stands: `open`, `settled`, `faulted`, or `aborted`                                                                                                     |
+| to     | outcome   | `session.status` after the event settles, read as `batched` while `session.batch()` refuses with `VALIDATION`                                                                                |
+| result | outcome   | `accepted`, `failure` for the session's recorded failure by identity, or the thrown `WGSLError` code                                                                                         |
 
 ## Rulings
 
-| ruling                                                                                               | from                              |
-| ---------------------------------------------------------------------------------------------------- | --------------------------------- |
-| The matrix covers `open`, `batched`, `failed`, and `destroyed` against every session and batch call. | `.orkestrel/wgsl/plan.md` `0.0.3` |
-| A failed or destroyed session refuses before a batch reads its own status.                           | `WGSLBatch` `#check`              |
+| ruling                                                                                                            | from                                           |
+| ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| The matrix covers `open`, `batched`, `failed`, and `destroyed` against every session, statement, and batch call.  | `.orkestrel/wgsl/plan.md` `0.0.6`              |
+| A failed or destroyed session refuses before a statement reads its binding cache or a batch reads its own status. | `WGSLStatement` `#check`, `WGSLBatch` `#check` |
 
 ## Open
 
 | id         | from | event   | device | last        | to        | result     | why                                                                          | state | today |
 | ---------- | ---- | ------- | ------ | ----------- | --------- | ---------- | ---------------------------------------------------------------------------- | ----- | ----- |
 | session-1  | open | prepare |        |             | open      | accepted   | An open session prepares a statement and holds no batch.                     | holds |       |
+| session-60 | open | bind    |        |             | open      | accepted   | An open session binds a statement and holds no batch.                        | holds |       |
 | session-2  | open | batch   |        |             | batched   | accepted   | An open session opens one batch.                                             | holds |       |
 | session-3  | open | encode  |        |             | open      | VALIDATION | The last batch has ended, so it takes no more dispatches.                    | holds |       |
 | session-4  | open | read    |        |             | open      | VALIDATION | The last batch has ended, so it takes no more reads.                         | holds |       |
+| session-56 | open | write   |        |             | open      | VALIDATION | The last batch has ended, so it takes no more writes.                        | holds |       |
 | session-44 | open | copy    |        |             | open      | VALIDATION | The last batch has ended, so it takes no more copies.                        | holds |       |
 | session-45 | open | clear   |        |             | open      | VALIDATION | The last batch has ended, so it takes no more clears.                        | holds |       |
 | session-52 | open | flush   |        |             | open      | VALIDATION | The last batch has ended, so it flushes nothing more.                        | holds |       |
@@ -56,9 +58,11 @@ What state a `WGSLSession` and the batch it opened last reach after each session
 | id         | from    | event   | device  | last | to        | result     | why                                                                               | state | today |
 | ---------- | ------- | ------- | ------- | ---- | --------- | ---------- | --------------------------------------------------------------------------------- | ----- | ----- |
 | session-11 | batched | prepare |         |      | batched   | accepted   | Preparing a statement leaves the open batch open.                                 | holds |       |
+| session-61 | batched | bind    |         |      | batched   | accepted   | Binding a statement leaves the open batch open.                                   | holds |       |
 | session-12 | batched | batch   |         |      | batched   | VALIDATION | A session holds one open batch at a time.                                         | holds |       |
 | session-13 | batched | encode  |         |      | batched   | accepted   | The open batch records a dispatch.                                                | holds |       |
 | session-14 | batched | read    |         |      | batched   | accepted   | The open batch records a read that resolves after its submission.                 | holds |       |
+| session-57 | batched | write   |         |      | batched   | accepted   | The open batch records an ordered buffer write outside any compute pass.          | holds |       |
 | session-46 | batched | copy    |         |      | batched   | accepted   | The open batch records a buffer-to-buffer copy outside any compute pass.          | holds |       |
 | session-47 | batched | clear   |         |      | batched   | accepted   | The open batch records a zero fill outside any compute pass.                      | holds |       |
 | session-53 | batched | flush   |         |      | batched   | accepted   | The open batch flushes its recorded commands and keeps its open handle.           | holds |       |
@@ -75,9 +79,11 @@ What state a `WGSLSession` and the batch it opened last reach after each session
 | id         | from   | event   | device | last            | to        | result   | why                                                                       | state | today |
 | ---------- | ------ | ------- | ------ | --------------- | --------- | -------- | ------------------------------------------------------------------------- | ----- | ----- |
 | session-22 | failed | prepare |        |                 | failed    | failure  | A failed session rejects every prepare with its recorded failure.         | holds |       |
+| session-62 | failed | bind    |        |                 | failed    | failure  | A failed session refuses every bind with its recorded failure.            | holds |       |
 | session-23 | failed | batch   |        |                 | failed    | failure  | A failed session refuses to open a batch with its recorded failure.       | holds |       |
 | session-24 | failed | encode  |        |                 | failed    | failure  | The session refuses the dispatch before the batch reads its own status.   | holds |       |
 | session-25 | failed | read    |        |                 | failed    | failure  | The session refuses the read before the batch reads its own status.       | holds |       |
+| session-58 | failed | write   |        |                 | failed    | failure  | The session refuses the write before the batch reads its own status.      | holds |       |
 | session-48 | failed | copy    |        |                 | failed    | failure  | The session refuses the copy before the batch reads its own status.       | holds |       |
 | session-49 | failed | clear   |        |                 | failed    | failure  | The session refuses the clear before the batch reads its own status.      | holds |       |
 | session-54 | failed | flush   |        |                 | failed    | failure  | The session refuses the flush before the batch reads its own status.      | holds |       |
@@ -94,9 +100,11 @@ What state a `WGSLSession` and the batch it opened last reach after each session
 | id         | from      | event   | device | last            | to        | result    | why                                                                       | state | today |
 | ---------- | --------- | ------- | ------ | --------------- | --------- | --------- | ------------------------------------------------------------------------- | ----- | ----- |
 | session-33 | destroyed | prepare |        |                 | destroyed | DESTROYED | A destroyed session rejects every prepare.                                | holds |       |
+| session-63 | destroyed | bind    |        |                 | destroyed | DESTROYED | A destroyed session refuses every bind.                                   | holds |       |
 | session-34 | destroyed | batch   |        |                 | destroyed | DESTROYED | A destroyed session refuses to open a batch.                              | holds |       |
 | session-35 | destroyed | encode  |        |                 | destroyed | DESTROYED | The session refuses the dispatch before the batch reads its own status.   | holds |       |
 | session-36 | destroyed | read    |        |                 | destroyed | DESTROYED | The session refuses the read before the batch reads its own status.       | holds |       |
+| session-59 | destroyed | write   |        |                 | destroyed | DESTROYED | The session refuses the write before the batch reads its own status.      | holds |       |
 | session-50 | destroyed | copy    |        |                 | destroyed | DESTROYED | The session refuses the copy before the batch reads its own status.       | holds |       |
 | session-51 | destroyed | clear   |        |                 | destroyed | DESTROYED | The session refuses the clear before the batch reads its own status.      | holds |       |
 | session-55 | destroyed | flush   |        |                 | destroyed | DESTROYED | The session refuses the flush before the batch reads its own status.      | holds |       |

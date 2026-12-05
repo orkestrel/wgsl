@@ -6,6 +6,7 @@ import {
 	createWGSLRecorder,
 	createWGSLStubBuffer,
 	WGSL_BLOCK_WORDS,
+	WGSL_EIGHT_FIELD_BLOCK,
 	WGSL_MIXED_BLOCK,
 	WGSL_MIXED_WORDS,
 	WGSL_MULTIPLY_BLOCK,
@@ -22,6 +23,7 @@ const MULTIPLY = createWGSLStruct('Shape', WGSL_MULTIPLY_BLOCK.fields)
 const NORM = createWGSLStruct('Shape', WGSL_NORM_BLOCK.fields)
 const ROTATE = createWGSLStruct('Shape', WGSL_ROTATE_BLOCK.fields)
 const MIXED = createWGSLStruct('Shape', WGSL_MIXED_BLOCK.fields)
+const EIGHT = createWGSLStruct('EightField', WGSL_EIGHT_FIELD_BLOCK.fields)
 
 describe('WGSLSlab', () => {
 	it('reports its capacity and starts empty', () => {
@@ -170,5 +172,70 @@ describe('WGSLSlab', () => {
 		expect(
 			() => new WGSLSlab(createWGSLRecorder(6).device, { buffer: BUFFER, capacity: 1024 }),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT', context: { alignment: 6 } }))
+	})
+
+	it('caches split word and float plans across repeated mixed writes and distinct structs', () => {
+		const { device, writes } = createWGSLRecorder()
+		const slab = new WGSLSlab(device, { buffer: BUFFER, capacity: 1024 })
+		expect(slab.write(EIGHT, WGSL_EIGHT_FIELD_BLOCK.values)).toBe(0)
+		expect(
+			slab.write(EIGHT, {
+				rows: 10,
+				cols: 20,
+				depth: 30,
+				stride: 40,
+				scale: Number.NaN,
+				bias: 2 ** -149,
+				alpha: -3.5,
+				beta: 0,
+			}),
+		).toBe(256)
+		expect(slab.write(MIXED, WGSL_MIXED_BLOCK.values)).toBe(512)
+		slab.upload()
+		const [, , data, start, size] = requireValue(writes.calls[0])
+		expect(size).toBe(528)
+		const firstWords = new Uint32Array(data, start, 8)
+		const firstFloats = new Float32Array(data, start, 8)
+		expect(Array.from(firstWords.slice(0, 4))).toStrictEqual([64, 128, 4, 256])
+		expect(firstFloats[4]).toBe(0.5)
+		expect(firstFloats[5]).toBe(-1.25)
+		expect(firstFloats[6]).toBe(2.5)
+		expect(Object.is(firstFloats[7], -0)).toBe(true)
+		const secondWords = new Uint32Array(data, start + 256, 8)
+		const secondFloats = new Float32Array(data, start + 256, 8)
+		expect(Array.from(secondWords.slice(0, 4))).toStrictEqual([10, 20, 30, 40])
+		expect(Number.isNaN(secondFloats[4])).toBe(true)
+		expect(secondFloats[5]).toBe(2 ** -149)
+		expect(secondFloats[6]).toBe(-3.5)
+		expect(Object.is(secondFloats[7], 0)).toBe(true)
+		expect(Array.from(new Uint32Array(data, start + 512, 4))).toStrictEqual(
+			WGSL_MIXED_WORDS.slice(0, 4),
+		)
+	})
+
+	it('zeroes written words on a non-number float field and skips empty clears cleanly', () => {
+		const { device, writes } = createWGSLRecorder()
+		const slab = new WGSLSlab(device, { buffer: BUFFER, capacity: 1024 })
+		slab.clear()
+		expect(slab.used).toBe(0)
+		slab.write(EIGHT, WGSL_EIGHT_FIELD_BLOCK.values)
+		const loose: WGSLStruct = EIGHT
+		expect(() =>
+			slab.write(loose, {
+				rows: 99,
+				cols: 88,
+				depth: 77,
+				stride: 66,
+				scale: 1.5,
+				bias: 2.5,
+				alpha: 3.5,
+			}),
+		).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT', context: { name: 'EightField', field: 'beta' } }),
+		)
+		expect(slab.used).toBe(32)
+		slab.upload()
+		const [, , data] = requireValue(writes.calls[0])
+		expect(Array.from(new Uint32Array(data, 256, 8))).toStrictEqual([0, 0, 0, 0, 0, 0, 0, 0])
 	})
 })

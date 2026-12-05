@@ -3,6 +3,7 @@ import {
 	createWGSLFragment,
 	createWGSLProgram,
 	createWGSLSession,
+	createWGSLStruct,
 	isWGSLError,
 	WGSL_HALF,
 	WGSL_PEAK,
@@ -14,6 +15,7 @@ import {
 import { createRecorder, requireValue, waitForCondition, waitForDelay } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
+	createWGSLSetlike,
 	WGSL_BROKEN_MARKER,
 	WGSL_BROKEN_PROGRAM,
 	WGSL_COPY_PROGRAM,
@@ -42,7 +44,9 @@ const MARKED_PROGRAM = createWGSLProgram({
 	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
 	uses: [MARKED_FRAGMENT],
 })
-const MARKED_SECTIONS = collectWGSLSections(MARKED_PROGRAM, { f16: false, subgroups: false })
+const MARKED_SECTIONS = collectWGSLSections(MARKED_PROGRAM, {
+	extensions: { f16: false, subgroups: false },
+})
 const MARKED_FRAGMENT_LINE = requireValue(
 	MARKED_SECTIONS.find((section) => section.role === 'fragment'),
 ).line
@@ -141,7 +145,7 @@ describe('WGSLSession', () => {
 		expect(counter.count('createShaderModule')).toBe(2)
 	})
 
-	it('`prepare` evicts a pending pipeline whose creation fails other than COMPILE, so a retry compiles again', async () => {
+	it('`prepare` evicts a pending pipeline whose creation fails other than COMPILE, reusing the cached module on retry', async () => {
 		const counter = new WGSLCounter()
 		const session = createWGSLSession(counter.device)
 		counter.refuse('The pipeline layout does not match.')
@@ -151,7 +155,8 @@ describe('WGSLSession', () => {
 		})
 		const statement = await session.prepare(WGSL_FILL_PROGRAM)
 		expect(statement.program).toBe(WGSL_FILL_PROGRAM)
-		expect(counter.count('createShaderModule')).toBe(2)
+		expect(counter.count('createShaderModule')).toBe(1)
+		expect(counter.count('createComputePipelineAsync')).toBe(2)
 		expect(session.status).toBe('open')
 	})
 
@@ -314,9 +319,9 @@ describe('WGSLSession', () => {
 		await session.prepare(WGSL_HALF_PROGRAM)
 		const [sum, peak, half] = counter.shaders.calls.map(([code]) => code)
 		expect(requireValue(sum).startsWith('enable subgroups;\n')).toBe(true)
-		expect(sum).toContain(requireValue(WGSL_SUM.variant).source)
+		expect(sum).toContain(requireValue(WGSL_SUM.variants[0]).source)
 		expect(sum).not.toContain(WGSL_SUM.source)
-		expect(peak).toContain(requireValue(WGSL_PEAK.variant).source)
+		expect(peak).toContain(requireValue(WGSL_PEAK.variants[0]).source)
 		expect(peak).toContain('@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,')
 		expect(half).not.toContain('enable ')
 	})
@@ -334,19 +339,20 @@ describe('WGSLSession', () => {
 		await first.execute()
 	})
 
-	it('leases staging buffers, trims the idle pool to 2, and destroys the excess after the device finishes', async () => {
+	it('leases staging buffers, trims the idle pool to 8, and destroys the excess after the device finishes', async () => {
 		const counter = new WGSLCounter()
 		const session = createWGSLSession(counter.device)
 		const source = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const offsets = [0, 16, 32, 48, 64, 80, 96, 112, 128, 144]
 		const first = session.batch()
-		const reads = [0, 64, 128, 192].map((offset) => first.read(source, offset, 64))
+		const reads = offsets.map((offset) => first.read(source, offset, 16))
 		first.submit()
 		counter.hold()
 		await first.execute()
 		const ranges = await Promise.all(reads)
 		const staging = counter.buffers.filter((buffer) => buffer.label === 'wgsl staging')
-		expect(staging).toHaveLength(4)
-		expect(new Set(ranges).size).toBe(4)
+		expect(staging).toHaveLength(10)
+		expect(new Set(ranges).size).toBe(10)
 		// Retirement waits on onSubmittedWorkDone, which the hold parks, so no staging buffer is destroyed yet.
 		await waitForDelay()
 		expect(staging.filter((buffer) => buffer.destroyed)).toHaveLength(0)
@@ -356,17 +362,18 @@ describe('WGSLSession', () => {
 			() => staging.filter((buffer) => buffer.destroyed).length === 2,
 		)
 		const kept = staging.filter((buffer) => !buffer.destroyed)
+		expect(kept).toHaveLength(8)
 		expect(kept.every((buffer) => buffer.mapState === 'unmapped')).toBe(true)
 		counter.clear()
 		const second = session.batch()
-		const again = [0, 64, 128, 192].map((offset) => second.read(source, offset, 64))
+		const again = offsets.map((offset) => second.read(source, offset, 16))
 		await second.execute()
-		expect((await Promise.all(again)).map((range) => range.byteLength)).toStrictEqual([
-			64, 64, 64, 64,
-		])
+		expect((await Promise.all(again)).map((range) => range.byteLength)).toStrictEqual(
+			offsets.map(() => 16),
+		)
 		expect(counter.count('createBuffer')).toBe(2)
 		const targets = counter.copies.calls.map(([, , destination]) => destination)
-		expect(targets.filter((target) => kept.some((buffer) => buffer === target))).toHaveLength(2)
+		expect(targets.filter((target) => kept.some((buffer) => buffer === target))).toHaveLength(8)
 	})
 
 	it.for([
@@ -535,9 +542,9 @@ describe('WGSLSession', () => {
 		const binding = statement.bind({ destination: { buffer: owned } })
 		const batch = session.batch()
 		batch.encode(binding, { count: 1 }, [1, 1, 1])
-		const first = batch.read(owned, 0, 16)
-		const second = batch.read(owned, 16, 16)
-		const third = batch.read(owned, 32, 16)
+		const reads = [0, 16, 32, 48, 64, 80, 96, 112, 128].map((offset) =>
+			batch.read(owned, offset, 16),
+		)
 		counter.hold()
 		batch.submit()
 		const ending = session.destroy()
@@ -545,10 +552,368 @@ describe('WGSLSession', () => {
 		counter.release()
 		await ending
 		const staging = counter.buffers.filter((buffer) => buffer.label === 'wgsl staging')
-		expect(staging).toHaveLength(3)
+		expect(staging).toHaveLength(9)
 		expect(staging.every((buffer) => buffer.destroyed)).toBe(true)
-		expect((await first).byteLength).toBe(16)
-		expect((await second).byteLength).toBe(16)
-		expect((await third).byteLength).toBe(16)
+		expect((await Promise.all(reads)).every((range) => range.byteLength === 16)).toBe(true)
+	})
+
+	it('owns languages from arrays, Sets, and WebIDL setlikes and ignores unknown entries', () => {
+		const arrayInput = ['subgroup_id', 'unknown_extension']
+		const fromArray = createWGSLSession(new WGSLCounter().device, { languages: arrayInput })
+		arrayInput.push('packed_4x8_integer_dot_product')
+		expect(fromArray.languages).toStrictEqual({
+			packed_4x8_integer_dot_product: false,
+			subgroup_id: true,
+		})
+		expect(Object.isFrozen(fromArray.languages)).toBe(true)
+
+		const setInput = new Set(['packed_4x8_integer_dot_product'])
+		const fromSet = createWGSLSession(new WGSLCounter().device, { languages: setInput })
+		setInput.add('subgroup_id')
+		expect(fromSet.languages).toStrictEqual({
+			packed_4x8_integer_dot_product: true,
+			subgroup_id: false,
+		})
+
+		const setlike = createWGSLSetlike(['subgroup_id', 'packed_4x8_integer_dot_product', 'extra'])
+		const fromSetlike = createWGSLSession(new WGSLCounter().device, { languages: setlike })
+		expect(fromSetlike.languages).toStrictEqual({
+			packed_4x8_integer_dot_product: true,
+			subgroup_id: true,
+		})
+		expect(createWGSLSession(new WGSLCounter().device).languages).toStrictEqual({
+			packed_4x8_integer_dot_product: false,
+			subgroup_id: false,
+		})
+	})
+
+	it.for([
+		{ label: 'a string languages option', languages: 'subgroup_id' },
+		{ label: 'a numeric languages option', languages: 123 },
+		{ label: 'a null languages option', languages: null },
+		{ label: 'a Map languages option', languages: new Map([['subgroup_id', true]]) },
+		{ label: 'an array with a non-string entry', languages: ['subgroup_id', 1] },
+		{ label: 'a Set with a non-string entry', languages: new Set(['subgroup_id', 1]) },
+		{
+			label: 'a setlike with a non-string entry',
+			languages: createWGSLSetlike(['subgroup_id', 1]),
+		},
+		{ label: 'a sparse array languages option', languages: new Array<string>(2) },
+	])('refuses invalid languages ($label) with ARGUMENT and a cause error', ({ languages }) => {
+		const counter = new WGSLCounter()
+		expect(() => Reflect.construct(WGSLSession, [counter.device, { languages }])).toThrow(
+			expect.objectContaining({
+				name: 'WGSLError',
+				code: 'ARGUMENT',
+				cause: expect.any(Error),
+			}),
+		)
+		expect(counter.count('createBuffer')).toBe(0)
+	})
+
+	it('reports frozen subgroup bounds only when subgroups are active and adapterInfo reports valid bounds', () => {
+		const active = createWGSLSession(
+			new WGSLCounter({
+				features: ['subgroups'],
+				adapter: { subgroupMinSize: 32, subgroupMaxSize: 32 },
+			}).device,
+		)
+		expect(active.subgroup).toStrictEqual({ minimum: 32, maximum: 32 })
+		expect(Object.isFrozen(active.subgroup)).toBe(true)
+
+		expect(createWGSLSession(new WGSLCounter().device).subgroup).toBeUndefined()
+		expect(
+			createWGSLSession(new WGSLCounter({ features: ['subgroups'] }).device, {
+				extensions: { subgroups: false },
+			}).subgroup,
+		).toBeUndefined()
+		expect(
+			createWGSLSession(
+				new WGSLCounter({
+					features: ['subgroups'],
+					adapter: { subgroupMinSize: 0, subgroupMaxSize: 32 },
+				}).device,
+			).subgroup,
+		).toBeUndefined()
+		expect(
+			createWGSLSession(
+				new WGSLCounter({
+					features: ['subgroups'],
+					adapter: { subgroupMinSize: 64, subgroupMaxSize: 32 },
+				}).device,
+			).subgroup,
+		).toBeUndefined()
+	})
+
+	it('refuses uniform slab and struct sizes above device limits with LIMIT', async () => {
+		const slabCounter = new WGSLCounter({ limits: { maxBufferSize: 512 } })
+		expect(() => createWGSLSession(slabCounter.device, { uniform: { size: 1024 } })).toThrow(
+			expect.objectContaining({ code: 'LIMIT', context: { size: 1024, limit: 512 } }),
+		)
+		expect(slabCounter.count('createBuffer')).toBe(0)
+
+		const structCounter = new WGSLCounter({ limits: { maxUniformBufferBindingSize: 8 } })
+		const session = createWGSLSession(structCounter.device)
+		const wideProgram = createWGSLProgram({
+			name: 'wideUniform',
+			entry: { name: 'main', size: [1, 1, 1], source: '' },
+			slots: { destination: { access: 'read_write', element: 'u32' } },
+			uniform: {
+				name: 'shape',
+				struct: createWGSLStruct('WideUniform', { a: 'u32', b: 'u32', c: 'u32' }),
+			},
+		})
+		await expect(session.prepare(wideProgram)).rejects.toMatchObject({
+			code: 'LIMIT',
+			context: { name: 'wideUniform', size: 12, limit: 8 },
+		})
+		expect(structCounter.count('createShaderModule')).toBe(0)
+	})
+
+	it('`prepare` supports per-call extension disable without changing the session and never throws on true', async () => {
+		const counter = new WGSLCounter({ features: ['subgroups'] })
+		const session = createWGSLSession(counter.device)
+		const plain = await session.prepare(WGSL_SUM_PROGRAM, { extensions: { subgroups: false } })
+		const sub = await session.prepare(WGSL_SUM_PROGRAM)
+		expect(plain.pipeline).not.toBe(sub.pipeline)
+		expect(counter.shaders.calls[0]?.[0]).not.toContain('enable subgroups;')
+		expect(counter.shaders.calls[1]?.[0]).toContain('enable subgroups;')
+		expect(session.extensions.subgroups).toBe(true)
+
+		const noSubCounter = new WGSLCounter()
+		const noSubSession = createWGSLSession(noSubCounter.device)
+		await expect(
+			noSubSession.prepare(WGSL_SUM_PROGRAM, { extensions: { subgroups: true } }),
+		).resolves.toHaveProperty('pipeline')
+		expect(noSubCounter.shaders.calls[0]?.[0]).not.toContain('enable subgroups;')
+
+		for (const malformed of [
+			'bad',
+			{ extra: true },
+			{ extensions: 'bad' },
+			{ extensions: { f16: 1 } },
+			{ constants: 'bad' },
+		]) {
+			await expect(
+				Reflect.apply(session.prepare, session, [WGSL_FILL_PROGRAM, malformed]),
+			).rejects.toMatchObject({
+				code: 'ARGUMENT',
+				cause: expect.any(Error),
+			})
+		}
+	})
+
+	it.for(['f16', 'vec2h', 'vec4h'] as const)(
+		'`prepare` requires active f16 for %s storage slots and enables f16 when available',
+		async (element) => {
+			const program = createWGSLProgram({
+				name: 'halfSlot',
+				entry: { name: 'main', size: [1, 1, 1], source: '' },
+				slots: { values: { access: 'read_write', element } },
+				uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+			})
+			const plainCounter = new WGSLCounter()
+			await expect(createWGSLSession(plainCounter.device).prepare(program)).rejects.toMatchObject({
+				code: 'VALIDATION',
+				context: { name: 'halfSlot', extension: 'f16' },
+			})
+			expect(plainCounter.count('createShaderModule')).toBe(0)
+
+			const f16Counter = new WGSLCounter({ features: ['shader-f16'] })
+			const f16Session = createWGSLSession(f16Counter.device)
+			await expect(
+				f16Session.prepare(program, { extensions: { f16: false } }),
+			).rejects.toMatchObject({
+				code: 'VALIDATION',
+				context: { name: 'halfSlot', extension: 'f16' },
+			})
+			await f16Session.prepare(program)
+			expect(f16Counter.shaders.calls[0]?.[0].startsWith('enable f16;\n')).toBe(true)
+		},
+	)
+
+	it('`prepare` specializes overrides over one shared shader module with canonical cache keys and id mapping', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		const program = createWGSLProgram({
+			name: 'specialized',
+			entry: { name: 'main', size: [1, 1, 1], source: '' },
+			slots: { destination: { access: 'read_write', element: 'u32' } },
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+			overrides: {
+				REQUIRED_U32: { element: 'u32', id: 7 },
+				FLAG: { element: 'bool', value: false },
+				SCALE: { element: 'f32', value: 1 },
+				SHIFT: { element: 'i32', value: -2, id: 12 },
+			},
+		})
+		const first = await session.prepare(program, {
+			constants: { REQUIRED_U32: 4, FLAG: true, SCALE: 0, SHIFT: -1 },
+		})
+		const reordered = await session.prepare(program, {
+			constants: { SHIFT: -1, SCALE: 0, FLAG: true, REQUIRED_U32: 4 },
+		})
+		const negZero = await session.prepare(program, {
+			constants: { REQUIRED_U32: 4, FLAG: true, SCALE: -0, SHIFT: -1 },
+		})
+		const maxF32 = await session.prepare(program, {
+			constants: { REQUIRED_U32: 4, SCALE: 3.4028234663852886e38 },
+		})
+		const negMaxF32 = await session.prepare(program, {
+			constants: { REQUIRED_U32: 4, SCALE: -3.4028234663852886e38 },
+		})
+		const defaulted = await session.prepare(program, {
+			constants: { REQUIRED_U32: 4 },
+		})
+
+		expect(reordered.pipeline).toBe(first.pipeline)
+		expect(negZero.pipeline).not.toBe(first.pipeline)
+		expect(maxF32.pipeline).not.toBe(first.pipeline)
+		expect(negMaxF32.pipeline).not.toBe(maxF32.pipeline)
+		expect(defaulted.pipeline).not.toBe(first.pipeline)
+		expect(counter.count('createShaderModule')).toBe(1)
+		expect(counter.count('createComputePipelineAsync')).toBe(5)
+		expect(counter.pipelines.calls[0]?.[0].compute.constants).toStrictEqual({
+			'7': 4,
+			FLAG: 1,
+			SCALE: 0,
+			'12': -1,
+		})
+		expect(Object.is(counter.pipelines.calls[1]?.[0].compute.constants?.['SCALE'], -0)).toBe(true)
+		expect(counter.pipelines.calls[2]?.[0].compute.constants).toStrictEqual({
+			'7': 4,
+			SCALE: 3.4028234663852886e38,
+		})
+		expect(counter.pipelines.calls[3]?.[0].compute.constants).toStrictEqual({
+			'7': 4,
+			SCALE: -3.4028234663852886e38,
+		})
+		expect(counter.pipelines.calls[4]?.[0].compute.constants).toStrictEqual({ '7': 4 })
+	})
+
+	it('`prepare` refuses missing, undeclared, wrong-typed, and out-of-range override constants with ARGUMENT', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		const program = createWGSLProgram({
+			name: 'checkedOverrides',
+			entry: { name: 'main', size: [1, 1, 1], source: '' },
+			slots: { destination: { access: 'read_write', element: 'u32' } },
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+			overrides: {
+				REQ: { element: 'u32' },
+				FLAG: { element: 'bool', value: false },
+				SIGNED: { element: 'i32', value: 0 },
+				REAL: { element: 'f32', value: 0 },
+			},
+		})
+		for (const constants of [
+			undefined,
+			{},
+			{ REQ: 1, EXTRA: 2 },
+			{ REQ: true },
+			{ REQ: -0 },
+			{ REQ: -1 },
+			{ REQ: 2 ** 32 },
+			{ REQ: 1.5 },
+			{ REQ: 1, FLAG: 1 },
+			{ REQ: 1, SIGNED: -0 },
+			{ REQ: 1, SIGNED: -(2 ** 31) - 1 },
+			{ REQ: 1, SIGNED: 2 ** 31 },
+			{ REQ: 1, SIGNED: 0.5 },
+			{ REQ: 1, REAL: Number.NaN },
+			{ REQ: 1, REAL: Number.POSITIVE_INFINITY },
+			{ REQ: 1, REAL: 1e39 },
+			{ REQ: 1, REAL: -1e39 },
+			{ REQ: 1, REAL: 3.4028235e38 },
+			{ REQ: 1, REAL: -3.4028235e38 },
+		]) {
+			await expect(
+				Reflect.apply(session.prepare, session, [
+					program,
+					constants === undefined ? undefined : { constants },
+				]),
+			).rejects.toMatchObject({ code: 'ARGUMENT' })
+		}
+		expect(counter.count('createShaderModule')).toBe(0)
+	})
+
+	it('sets minBindingSize per storage element stride and caches distinct layouts across strides', async () => {
+		const counter = new WGSLCounter({ features: ['shader-f16'] })
+		const session = createWGSLSession(counter.device)
+		counter.clear()
+		const mixedSlots = createWGSLProgram({
+			name: 'strided',
+			entry: { name: 'main', size: [1, 1, 1], source: '' },
+			slots: {
+				a: { access: 'read', element: 'f16' },
+				b: { access: 'read', element: 'vec2f' },
+				c: { access: 'read_write', element: 'vec4f' },
+				d: { access: 'read_write', element: 'vec4h' },
+			},
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+		})
+		await session.prepare(mixedSlots)
+		const descriptor = requireValue(counter.layouts.calls[0]?.[0])
+		const entries = [...descriptor.entries]
+		expect(entries.map((entry) => entry.buffer?.minBindingSize)).toStrictEqual([4, 8, 16, 8])
+
+		const another = createWGSLProgram({
+			name: 'stridedOther',
+			entry: { name: 'main', size: [1, 1, 1], source: '' },
+			slots: {
+				a: { access: 'read', element: 'vec4f' },
+				b: { access: 'read', element: 'vec2f' },
+				c: { access: 'read_write', element: 'vec4f' },
+				d: { access: 'read_write', element: 'vec4h' },
+			},
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+		})
+		await session.prepare(another)
+		expect(counter.layouts.count).toBe(2)
+	})
+
+	it('allocates power-of-two staging clamped to maxBufferSize, picks best-fit idle buffers, and stabilizes at zero allocations across 20 three-read batches', async () => {
+		const clampCounter = new WGSLCounter({ limits: { maxBufferSize: 300 } })
+		const clampSession = createWGSLSession(clampCounter.device, { uniform: { size: 256 } })
+		const smallSource = clampCounter.buffer({ size: 300, usage: WGSL_STORAGE_USAGE })
+		const clampBatch = clampSession.batch()
+		const clampRead = clampBatch.read(smallSource, 0, 260)
+		await clampBatch.execute()
+		await clampRead
+		const clampedStaging = requireValue(
+			clampCounter.buffers.find((buffer) => buffer.label === 'wgsl staging'),
+		)
+		expect(clampedStaging.size).toBe(300)
+
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		const source = counter.buffer({ size: 4096, usage: WGSL_STORAGE_USAGE })
+		const warmup = session.batch()
+		const warmReads = [
+			warmup.read(source, 0, 256),
+			warmup.read(source, 0, 1024),
+			warmup.read(source, 0, 4096),
+		]
+		await warmup.execute()
+		await Promise.all(warmReads)
+		const stagingSizes = counter.buffers
+			.filter((buffer) => buffer.label === 'wgsl staging')
+			.map((buffer) => buffer.size)
+		expect(stagingSizes).toStrictEqual([256, 1024, 4096])
+
+		counter.clear()
+		for (let step = 0; step < 20; step += 1) {
+			const batch = session.batch()
+			const reads = [
+				batch.read(source, 0, 200),
+				batch.read(source, 0, 900),
+				batch.read(source, 0, 3000),
+			]
+			await batch.execute()
+			await Promise.all(reads)
+		}
+		expect(counter.count('createBuffer')).toBe(0)
+		const firstBatchTargets = counter.copies.calls.slice(0, 3).map(([, , dest]) => dest.size)
+		expect(firstBatchTargets).toStrictEqual([256, 1024, 4096])
 	})
 })

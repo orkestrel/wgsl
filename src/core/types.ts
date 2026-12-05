@@ -1,13 +1,20 @@
 import type {
 	WGSL_ACCESSES,
 	WGSL_ARG_REDUCE_OPERATIONS,
-	WGSL_BITONIC_ORDERS,
 	WGSL_ERROR_CODES,
 	WGSL_EXTENSIONS,
+	WGSL_LANGUAGES,
+	WGSL_MONOIDS,
+	WGSL_OVERRIDE_SCALARS,
+	WGSL_REDUCE_ELEMENTS,
 	WGSL_REDUCE_OPERATIONS,
+	WGSL_REDUCE_WIDTHS,
 	WGSL_SCALARS,
 	WGSL_SECTION_ROLES,
+	WGSL_SORT_ORDERS,
+	WGSL_STORAGE_ELEMENTS,
 	WGSL_TILE_SIZES,
+	WGSL_TRACE_CAUSES,
 	WGSL_TRACE_MODES,
 	WGSL_WORKGROUPS,
 } from './constants.js'
@@ -51,6 +58,36 @@ export interface WGSLErrorOptions {
 export type WGSLScalar = (typeof WGSL_SCALARS)[number]
 
 /**
+ * Names an element type a storage slot array can hold.
+ *
+ * @example
+ * ```ts
+ * const element: WGSLStorageElement = 'vec4f'
+ * ```
+ */
+export type WGSLStorageElement = (typeof WGSL_STORAGE_ELEMENTS)[number]
+
+/**
+ * Names a scalar type a pipeline-overridable constant can declare.
+ *
+ * @example
+ * ```ts
+ * const scalar: WGSLOverrideScalar = 'bool'
+ * ```
+ */
+export type WGSLOverrideScalar = (typeof WGSL_OVERRIDE_SCALARS)[number]
+
+/**
+ * Carries caller bytes uploaded to a GPU buffer.
+ *
+ * @example
+ * ```ts
+ * const bytes: WGSLByteSource = new Float32Array([1, 2, 3, 4])
+ * ```
+ */
+export type WGSLByteSource = ArrayBuffer | ArrayBufferView
+
+/**
  * Names the access mode of a storage slot.
  *
  * @example
@@ -71,6 +108,16 @@ export type WGSLAccess = (typeof WGSL_ACCESSES)[number]
 export type WGSLExtension = keyof typeof WGSL_EXTENSIONS
 
 /**
+ * Names a WGSL language extension a fragment variant can require.
+ *
+ * @example
+ * ```ts
+ * const language: WGSLLanguage = 'subgroup_id'
+ * ```
+ */
+export type WGSLLanguage = (typeof WGSL_LANGUAGES)[number]
+
+/**
  * Names the role of one rendered program section.
  *
  * @example
@@ -85,8 +132,8 @@ export type WGSLSectionRole = (typeof WGSL_SECTION_ROLES)[number]
  *
  * @remarks
  * `collectWGSLSections` returns the sections in render order. Joining their `source` values with
- * `\n\n` and ending the text with `\n` equals `renderWGSLProgram` for the same program and
- * extensions, and `line` and `end` index that rendered text.
+ * `\n\n` and ending the text with `\n` equals `renderWGSLProgram` for the same program and render
+ * options, and `line` and `end` index that rendered text.
  *
  * @example
  * ```ts
@@ -97,9 +144,11 @@ export interface WGSLSection {
 	/** Names which rendered section this record holds. */
 	readonly role: WGSLSectionRole
 	/**
-	 * Names what produced the section, by role: `'enable'` for the extension directives, the struct's
-	 * name for `struct`, `'Dispatch'` for `dispatch`, `'Invocation'` for `invocation`, `'bindings'`
-	 * for `bindings`, the fragment's `name` for `fragment`, and the entry's `name` for `entry`.
+	 * Names what produced the section, by role: `'requires'` for the language-extension directives,
+	 * `'enable'` for the extension directives, `'override'` for the pipeline-overridable constant
+	 * declarations, the struct's name for `struct`, `'Dispatch'` for `dispatch`, `'Invocation'` for
+	 * `invocation`, `'bindings'` for `bindings`, the fragment's `name` for `fragment`, and the
+	 * entry's `name` for `entry`.
 	 */
 	readonly name: string
 	/** Holds the exact section WGSL text, without separator line feeds. */
@@ -119,6 +168,26 @@ export interface WGSLSection {
  * ```
  */
 export type WGSLGrid = readonly [x: number, y: number, z: number]
+
+/**
+ * Holds a workgroup invocation count supported by collective fragment factories.
+ *
+ * @example
+ * ```ts
+ * const workgroup: WGSLWorkgroup = 64
+ * ```
+ */
+export type WGSLWorkgroup = (typeof WGSL_WORKGROUPS)[number]
+
+/**
+ * Holds a square tile side length supported by `createWGSLTranspose`.
+ *
+ * @example
+ * ```ts
+ * const tile: WGSLTileSize = 16
+ * ```
+ */
+export type WGSLTileSize = (typeof WGSL_TILE_SIZES)[number]
 
 /**
  * Maps each uniform struct field name to its scalar type, in declaration order.
@@ -186,22 +255,54 @@ export interface WGSLStruct<F extends WGSLFieldMap = WGSLFieldMap> {
 }
 
 /**
- * Describes a fragment body that replaces the default body when its extension is active.
+ * Bounds a subgroup size interval supported by a device or required by a fragment variant.
+ *
+ * @remarks
+ * Variant resolution tests interval containment: an adapter's `[minimum, maximum]` must lie inside
+ * the variant's `[minimum ?? 4, maximum ?? 128]`.
  *
  * @example
  * ```ts
- * const variant: WGSLVariant = { extension: 'subgroups', source: 'fn total(value: f32) -> f32 { return subgroupAdd(value); }' }
+ * const subgroup: WGSLSubgroupRange = { minimum: 32, maximum: 32 }
+ * ```
+ */
+export interface WGSLSubgroupRange {
+	/** Holds the inclusive lower bound on subgroup size. */
+	readonly minimum?: number
+	/** Holds the inclusive upper bound on subgroup size. */
+	readonly maximum?: number
+}
+
+/**
+ * Describes a conditional fragment body that replaces the default body when its requirements hold.
+ *
+ * @remarks
+ * `resolveWGSLVariant` checks `extensions`, `languages`, `subgroup`, and `linear` against the
+ * session or render options and chooses the first matching variant in declaration order.
+ * `createWGSLFragment` refuses a variant that declares none of `extensions`, `languages`,
+ * `subgroup`, or `linear` with code `ARGUMENT`, because an unconstrained variant would always
+ * shadow `source`.
+ *
+ * @example
+ * ```ts
+ * const variant: WGSLVariant = { extensions: ['subgroups'], linear: true, source: 'fn total(value: f32) -> f32 { return subgroupAdd(value); }' }
  * ```
  */
 export interface WGSLVariant {
-	/** Names the extension the variant needs. */
-	readonly extension: WGSLExtension
+	/** Lists the WGSL extensions the variant enables. */
+	readonly extensions?: readonly WGSLExtension[]
+	/** Lists the WGSL language extensions the variant requires. */
+	readonly languages?: readonly WGSLLanguage[]
+	/** Bounds the subgroup size interval the variant needs. */
+	readonly subgroup?: WGSLSubgroupRange
+	/** Requires a one-dimensional workgroup (`y === 1` and `z === 1`) when `true`; admits any workgroup geometry when `false` or omitted. */
+	readonly linear?: boolean
 	/** Holds the variant's WGSL text, with the same signatures as the default body. */
 	readonly source: string
 }
 
 /**
- * Describes a named piece of author-written WGSL text and the fragments it uses.
+ * Describes a named piece of author-written WGSL text, its dependencies, and its conditional variants.
  *
  * @example
  * ```ts
@@ -215,14 +316,18 @@ export interface WGSLFragment {
 	readonly source: string
 	/** Lists the fragments this fragment's text calls. */
 	readonly uses: readonly WGSLFragment[]
-	/** Holds the body that replaces `source` when its extension is active. */
-	readonly variant?: WGSLVariant
+	/** Lists the conditional bodies evaluated in order before falling back to `source`. */
+	readonly variants: readonly WGSLVariant[]
 	/** Holds the exact workgroup invocation count (`x * y * z`) the fragment's shared memory requires, if any. */
 	readonly workgroup?: number
 }
 
 /**
  * Carries the input `createWGSLFragment` builds a fragment from.
+ *
+ * @remarks
+ * Each entry in `variants` must declare at least one of `extensions`, `languages`, `subgroup`, or
+ * `linear`; `createWGSLFragment` refuses an unconstrained variant with code `ARGUMENT`.
  *
  * @example
  * ```ts
@@ -236,8 +341,8 @@ export interface WGSLFragmentInput {
 	readonly source: string
 	/** Lists the fragments this fragment's text calls. Default: none. */
 	readonly uses?: readonly WGSLFragment[]
-	/** Holds the body that replaces `source` when its extension is active. */
-	readonly variant?: WGSLVariant
+	/** Lists the conditional bodies evaluated in order before falling back to `source`. Default: none. */
+	readonly variants?: readonly WGSLVariant[]
 	/** Holds the exact workgroup invocation count (`x * y * z`) the fragment's shared memory requires, if any. */
 	readonly workgroup?: number
 }
@@ -245,17 +350,28 @@ export interface WGSLFragmentInput {
 /**
  * Declares one storage slot of a program: its access mode and its array element type.
  *
+ * @remarks
+ * Atomic elements (`'atomic<u32>'` and `'atomic<i32>'`) require `'read_write'` access in WGSL and
+ * are refused on `'read'` slots both at compile time and at runtime under code `ARGUMENT`.
+ *
  * @example
  * ```ts
  * const slot: WGSLSlot = { access: 'read_write', element: 'f32' }
  * ```
  */
-export interface WGSLSlot {
-	/** Names the slot's access mode. */
-	readonly access: WGSLAccess
-	/** Names the scalar type of the slot's array elements. */
-	readonly element: WGSLScalar
-}
+export type WGSLSlot =
+	| {
+			/** Names the read-only storage access mode, which refuses atomic elements. */
+			readonly access: Extract<WGSLAccess, 'read'>
+			/** Names the non-atomic element type of the slot's storage array. */
+			readonly element: Exclude<WGSLStorageElement, `atomic<${string}>`>
+	  }
+	| {
+			/** Names the read-write storage access mode. */
+			readonly access: Extract<WGSLAccess, 'read_write'>
+			/** Names the element type of the slot's storage array. */
+			readonly element: WGSLStorageElement
+	  }
 
 /**
  * Maps each storage slot name of a program to its declaration, in binding order.
@@ -266,6 +382,73 @@ export interface WGSLSlot {
  * ```
  */
 export type WGSLSlotMap = Readonly<Record<string, WGSLSlot>>
+
+/**
+ * Declares one pipeline-overridable constant of a program: its scalar type, optional default value, and optional numeric id.
+ *
+ * @remarks
+ * A `'bool'` override takes a `boolean` default; `'u32'`, `'i32'`, and `'f32'` overrides take a
+ * `number` default. Omitting `value` requires callers to supply that constant at `prepare`.
+ *
+ * @example
+ * ```ts
+ * const constant: WGSLOverride = { element: 'f32', value: 1.0, id: 0 }
+ * ```
+ */
+export type WGSLOverride =
+	| {
+			/** Names the boolean WGSL scalar type. */
+			readonly element: Extract<WGSLOverrideScalar, 'bool'>
+			/** Holds the default boolean value rendered in WGSL, or omitted when pipeline preparation must supply one. */
+			readonly value?: boolean
+			/** Holds the optional `@id(N)` numeric constant identifier (0 to 65535). */
+			readonly id?: number
+	  }
+	| {
+			/** Names a numeric WGSL scalar type. */
+			readonly element: Exclude<WGSLOverrideScalar, 'bool'>
+			/** Holds the default numeric value rendered in WGSL, or omitted when pipeline preparation must supply one. */
+			readonly value?: number
+			/** Holds the optional `@id(N)` numeric constant identifier (0 to 65535). */
+			readonly id?: number
+	  }
+
+/**
+ * Maps each pipeline-overridable constant name of a program to its declaration, in render order.
+ *
+ * @example
+ * ```ts
+ * const overrides: WGSLOverrideMap = { SCALE: { element: 'f32', value: 1.0 } }
+ * ```
+ */
+export type WGSLOverrideMap = Readonly<Record<string, WGSLOverride>>
+
+/**
+ * Maps declared pipeline-overridable constant names of a program to element-matched specialization values.
+ *
+ * @remarks
+ * Each `'bool'` override maps to `boolean` and each numeric override maps to `number`. Overrides
+ * declared without a default `value` are required keys; overrides with a default `value` are
+ * optional. A program with no overrides admits only `{}` and refuses undeclared keys.
+ *
+ * @example
+ * ```ts
+ * const constants: WGSLConstantMap<{ SCALE: { element: 'f32'; value: 1 }; COUNT: { element: 'u32' } }> = { COUNT: 64, SCALE: 0.5 }
+ * ```
+ */
+export type WGSLConstantMap<O extends WGSLOverrideMap = WGSLOverrideMap> = [
+	keyof O & string,
+] extends [never]
+	? Readonly<Record<string, never>>
+	: {
+			readonly [
+				K in keyof O & string as 'value' extends keyof O[K] ? never : K
+			]: O[K] extends infer D ? (D extends { readonly element: 'bool' } ? boolean : number) : never
+		} & {
+			readonly [
+				K in keyof O & string as 'value' extends keyof O[K] ? K : never
+			]?: O[K] extends infer D ? (D extends { readonly element: 'bool' } ? boolean : number) : never
+		}
 
 /**
  * Declares a program's compute entry point: its function name, its workgroup size, and its body.
@@ -300,7 +483,7 @@ export interface WGSLUniform<F extends WGSLFieldMap = WGSLFieldMap> {
 }
 
 /**
- * Describes one compute program: its entry point, its slots, its uniform, and its linked fragments.
+ * Describes one compute program: its entry point, its slots, its uniform, its overrides, and its linked fragments.
  *
  * @remarks
  * `fragments` lists every fragment the program reaches, each once, in dependency order.
@@ -313,6 +496,7 @@ export interface WGSLUniform<F extends WGSLFieldMap = WGSLFieldMap> {
 export interface WGSLProgram<
 	S extends WGSLSlotMap = WGSLSlotMap,
 	F extends WGSLFieldMap = WGSLFieldMap,
+	O extends WGSLOverrideMap = WGSLOverrideMap,
 > {
 	/** Names the program. */
 	readonly name: string
@@ -322,6 +506,8 @@ export interface WGSLProgram<
 	readonly slots: S
 	/** Declares the program's uniform. */
 	readonly uniform: WGSLUniform<F>
+	/** Declares the program's pipeline-overridable constants. */
+	readonly overrides: O
 	/** Lists the linked fragments, each once, in dependency order. */
 	readonly fragments: readonly WGSLFragment[]
 }
@@ -334,7 +520,11 @@ export interface WGSLProgram<
  * const input: WGSLProgramInput<typeof slots, { rows: 'u32' }> = { name: 'clear', entry, slots, uniform }
  * ```
  */
-export interface WGSLProgramInput<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+export interface WGSLProgramInput<
+	S extends WGSLSlotMap,
+	F extends WGSLFieldMap,
+	O extends WGSLOverrideMap = Readonly<Record<never, WGSLOverride>>,
+> {
 	/** Names the program. */
 	readonly name: string
 	/** Declares the program's entry point. */
@@ -343,8 +533,57 @@ export interface WGSLProgramInput<S extends WGSLSlotMap, F extends WGSLFieldMap>
 	readonly slots: S
 	/** Declares the program's uniform. */
 	readonly uniform: WGSLUniform<F>
+	/** Declares the program's pipeline-overridable constants. Default: none. */
+	readonly overrides?: O
 	/** Lists the fragments the entry body calls. Default: none. */
 	readonly uses?: readonly WGSLFragment[]
+}
+
+/**
+ * Configures active extensions, WGSL language extensions, subgroup bounds, and workgroup linearity during rendering.
+ *
+ * @remarks
+ * Passed to `resolveWGSLVariant`, `collectWGSLSections`, `renderWGSLProgram`, and
+ * `renderWGSLFragment`. Matches the shapes reported by `session.extensions`, `session.languages`,
+ * and `session.subgroup` so a session's active capabilities forward directly. When omitted, no
+ * extension or language extension is active, `subgroup` is `undefined`, and `linear` defaults to
+ * `true`.
+ *
+ * @example
+ * ```ts
+ * const options: WGSLRenderOptions = { extensions: { subgroups: true }, languages: { subgroup_id: true }, subgroup: { minimum: 32, maximum: 32 } }
+ * ```
+ */
+export interface WGSLRenderOptions {
+	/** Reports whether each extension is active. */
+	readonly extensions?: Partial<Readonly<Record<WGSLExtension, boolean>>>
+	/** Reports whether each WGSL language extension is active. */
+	readonly languages?: Partial<Readonly<Record<WGSLLanguage, boolean>>>
+	/** Bounds the subgroup size interval supported by the host. */
+	readonly subgroup?: Required<WGSLSubgroupRange>
+	/** Permits one-dimensional workgroup variants on 1D entries when `true` or omitted; skips them when `false`. Default: `true`. */
+	readonly linear?: boolean
+}
+
+/**
+ * Configures per-pipeline extension overrides and pipeline-overridable constant values during `prepare`.
+ *
+ * @remarks
+ * `extensions` switches a session-active extension off for one pipeline when `false` and keeps the
+ * session's active state when `true` or omitted; it never switches an inactive extension on.
+ * WebGPU converts `-0.0` to `+0.0` when passing `GPUProgrammableStage.constants` to the driver;
+ * the session still keeps `-0` distinct from `0` in its pipeline cache key.
+ *
+ * @example
+ * ```ts
+ * const options: WGSLPrepareOptions<{ SCALE: { element: 'f32'; value: 1 } }> = { extensions: { f16: false }, constants: { SCALE: 0.5 } }
+ * ```
+ */
+export interface WGSLPrepareOptions<O extends WGSLOverrideMap = WGSLOverrideMap> {
+	/** Switches each named extension off for this pipeline when `false`; keeps the session state when `true` or omitted. */
+	readonly extensions?: Partial<Readonly<Record<WGSLExtension, boolean>>>
+	/** Supplies pipeline-overridable constant values specialized at pipeline creation. */
+	readonly constants?: WGSLConstantMap<O>
 }
 
 /**
@@ -361,9 +600,9 @@ export type WGSLSessionStatus = 'open' | 'failed' | 'destroyed'
  * Names the lifecycle status of a batch.
  *
  * @remarks
- * `open` records dispatches, reads, copies, and clears, `submitted` has handed its commands to the
- * queue, and `aborted` discarded its unsubmitted commands. A `copy` or `clear` on a `submitted` or
- * `aborted` batch throws with code `VALIDATION`.
+ * `open` records dispatches, writes, reads, copies, and clears, `submitted` has handed its
+ * commands to the queue, and `aborted` discarded its unsubmitted commands. A `write`, `copy`, or
+ * `clear` on a `submitted` or `aborted` batch throws with code `VALIDATION`.
  *
  * @example
  * ```ts
@@ -373,25 +612,30 @@ export type WGSLSessionStatus = 'open' | 'failed' | 'destroyed'
 export type WGSLBatchStatus = 'open' | 'submitted' | 'aborted'
 
 /**
- * Configures a session's extensions, uniform slab, and batch tracer.
+ * Configures a session's extensions, WGSL language extensions, uniform slab, and batch tracer.
  *
  * @remarks
  * `extensions` switches an extension the device supports off; it never switches one on.
+ * `languages` supplies host-reported WGSL language features (such as
+ * `navigator.gpu.wgslLanguageFeatures`), intersected with `WGSL_LANGUAGES` once at construction.
  * `uniform.size` sets the slab's byte capacity. Default: `WGSL_UNIFORM_SIZE`. `trace` enables
  * per-batch recording under `'pass'` or `'statement'` mode and sets pass capacity. The session
  * constructor reads these options through `resolveOptions` and throws with code `ARGUMENT` for an
- * unknown key at any level, an `extensions` value that is not a boolean, a `uniform.size` that is
- * `null` or not a positive safe multiple of 4, a `trace.mode` outside `WGSL_TRACE_MODES`, a
- * `trace.capacity` outside integers 1 to 2048, and an `options` value that is not a record.
+ * unknown key at any level, an `extensions` value that is not a boolean, a `languages` value that
+ * is neither a `Set` nor an array of strings, a `uniform.size` that is `null` or not a positive
+ * safe multiple of 4, a `trace.mode` outside `WGSL_TRACE_MODES`, a `trace.capacity` outside
+ * integers 1 to 2048, and an `options` value that is not a record.
  *
  * @example
  * ```ts
- * const options: WGSLSessionOptions = { extensions: { f16: false }, uniform: { size: 16384 } }
+ * const options: WGSLSessionOptions = { extensions: { f16: false }, languages: ['subgroup_id'], uniform: { size: 16384 } }
  * ```
  */
 export interface WGSLSessionOptions {
 	/** Switches each named extension off when `false`. */
 	readonly extensions?: Partial<Readonly<Record<WGSLExtension, boolean>>>
+	/** Lists the WGSL language extensions available on the host. */
+	readonly languages?: ReadonlySet<string> | readonly string[]
 	/** Configures the uniform slab. */
 	readonly uniform?: { readonly size?: number }
 	/** Configures the session's tracer. */
@@ -411,6 +655,10 @@ export interface WGSLSessionInterface {
 	readonly device: GPUDevice
 	/** Reports whether each extension is active on this session. */
 	readonly extensions: Readonly<Record<WGSLExtension, boolean>>
+	/** Reports whether each WGSL language extension is active on this session. */
+	readonly languages: Readonly<Record<WGSLLanguage, boolean>>
+	/** Reports the device's subgroup size bounds when `'subgroups'` is active, or `undefined` otherwise. */
+	readonly subgroup: Required<WGSLSubgroupRange> | undefined
 	/** Reports the session's lifecycle status. */
 	readonly status: WGSLSessionStatus
 	/**
@@ -419,9 +667,10 @@ export interface WGSLSessionInterface {
 	 */
 	readonly trace: WGSLTraceRecord | undefined
 	/** Prepares a program as a statement on the session's device. */
-	prepare<S extends WGSLSlotMap, F extends WGSLFieldMap>(
-		program: WGSLProgram<S, F>,
-	): Promise<WGSLStatementInterface<S, F>>
+	prepare<S extends WGSLSlotMap, F extends WGSLFieldMap, O extends WGSLOverrideMap>(
+		program: WGSLProgram<S, F, O>,
+		options?: WGSLPrepareOptions<O>,
+	): Promise<WGSLStatementInterface<S, F, O>>
 	/** Opens the session's one batch. */
 	batch(): WGSLBatchInterface
 	/** Releases every resource the session created, leaving the device open. */
@@ -436,9 +685,13 @@ export interface WGSLSessionInterface {
  * const binding: WGSLBinding<typeof slots, { rows: 'u32' }> = statement.bind({ destination: { buffer } })
  * ```
  */
-export interface WGSLBinding<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+export interface WGSLBinding<
+	S extends WGSLSlotMap,
+	F extends WGSLFieldMap,
+	O extends WGSLOverrideMap = WGSLOverrideMap,
+> {
 	/** Holds the statement the binding belongs to. */
-	readonly statement: WGSLStatementInterface<S, F>
+	readonly statement: WGSLStatementInterface<S, F, O>
 	/** Holds the storage bind group. */
 	readonly group: GPUBindGroup
 }
@@ -456,11 +709,15 @@ export interface WGSLBinding<S extends WGSLSlotMap, F extends WGSLFieldMap> {
  * const node: WGSLBindingNode<typeof slots, { rows: 'u32' }> = { next: new WeakMap(), binding: undefined }
  * ```
  */
-export interface WGSLBindingNode<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+export interface WGSLBindingNode<
+	S extends WGSLSlotMap,
+	F extends WGSLFieldMap,
+	O extends WGSLOverrideMap = WGSLOverrideMap,
+> {
 	/** Maps each slot buffer, then its byte offset, then its byte size, to the next level. */
-	readonly next: WeakMap<GPUBuffer, Map<number, Map<number, WGSLBindingNode<S, F>>>>
+	readonly next: WeakMap<GPUBuffer, Map<number, Map<number, WGSLBindingNode<S, F, O>>>>
 	/** Holds the binding a complete path reaches, or `undefined` on an inner level. */
-	readonly binding: WGSLBinding<S, F> | undefined
+	readonly binding: WGSLBinding<S, F, O> | undefined
 }
 
 /**
@@ -471,18 +728,22 @@ export interface WGSLBindingNode<S extends WGSLSlotMap, F extends WGSLFieldMap> 
  * const statement: WGSLStatementInterface<typeof slots, { rows: 'u32' }> = await session.prepare(program)
  * ```
  */
-export interface WGSLStatementInterface<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+export interface WGSLStatementInterface<
+	S extends WGSLSlotMap,
+	F extends WGSLFieldMap,
+	O extends WGSLOverrideMap = WGSLOverrideMap,
+> {
 	/** Holds the prepared program. */
-	readonly program: WGSLProgram<S, F>
+	readonly program: WGSLProgram<S, F, O>
 	/** Holds the compute pipeline. */
 	readonly pipeline: GPUComputePipeline
 	/** Holds the uniform bind group over the session's slab. */
 	readonly uniform: GPUBindGroup
 	/** Binds one buffer range to each slot. */
-	bind(buffers: { readonly [K in keyof S]: GPUBufferBinding }): WGSLBinding<S, F>
+	bind(buffers: { readonly [K in keyof S]: GPUBufferBinding }): WGSLBinding<S, F, O>
 	/** Dispatches the statement once and resolves when the device finishes it. */
 	execute(
-		binding: WGSLBinding<S, F>,
+		binding: WGSLBinding<S, F, O>,
 		values: WGSLValueMap<F>,
 		grid: WGSLGrid,
 		signal?: AbortSignal,
@@ -490,26 +751,33 @@ export interface WGSLStatementInterface<S extends WGSLSlotMap, F extends WGSLFie
 }
 
 /**
- * Configures a statement: its program, its compute pipeline, its storage bind-group layout, and its uniform bind group.
+ * Configures a statement: its program, its compute pipeline, its storage bind-group layout, its uniform bind group, and its session guard.
  *
  * @remarks
- * `layout` is the `@group(0)` storage layout the pipeline was created with, and `uniform` is the
- * session's `@group(1)` bind group over the slab for the program's struct size.
+ * `layout` is the `@group(0)` storage layout the pipeline was created with, `uniform` is the
+ * session's `@group(1)` bind group over the slab for the program's struct size, and `check` throws
+ * when the owning session has failed or been destroyed.
  *
  * @example
  * ```ts
- * const options: WGSLStatementOptions<typeof slots, { rows: 'u32' }> = { program, pipeline, layout, uniform }
+ * const options: WGSLStatementOptions<typeof slots, { rows: 'u32' }> = { program, pipeline, layout, uniform, check }
  * ```
  */
-export interface WGSLStatementOptions<S extends WGSLSlotMap, F extends WGSLFieldMap> {
+export interface WGSLStatementOptions<
+	S extends WGSLSlotMap,
+	F extends WGSLFieldMap,
+	O extends WGSLOverrideMap = WGSLOverrideMap,
+> {
 	/** Holds the prepared program. */
-	readonly program: WGSLProgram<S, F>
+	readonly program: WGSLProgram<S, F, O>
 	/** Holds the compute pipeline. */
 	readonly pipeline: GPUComputePipeline
 	/** Holds the storage bind-group layout of the pipeline's `@group(0)`. */
 	readonly layout: GPUBindGroupLayout
 	/** Holds the uniform bind group of the pipeline's `@group(1)`. */
 	readonly uniform: GPUBindGroup
+	/** Throws when the session is failed or destroyed. */
+	readonly check: () => void
 }
 
 /**
@@ -532,11 +800,64 @@ export interface WGSLSlice {
 }
 
 /**
- * Records dispatches, copies, clears, and reads into one or more submissions.
+ * Locates a bounded byte range inside a buffer for a coalesced batch read.
  *
  * @remarks
- * Each `copy`, `clear`, `read`, and `flush` ends the open compute pass, and the next `encode` begins
- * a new one, so the commands run in the order the batch recorded them.
+ * Extends `WGSLSlice` with `size`. `offset` defaults to `0` and must be a non-negative safe
+ * multiple of 4 bytes, and `size` must be a safe multiple of 4 bytes and at least 4.
+ *
+ * @example
+ * ```ts
+ * const span: WGSLSpan = { buffer, offset: 0, size: 256 }
+ * ```
+ */
+export interface WGSLSpan extends WGSLSlice {
+	/** Holds the byte count to read. */
+	readonly size: number
+}
+
+/**
+ * Locates one copied span inside a coalesced staging buffer.
+ *
+ * @example
+ * ```ts
+ * const range: WGSLReadRange = { offset: 0, size: 256 }
+ * ```
+ */
+export interface WGSLReadRange {
+	/** Holds the span's byte offset inside the staging buffer. */
+	readonly offset: number
+	/** Holds the span's byte count. */
+	readonly size: number
+}
+
+/**
+ * Holds one pending read a batch recorded: its staging buffer, its mapped byte size, its copied ranges, and its promise callbacks.
+ *
+ * @example
+ * ```ts
+ * const read: WGSLRead = { buffer, size: 256, ranges: [{ offset: 0, size: 256 }], resolve, reject }
+ * ```
+ */
+export interface WGSLRead {
+	/** Holds the staging buffer the batch copies the read spans into. */
+	readonly buffer: GPUBuffer
+	/** Holds the mapped byte count across all ranges in this read. */
+	readonly size: number
+	/** Lists each copied span's offset and size inside `buffer`, in caller order. */
+	readonly ranges: readonly WGSLReadRange[]
+	/** Resolves the caller's read promise with one owned `ArrayBuffer` per range. */
+	readonly resolve: (buffers: readonly ArrayBuffer[]) => void
+	/** Rejects the caller's read promise with the failure that aborted or faulted the batch. */
+	readonly reject: (reason: WGSLError) => void
+}
+
+/**
+ * Records dispatches, writes, copies, clears, and reads into one or more submissions.
+ *
+ * @remarks
+ * Each `write`, `copy`, `clear`, `read`, and `flush` ends the open compute pass, and the next
+ * `encode` begins a fresh one, so the commands run in the order the batch recorded them.
  *
  * @example
  * ```ts
@@ -552,13 +873,33 @@ export interface WGSLBatchInterface {
 	 */
 	readonly trace: WGSLTraceRecord | undefined
 	/** Records one dispatch of a bound statement. */
-	encode<S extends WGSLSlotMap, F extends WGSLFieldMap>(
-		binding: WGSLBinding<S, F>,
+	encode<S extends WGSLSlotMap, F extends WGSLFieldMap, O extends WGSLOverrideMap>(
+		binding: WGSLBinding<S, F, O>,
 		values: WGSLValueMap<F>,
 		grid: WGSLGrid,
 	): void
 	/** Records a copy of a buffer range and resolves to its bytes after submission. */
 	read(buffer: GPUBuffer, offset: number, size: number): Promise<ArrayBuffer>
+	/** Records copies of one or more buffer spans into one coalesced staging buffer and resolves to their bytes after submission. */
+	read(spans: readonly WGSLSpan[]): Promise<readonly ArrayBuffer[]>
+	/**
+	 * Uploads caller bytes into `destination`, ordered after earlier recorded commands on the batch.
+	 *
+	 * @remarks
+	 * Flushes earlier recorded commands before invoking `GPUQueue.writeBuffer` so subsequent
+	 * dispatches and copies observe the uploaded bytes in recording order. Callers that need a
+	 * subrange slice their typed array with `subarray` or construct a `Uint8Array`/`DataView` view
+	 * over the `ArrayBuffer` without copying. The destination buffer needs `WGSL_USAGE.destination`,
+	 * `destination.offset` defaults to `0` and must be a non-negative safe multiple of 4, and
+	 * `bytes.byteLength` must be a safe multiple of 4 and at least 4 and fit inside the buffer.
+	 * Thrown with code `ARGUMENT` for a malformed slice, byte source, offset, or byte length; with
+	 * code `VALIDATION` when the batch is `submitted` or `aborted`; with code `DESTROYED` when the
+	 * session is destroyed; and with the failure's own code when the session has failed.
+	 *
+	 * @param destination - The buffer and byte offset to write into
+	 * @param bytes - The caller bytes to upload
+	 */
+	write(destination: WGSLSlice, bytes: WGSLByteSource): void
 	/**
 	 * Records a buffer-to-buffer copy of `size` bytes from `source` to `destination` outside any compute pass.
 	 *
@@ -596,13 +937,13 @@ export interface WGSLBatchInterface {
 	 */
 	clear(buffer: GPUBuffer, offset?: number, size?: number): void
 	/**
-	 * Submits the commands recorded since the batch opened or since the previous flush, outside any
+	 * Submits the commands recorded after the batch opened or after the previous flush, outside any
 	 * open compute pass, and continues on a fresh encoder.
 	 *
 	 * @remarks
 	 * Uploads and clears the uniform slab beside the encoder submission so a long batch can flush at
-	 * chunk boundaries while settling once at `execute`. When nothing was recorded since the batch
-	 * opened or since the previous `flush`, it returns without submitting. Thrown when the batch is
+	 * chunk boundaries while settling once at `execute`. When nothing was recorded after the batch
+	 * opened or after the previous `flush`, it returns without submitting. Thrown when the batch is
 	 * `submitted` or `aborted`, with code `VALIDATION`; when the session is destroyed, with code
 	 * `DESTROYED`; and when the session has failed, with the failure's own code.
 	 */
@@ -614,20 +955,6 @@ export interface WGSLBatchInterface {
 	/** Discards the unsubmitted commands and rejects pending reads. */
 	abort(): void
 }
-
-/**
- * Holds one read a batch recorded: the staging buffer its copy lands in, its byte count, and the caller's promise.
- *
- * @example
- * ```ts
- * const read: WGSLRead = [staging, 256, Promise.withResolvers<ArrayBuffer>()]
- * ```
- */
-export type WGSLRead = readonly [
-	staging: GPUBuffer,
-	size: number,
-	result: PromiseWithResolvers<ArrayBuffer>,
-]
 
 /**
  * Configures a batch: the session's slab and the session hooks the batch reports its lifecycle to.
@@ -766,7 +1093,7 @@ export interface WGSLTraceOptions {
  * const cause: WGSLTraceCause = 'flush'
  * ```
  */
-export type WGSLTraceCause = 'copy' | 'clear' | 'read' | 'flush' | 'statement' | 'submit'
+export type WGSLTraceCause = (typeof WGSL_TRACE_CAUSES)[number]
 
 /**
  * Records one compute pass of a submission: its dispatches, its pipeline switches, what ended it, and its GPU time.
@@ -824,7 +1151,7 @@ export interface WGSLTraceStatement {
  * @remarks
  * `passes` lists the recorded compute passes in recording order and `statements` totals the
  * dispatches by program name. `dropped` counts the passes past the tracer's `capacity`. `bytes`
- * counts the bytes the batch's copies, clears, and reads moved.
+ * counts the bytes the batch's copies, clears, writes, and reads moved.
  *
  * @example
  * ```ts
@@ -834,6 +1161,7 @@ export interface WGSLTraceStatement {
  * 	dispatches: 12,
  * 	copies: 0,
  * 	clears: 0,
+ * 	writes: 0,
  * 	bytes: 0,
  * 	switches: 3,
  * 	dropped: 0,
@@ -853,7 +1181,9 @@ export interface WGSLTraceRecord {
 	readonly copies: number
 	/** Counts the buffer clears. */
 	readonly clears: number
-	/** Counts the bytes copied, cleared, and read. */
+	/** Counts the ordered buffer writes. */
+	readonly writes: number
+	/** Counts the bytes copied, cleared, written, and read. */
 	readonly bytes: number
 	/** Counts the pipeline switches across all passes. */
 	readonly switches: number
@@ -866,7 +1196,7 @@ export interface WGSLTraceRecord {
 }
 
 /**
- * Names the combining operation of a reduction.
+ * Names the combining operation of a reduction or scan.
  *
  * @example
  * ```ts
@@ -876,30 +1206,53 @@ export interface WGSLTraceRecord {
 export type WGSLReduceOperation = (typeof WGSL_REDUCE_OPERATIONS)[number]
 
 /**
- * Carries the input `createWGSLReduce` builds a reduction fragment from.
- *
- * @remarks
- * `'and'` and `'or'` take `'u32'` or `'i32'` only; `createWGSLReduce` refuses an `f32` with them
- * under code `ARGUMENT`. When `reordered` is `false` (the default), the reduction keeps a fixed
- * binary tree combine order across workgroup shared memory; when `true`, a `subgroups` variant is
- * attached that combines subgroup lanes before the workgroup fold. Inactive or neutral lanes use
- * `WGSL_REDUCE_IDENTITIES` (`±3.4028234663852886e38` for `f32` `max`/`min`).
+ * Names an element type a reduction fragment can reduce.
  *
  * @example
  * ```ts
- * const input: WGSLReduceInput = { workgroup: 256, operation: 'max', element: 'f32' }
+ * const element: WGSLReduceElement = 'vec4f'
+ * ```
+ */
+export type WGSLReduceElement = (typeof WGSL_REDUCE_ELEMENTS)[number]
+
+/**
+ * Holds a partition width a reduction or monoid-reduction fragment supports.
+ *
+ * @example
+ * ```ts
+ * const width: WGSLReduceWidth = 32
+ * ```
+ */
+export type WGSLReduceWidth = (typeof WGSL_REDUCE_WIDTHS)[number]
+
+/**
+ * Carries the input `createWGSLReduce` builds a reduction fragment from.
+ *
+ * @remarks
+ * `'and'`, `'or'`, and `'xor'` take `'u32'` or `'i32'` only; `createWGSLReduce` refuses
+ * floating-point elements with them under code `ARGUMENT`. `width` defaults to `workgroup` and
+ * must not exceed `workgroup`. When `reordered` is `false` (the default), the base tree keeps all
+ * partition lanes active and the exact subgroup butterfly uses no synthetic identity; when
+ * `reordered` is `true`, the subgroup collective variant seeds its cross-subgroup fold from lane 0
+ * without synthetic identity constants, preserving `±Infinity` and `-0.0`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLReduceInput = { workgroup: 256, width: 32, operation: 'max', element: 'f32' }
  * ```
  */
 export interface WGSLReduceInput {
-	/** Names the fragment. Default: a name built from `operation`, `element`, and `workgroup`. */
+	/** Names the fragment. Default: a name built from `operation`, `element`, `workgroup`, and `width`. */
 	readonly name?: string
 	/** Holds the workgroup invocation count the reduction needs. */
-	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	readonly workgroup: WGSLWorkgroup
+	/** Holds the partition width reduced independently inside each workgroup. Default: `workgroup`. */
+	readonly width?: WGSLReduceWidth
 	/** Names the combining operation. */
 	readonly operation: WGSLReduceOperation
 	/** Names the element type reduced. */
-	readonly element: WGSLScalar
-	/** Permits tree or subgroup reordering during reduction. Default: `false`. */
+	readonly element: WGSLReduceElement
+	/** Permits subgroup reordering during reduction when `true`; keeps a fixed binary tree combine order when `false`. Default: `false`. */
 	readonly reordered?: boolean
 }
 
@@ -928,7 +1281,7 @@ export interface WGSLArgReduceInput {
 	/** Names the fragment. Default: a name built from `operation`, `element`, and `workgroup`. */
 	readonly name?: string
 	/** Holds the workgroup invocation count the reduction needs. */
-	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	readonly workgroup: WGSLWorkgroup
 	/** Names whether the largest or the smallest value wins. */
 	readonly operation: WGSLArgReduceOperation
 	/** Names the element type compared. */
@@ -936,7 +1289,12 @@ export interface WGSLArgReduceInput {
 }
 
 /**
- * Carries the input `createWGSLScan` builds a prefix-sum fragment from.
+ * Carries the input `createWGSLScan` builds a workgroup scan fragment from.
+ *
+ * @remarks
+ * `'and'`, `'or'`, and `'xor'` take `'u32'` or `'i32'` only; `createWGSLScan` refuses `'f32'` with
+ * them under code `ARGUMENT`. For `'f32'` `'sum'` scans, subgroup reordering attaches only when
+ * `reordered` is `true`.
  *
  * @example
  * ```ts
@@ -944,14 +1302,20 @@ export interface WGSLArgReduceInput {
  * ```
  */
 export interface WGSLScanInput {
-	/** Names the fragment. Default: a name built from `exclusive`, `element`, and `workgroup`. */
+	/** Names the fragment. Default: a name built from `reverse`, `exclusive`, `operation`, `element`, and `workgroup`. */
 	readonly name?: string
 	/** Holds the workgroup invocation count the scan needs. */
-	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	readonly workgroup: WGSLWorkgroup
+	/** Names the combining operation. Default: `'sum'`. */
+	readonly operation?: WGSLReduceOperation
 	/** Names the element type scanned. */
 	readonly element: WGSLScalar
-	/** Omits each index's own input from its prefix sum. Default: `false`. */
+	/** Omits each lane's own input from its scan result when `true`; includes it when `false`. Default: `false`. */
 	readonly exclusive?: boolean
+	/** Scans from the last lane toward lane 0 when `true`; scans from lane 0 upward when `false`. Default: `false`. */
+	readonly reverse?: boolean
+	/** Permits subgroup reordering on floating-point scans when `true`; keeps Blelloch tree order when `false`. Default: `false`. */
+	readonly reordered?: boolean
 }
 
 /**
@@ -966,38 +1330,92 @@ export interface WGSLBroadcastInput {
 	/** Names the fragment. Default: a name built from `element` and `workgroup`. */
 	readonly name?: string
 	/** Holds the workgroup invocation count the broadcast needs. */
-	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	readonly workgroup: WGSLWorkgroup
 	/** Names the element type broadcast. */
 	readonly element: WGSLScalar
 }
 
 /**
- * Names the sort direction of a bitonic sort.
+ * Names the sort direction of a workgroup sort or key-index pair sort.
  *
  * @example
  * ```ts
- * const order: WGSLBitonicOrder = 'ascending'
+ * const order: WGSLSortOrder = 'ascending'
  * ```
  */
-export type WGSLBitonicOrder = (typeof WGSL_BITONIC_ORDERS)[number]
+export type WGSLSortOrder = (typeof WGSL_SORT_ORDERS)[number]
 
 /**
- * Carries the input `createWGSLBitonic` builds a workgroup sort fragment from.
+ * Carries the input `createWGSLSort` builds a workgroup sort fragment from.
  *
  * @example
  * ```ts
- * const input: WGSLBitonicInput = { workgroup: 128, order: 'ascending', element: 'u32' }
+ * const input: WGSLSortInput = { workgroup: 128, order: 'ascending', element: 'u32' }
  * ```
  */
-export interface WGSLBitonicInput {
+export interface WGSLSortInput {
 	/** Names the fragment. Default: a name built from `order`, `element`, and `workgroup`. */
 	readonly name?: string
 	/** Holds the workgroup invocation count, which is also the sorted length. */
-	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	readonly workgroup: WGSLWorkgroup
 	/** Names the sort direction. */
-	readonly order: WGSLBitonicOrder
+	readonly order: WGSLSortOrder
 	/** Names the element type sorted. */
 	readonly element: WGSLScalar
+}
+
+/**
+ * Carries the input `createWGSLPairSort` builds a workgroup key-index pair sort fragment from.
+ *
+ * @remarks
+ * Equal keys resolve ties by ascending `u32` index.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLPairSortInput = { workgroup: 128, order: 'descending', element: 'f32' }
+ * ```
+ */
+export interface WGSLPairSortInput {
+	/** Names the fragment. Default: a name built from `order`, `element`, and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count, which is also the sorted length. */
+	readonly workgroup: WGSLWorkgroup
+	/** Names the sort direction for keys. */
+	readonly order: WGSLSortOrder
+	/** Names the key element type sorted beside each `u32` index. */
+	readonly element: WGSLScalar
+}
+
+/**
+ * Names the online monoid state a monoid reduction merges.
+ *
+ * @example
+ * ```ts
+ * const monoid: WGSLMonoid = 'exp'
+ * ```
+ */
+export type WGSLMonoid = (typeof WGSL_MONOIDS)[number]
+
+/**
+ * Carries the input `createWGSLMonoidReduce` builds an online monoid reduction fragment from.
+ *
+ * @remarks
+ * `width` defaults to `workgroup` and must not exceed `workgroup`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLMonoidReduceInput = { workgroup: 64, monoid: 'exp' }
+ * ```
+ */
+export interface WGSLMonoidReduceInput {
+	/** Names the fragment. Default: a name built from `monoid`, `workgroup`, and `width`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the reduction needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Holds the partition width reduced independently inside each workgroup. Default: `workgroup`. */
+	readonly width?: WGSLReduceWidth
+	/** Names the online monoid state reduced (`'exp'`, `'moments'`, or `'compensated'`). */
+	readonly monoid: WGSLMonoid
 }
 
 /**
@@ -1015,7 +1433,7 @@ export interface WGSLTransposeInput {
 	/** Names the fragment. Default: a name built from `element` and `tile`. */
 	readonly name?: string
 	/** Holds the tile's side length in elements. */
-	readonly tile: (typeof WGSL_TILE_SIZES)[number]
+	readonly tile: WGSLTileSize
 	/** Names the element type transposed. */
 	readonly element: WGSLScalar
 }

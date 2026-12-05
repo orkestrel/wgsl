@@ -11,7 +11,7 @@ What `batch.trace` and `session.trace` report across tracer modes, device `'time
 - `session` names the session state when `session.trace` is read (`open`, `batched`, `failed`, or `destroyed`).
 - `batch` names the state of the inspected batch handle when `batch.trace` is read (`open` before `submit`, `pending` after `submit` while `onSubmittedWorkDone` is held, `settled` after settlement, `aborted` after `abort`, `faulted` after a device failure).
 - `prior` names whether a settled traced batch already completed on this session before the inspected batch (`absent` or `settled`).
-- `batchTrace` and `sessionTrace` report `absent` (`undefined`), `structural` (`WGSLTraceRecord` with every `duration` `undefined`), or `timed` (`WGSLTraceRecord` with finite nanosecond `duration` values).
+- `batchTrace` and `sessionTrace` report `absent` (`undefined`), `structural` (`WGSLTraceRecord` carrying counts including `writes`, `passes`, and `statements` with every `duration` `undefined`), or `timed` (`WGSLTraceRecord` with finite nanosecond `duration` values).
 
 ## Axes
 

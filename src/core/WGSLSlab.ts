@@ -14,7 +14,8 @@ import { WGSLError } from './errors.js'
  *
  * @remarks
  * The slab owns one `ArrayBuffer` with a `Uint32Array` view and a `Float32Array` view over it, and
- * steps a struct's frozen `members` for each write. An `f32` member writes through the float view,
+ * caches a split integer/float field plan per `WGSLStruct` so multi-field writes step directly into
+ * each typed view without per-field type branching. An `f32` member writes through the float view,
  * so `-0` and subnormals keep their binary32 patterns; a `u32` or `i32` member writes through the
  * unsigned view, so `-5` stores `0xFFFFFFFB`. Each write starts at the next multiple of the
  * device's `minUniformBufferOffsetAlignment`. A write that meets a missing value zeroes the span it
@@ -40,6 +41,24 @@ export class WGSLSlab implements WGSLSlabInterface {
 	readonly #bytes: ArrayBuffer
 	readonly #words: Uint32Array
 	readonly #floats: Float32Array
+	readonly #plans = new WeakMap<
+		WGSLStruct,
+		readonly [
+			wordNames: readonly string[],
+			wordOffsets: readonly number[],
+			floatNames: readonly string[],
+			floatOffsets: readonly number[],
+		]
+	>()
+	#planStruct: WGSLStruct | undefined
+	#plan:
+		| readonly [
+				wordNames: readonly string[],
+				wordOffsets: readonly number[],
+				floatNames: readonly string[],
+				floatOffsets: readonly number[],
+		  ]
+		| undefined
 	#used = 0
 
 	/**
@@ -136,18 +155,46 @@ export class WGSLSlab implements WGSLSlabInterface {
 			this.#used = offset + struct.size
 			return offset
 		}
-		for (const member of members) {
-			const value = record[member.name]
+		const plan =
+			this.#planStruct === struct && this.#plan !== undefined
+				? this.#plan
+				: this.#resolvePlan(struct)
+		const wordNames = plan[0]
+		const wordOffsets = plan[1]
+		const wordCount = wordNames.length
+		const words = this.#words
+		for (let i = 0; i < wordCount; i += 1) {
+			const name = wordNames[i]
+			const word = wordOffsets[i]
+			if (name === undefined || word === undefined) continue
+			const value = record[name]
 			if (typeof value !== 'number') {
-				this.#words.fill(0, base, base + struct.size / 4)
+				words.fill(0, base, base + struct.size / 4)
 				throw new WGSLError(
-					`The values for ${preview(struct.name)} carry no number for the field ${preview(member.name)}.`,
-					{ code: 'ARGUMENT', context: { name: struct.name, field: member.name } },
+					`The values for ${preview(struct.name)} carry no number for the field ${preview(name)}.`,
+					{ code: 'ARGUMENT', context: { name: struct.name, field: name } },
+				)
+			}
+			words[base + word] = value
+		}
+		const floatNames = plan[2]
+		const floatOffsets = plan[3]
+		const floatCount = floatNames.length
+		const floats = this.#floats
+		for (let i = 0; i < floatCount; i += 1) {
+			const name = floatNames[i]
+			const word = floatOffsets[i]
+			if (name === undefined || word === undefined) continue
+			const value = record[name]
+			if (typeof value !== 'number') {
+				words.fill(0, base, base + struct.size / 4)
+				throw new WGSLError(
+					`The values for ${preview(struct.name)} carry no number for the field ${preview(name)}.`,
+					{ code: 'ARGUMENT', context: { name: struct.name, field: name } },
 				)
 			}
 			// `typeof value === 'number'` preserves `-0` and `NaN` when assigned through the float view.
-			if (member.element === 'f32') this.#floats[base + member.word] = value
-			else this.#words[base + member.word] = value
+			floats[base + word] = value
 		}
 		this.#used = offset + struct.size
 		return offset
@@ -159,7 +206,42 @@ export class WGSLSlab implements WGSLSlabInterface {
 	}
 
 	clear(): void {
-		this.#words.fill(0, 0, this.#used / 4)
+		if (this.#used === 0) return
+		this.#words.fill(0, 0, this.#mask >= 0 ? this.#used >>> 2 : this.#used / 4)
 		this.#used = 0
+	}
+
+	// Splits a struct's members into integer-word and float arrays once per struct identity and remembers the last plan inline.
+	#resolvePlan(
+		struct: WGSLStruct,
+	): readonly [
+		wordNames: readonly string[],
+		wordOffsets: readonly number[],
+		floatNames: readonly string[],
+		floatOffsets: readonly number[],
+	] {
+		const cached = this.#plans.get(struct)
+		if (cached !== undefined) {
+			this.#planStruct = struct
+			this.#plan = cached
+			return cached
+		}
+		const wordMembers = struct.members.filter((member) => member.element !== 'f32')
+		const floatMembers = struct.members.filter((member) => member.element === 'f32')
+		const plan: readonly [
+			wordNames: readonly string[],
+			wordOffsets: readonly number[],
+			floatNames: readonly string[],
+			floatOffsets: readonly number[],
+		] = [
+			wordMembers.map((member) => member.name),
+			wordMembers.map((member) => member.word),
+			floatMembers.map((member) => member.name),
+			floatMembers.map((member) => member.word),
+		]
+		this.#plans.set(struct, plan)
+		this.#planStruct = struct
+		this.#plan = plan
+		return plan
 	}
 }

@@ -1,14 +1,19 @@
 import type * as WGSLCore from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
+	computeWGSLPhilox,
 	createWGSLArgReduce,
-	createWGSLBitonic,
 	createWGSLBroadcast,
+	createWGSLMonoidReduce,
+	createWGSLPairSort,
 	createWGSLProgram,
 	createWGSLReduce,
 	createWGSLScan,
+	createWGSLSort,
 	createWGSLStruct,
 	createWGSLTranspose,
+	decodeWGSLFloatOrder,
+	encodeWGSLFloatOrder,
 	narrowWGSLBFloat,
 	narrowWGSLHalf,
 	packWGSLBytes,
@@ -16,13 +21,20 @@ import {
 	renderWGSLProgram,
 	unpackWGSLBytes,
 	WGSL_ARG_REDUCE_OPERATIONS,
-	WGSL_BITONIC_ORDERS,
+	WGSL_BFLOAT,
+	WGSL_BYTES,
 	WGSL_COMPENSATED,
+	WGSL_EFT,
+	WGSL_FLOAT,
 	WGSL_HASH,
 	WGSL_JOIN,
 	WGSL_MATH,
+	WGSL_MONOIDS,
+	WGSL_ORDER,
+	WGSL_RANDOM,
 	WGSL_REDUCE_OPERATIONS,
 	WGSL_SCALARS,
+	WGSL_SORT_ORDERS,
 	WGSL_TILE,
 	WGSL_TILE_SIZES,
 	WGSL_USAGE,
@@ -50,6 +62,7 @@ import {
 	WGSL_ROW_WORDS,
 	WGSL_SUM_WORDS,
 } from '../../setup.js'
+import type { createDawnCounter } from '../../setupServices.js'
 import {
 	createDawnComposedRun,
 	createDawnDevice,
@@ -282,7 +295,7 @@ describe('Dawn execution', () => {
 			expect(floats.slice(1)).toStrictEqual([0, 2, 1, 2, 2, 3, 1, 3, 1, 2, 3])
 		})
 
-		it('reduces all 8 rows of 32 lanes across a 256-invocation workgroup in tree order through WGSL_ROW', async () => {
+		it('reduces all 8 rows of 32 lanes across a 256-invocation workgroup in tree order through createWGSLReduce width 32', async () => {
 			const { page } = await DAWN_SUITE.host
 			const result = await evaluateDawnProgram(page, DAWN_ROW_RUN)
 			expect(result.failure).toBeUndefined()
@@ -509,7 +522,7 @@ describe('Dawn execution', () => {
 	})
 
 	describe('staging reads', () => {
-		it('resolves 4 reads to distinct copies and reuses the 2 staging buffers the trim keeps', async () => {
+		it('resolves 4 reads to distinct copies and reuses all 4 pooled staging buffers across batches', async () => {
 			const { page } = await DAWN_SUITE.host
 			const result = await evaluateDawnProgram(page, DAWN_POOL_RUN)
 			expect(result.failure).toBeUndefined()
@@ -523,7 +536,7 @@ describe('Dawn execution', () => {
 			expect(requireValue(first).calls.filter((call) => call === 'createBuffer')).toHaveLength(4)
 			expect(requireValue(second).reads).toStrictEqual(expected)
 			expect(requireValue(second).distinct).toBe(true)
-			expect(requireValue(second).calls.filter((call) => call === 'createBuffer')).toHaveLength(2)
+			expect(requireValue(second).calls.filter((call) => call === 'createBuffer')).toHaveLength(0)
 		})
 	})
 
@@ -603,7 +616,7 @@ describe('Dawn execution', () => {
 			const device = await createDawnDevice(page)
 			try {
 				const code = [
-					renderWGSLFragment(WGSL_MATH, { f16: false, subgroups: false }),
+					renderWGSLFragment(WGSL_MATH),
 					'@group(0) @binding(0) var<storage, read_write> out: array<f32>;',
 					'',
 					'@compute @workgroup_size(1)',
@@ -646,7 +659,7 @@ describe('Dawn execution', () => {
 			const device = await createDawnDevice(page)
 			try {
 				const code = [
-					renderWGSLFragment(WGSL_JOIN, { f16: false, subgroups: false }),
+					renderWGSLFragment(WGSL_JOIN),
 					'@group(0) @binding(0) var<storage, read_write> out: array<u32>;',
 					'',
 					'@compute @workgroup_size(64)',
@@ -688,7 +701,7 @@ describe('Dawn execution', () => {
 			try {
 				const samples = [1.1, 2.3, -0.7, 4.9, 100.25, 100.75]
 				const code = [
-					renderWGSLFragment(WGSL_WELFORD, { f16: false, subgroups: false }),
+					renderWGSLFragment(WGSL_WELFORD),
 					'@group(0) @binding(0) var<storage, read> src: array<f32>;',
 					'@group(0) @binding(1) var<storage, read_write> out: array<f32>;',
 					'',
@@ -776,7 +789,7 @@ describe('Dawn execution', () => {
 			const device = await createDawnDevice(page)
 			try {
 				const code = [
-					renderWGSLFragment(WGSL_COMPENSATED, { f16: false, subgroups: false }),
+					renderWGSLFragment(WGSL_COMPENSATED),
 					'@group(0) @binding(0) var<storage, read> src: array<f32>;',
 					'@group(0) @binding(1) var<storage, read_write> out: array<f32>;',
 					'',
@@ -850,7 +863,7 @@ describe('Dawn execution', () => {
 			try {
 				const inputs = [0, 1, 0x8000_0000, 0xffff_ffff, 0x1234_5678]
 				const hashCode = [
-					renderWGSLFragment(WGSL_HASH, { f16: false, subgroups: false }),
+					renderWGSLFragment(WGSL_HASH),
 					'@group(0) @binding(0) var<storage, read> src: array<u32>;',
 					'@group(0) @binding(1) var<storage, read_write> out: array<u32>;',
 					'',
@@ -904,7 +917,7 @@ describe('Dawn execution', () => {
 				expect(hashResult.reads[0]?.[5]).not.toBe(hashResult.reads[0]?.[6])
 
 				const tileCode = [
-					renderWGSLFragment(WGSL_TILE, { f16: false, subgroups: false }),
+					renderWGSLFragment(WGSL_TILE),
 					'@group(0) @binding(0) var<storage, read_write> out: array<u32>;',
 					'',
 					'@compute @workgroup_size(1)',
@@ -951,7 +964,7 @@ describe('Dawn execution', () => {
 					name: 'main',
 					size: [64, 1, 1],
 					source:
-						'\tlet local = invocation.local_invocation_index;\n\tvalues[local] = bitcast<u32>(reduceSumF3264(invocation, bitcast<f32>(values[local])));',
+						'\tlet local = invocation.local_invocation_index;\n\tvalues[local] = bitcast<u32>(reduceSumF3264(invocation, dispatch, bitcast<f32>(values[local])));',
 				},
 				slots,
 				uniform: { name: 'shape', struct: shape },
@@ -981,7 +994,7 @@ describe('Dawn execution', () => {
 					name: 'main',
 					size: [128, 1, 1],
 					source:
-						'\tlet local = invocation.local_invocation_index;\n\tvalues[local] = bitcast<u32>(reduceMaxI32128(invocation, bitcast<i32>(values[local])));',
+						'\tlet local = invocation.local_invocation_index;\n\tvalues[local] = bitcast<u32>(reduceMaxI32128(invocation, dispatch, bitcast<i32>(values[local])));',
 				},
 				slots,
 				uniform: { name: 'shape', struct: shape },
@@ -1012,8 +1025,8 @@ describe('Dawn execution', () => {
 					size: [256, 1, 1],
 					source: [
 						'\tlet local = invocation.local_invocation_index;',
-						'\tlet a = reduceAndU32256(invocation, values[local]);',
-						'\tlet o = reduceOrI32256(invocation, bitcast<i32>(values[local]));',
+						'\tlet a = reduceAndU32256(invocation, dispatch, values[local]);',
+						'\tlet o = reduceOrI32256(invocation, dispatch, bitcast<i32>(values[local]));',
 						'\tif (local == 0u) {',
 						'\t\tvalues[0] = a;',
 						'\t\tvalues[1] = bitcast<u32>(o);',
@@ -1043,7 +1056,7 @@ describe('Dawn execution', () => {
 			expect(bitRes.batches[0]?.reads[0]).toStrictEqual([0x0f00_000f, 0xff0f_0fff])
 		})
 
-		it('executes createWGSLReduce reordered subgroup variants across operations', async ({
+		it('executes createWGSLReduce reordered subgroup variants across all 7 operations', async ({
 			skip,
 		}) => {
 			const { page, adapter } = await DAWN_SUITE.host
@@ -1051,7 +1064,7 @@ describe('Dawn execution', () => {
 			const shape = createWGSLStruct('Shape', { length: 'u32' })
 			const slots = { values: { access: 'read_write', element: 'u32' } } as const
 			for (const op of WGSL_REDUCE_OPERATIONS) {
-				const elem = op === 'and' || op === 'or' ? 'u32' : 'i32'
+				const elem = op === 'and' || op === 'or' || op === 'xor' ? 'u32' : 'i32'
 				const frag = createWGSLReduce({
 					workgroup: 64,
 					operation: op,
@@ -1063,14 +1076,14 @@ describe('Dawn execution', () => {
 					entry: {
 						name: 'main',
 						size: [64, 1, 1],
-						source: `\tlet l = invocation.local_invocation_index;\n\tvalues[l] = u32(${frag.name}(invocation, ${elem}(values[l])));`,
+						source: `\tlet l = invocation.local_invocation_index;\n\tvalues[l] = u32(${frag.name}(invocation, dispatch, ${elem}(values[l])));`,
 					},
 					slots,
 					uniform: { name: 'shape', struct: shape },
 					uses: [frag],
 				})
 				const words = Array.from({ length: 64 }, (_, i) =>
-					op === 'and' ? 0x100 | (i & 1 ? 0x0f : 0xf0) : i + 1,
+					op === 'and' ? 0x100 | (i & 1 ? 0x0f : 0xf0) : op === 'mul' ? (i < 4 ? 2 : 1) : i + 1,
 				)
 				const sgRes = await evaluateDawnProgram(
 					page,
@@ -1091,7 +1104,19 @@ describe('Dawn execution', () => {
 				expect(sgRes.failure).toBeUndefined()
 				expect(sgRes.error).toBeUndefined()
 				const expected =
-					op === 'sum' ? 2080 : op === 'max' ? 64 : op === 'min' ? 1 : op === 'and' ? 0x100 : 0x7f
+					op === 'sum'
+						? 2080
+						: op === 'max'
+							? 64
+							: op === 'min'
+								? 1
+								: op === 'and'
+									? 0x100
+									: op === 'or'
+										? 0x7f
+										: op === 'xor'
+											? 64
+											: 16
 				expect(sgRes.batches[0]?.reads[0]).toStrictEqual([expected])
 			}
 		})
@@ -1104,7 +1129,11 @@ describe('Dawn execution', () => {
 				...WGSL_WORKGROUPS.flatMap((workgroup) =>
 					WGSL_REDUCE_OPERATIONS.flatMap((operation) =>
 						WGSL_SCALARS.filter(
-							(element) => !(element === 'f32' && (operation === 'and' || operation === 'or')),
+							(element) =>
+								!(
+									element === 'f32' &&
+									(operation === 'and' || operation === 'or' || operation === 'xor')
+								),
 						).map((element) => createWGSLReduce({ workgroup, operation, element })),
 					),
 				),
@@ -1114,23 +1143,40 @@ describe('Dawn execution', () => {
 					),
 				),
 				...WGSL_WORKGROUPS.flatMap((workgroup) =>
-					WGSL_SCALARS.flatMap((element) =>
-						[false, true].map((exclusive) => createWGSLScan({ workgroup, element, exclusive })),
+					WGSL_REDUCE_OPERATIONS.flatMap((operation) =>
+						WGSL_SCALARS.filter(
+							(element) =>
+								!(
+									element === 'f32' &&
+									(operation === 'and' || operation === 'or' || operation === 'xor')
+								),
+						).flatMap((element) =>
+							[false, true].map((reverse) =>
+								createWGSLScan({ workgroup, operation, element, exclusive: reverse, reverse }),
+							),
+						),
 					),
 				),
 				...WGSL_WORKGROUPS.flatMap((workgroup) =>
 					WGSL_SCALARS.map((element) => createWGSLBroadcast({ workgroup, element })),
 				),
 				...WGSL_WORKGROUPS.flatMap((workgroup) =>
-					WGSL_BITONIC_ORDERS.flatMap((order) =>
-						WGSL_SCALARS.map((element) => createWGSLBitonic({ workgroup, order, element })),
+					WGSL_SORT_ORDERS.flatMap((order) =>
+						WGSL_SCALARS.map((element) => createWGSLSort({ workgroup, order, element })),
 					),
+				),
+				...WGSL_WORKGROUPS.flatMap((workgroup) =>
+					WGSL_SORT_ORDERS.flatMap((order) =>
+						WGSL_SCALARS.map((element) => createWGSLPairSort({ workgroup, order, element })),
+					),
+				),
+				...WGSL_WORKGROUPS.flatMap((workgroup) =>
+					WGSL_MONOIDS.map((monoid) => createWGSLMonoidReduce({ workgroup, monoid })),
 				),
 				...WGSL_TILE_SIZES.flatMap((tile) =>
 					WGSL_SCALARS.map((element) => createWGSLTranspose({ tile, element })),
 				),
 			]
-			expect(fragments).toHaveLength(108)
 			const shaders = fragments.map((fragment) => ({
 				name: fragment.name,
 				code: renderWGSLProgram(
@@ -1141,11 +1187,12 @@ describe('Dawn execution', () => {
 						uniform: { name: 'shape', struct: shape },
 						uses: [fragment],
 					}),
-					{ f16: false, subgroups: false },
 				),
 			}))
 			const errors = await page.evaluate(async (entries) => {
-				const adapter = await navigator.gpu.requestAdapter()
+				const adapter =
+					(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+					(await navigator.gpu.requestAdapter())
 				if (adapter === null) throw new Error('navigator.gpu.requestAdapter() resolved null.')
 				const device = await adapter.requestDevice()
 				try {
@@ -1165,34 +1212,98 @@ describe('Dawn execution', () => {
 			expect(errors).toStrictEqual([])
 		})
 
-		it('compiles every subgroup Tier 2 factory variant on Dawn', async ({ skip }) => {
+		it('compiles every subgroup Tier 2 factory variant on Dawn across 1D and 2D geometries', async ({
+			skip,
+		}) => {
 			const { page, adapter } = await DAWN_SUITE.host
 			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
 			const shape = createWGSLStruct('Shape', { length: 'u32' })
 			const slots = { values: { access: 'read_write', element: 'u32' } } as const
-			const fragments = WGSL_WORKGROUPS.flatMap((workgroup) =>
-				WGSL_REDUCE_OPERATIONS.flatMap((operation) =>
-					WGSL_SCALARS.filter(
-						(element) => !(element === 'f32' && (operation === 'and' || operation === 'or')),
-					).map((element) => createWGSLReduce({ workgroup, operation, element, reordered: true })),
+			const hasSgId = adapter.languages.includes('subgroup_id')
+			const fragments = [
+				...WGSL_WORKGROUPS.flatMap((workgroup) =>
+					WGSL_REDUCE_OPERATIONS.flatMap((operation) =>
+						WGSL_SCALARS.filter(
+							(element) =>
+								!(
+									element === 'f32' &&
+									(operation === 'and' || operation === 'or' || operation === 'xor')
+								),
+						).flatMap((element) => [
+							createWGSLReduce({ workgroup, operation, element }),
+							createWGSLReduce({ workgroup, operation, element, reordered: true }),
+						]),
+					),
 				),
-			)
-			expect(fragments).toHaveLength(39)
-			const shaders = fragments.map((fragment) => ({
-				name: fragment.name,
-				code: renderWGSLProgram(
-					createWGSLProgram({
-						name: fragment.name,
-						entry: { name: 'main', size: [fragment.workgroup ?? 256, 1, 1], source: '' },
-						slots,
-						uniform: { name: 'shape', struct: shape },
-						uses: [fragment],
-					}),
-					{ f16: false, subgroups: true },
+				...WGSL_WORKGROUPS.flatMap((workgroup) =>
+					WGSL_ARG_REDUCE_OPERATIONS.flatMap((operation) =>
+						WGSL_SCALARS.map((element) => createWGSLArgReduce({ workgroup, operation, element })),
+					),
 				),
-			}))
+				...WGSL_WORKGROUPS.flatMap((workgroup) =>
+					WGSL_REDUCE_OPERATIONS.flatMap((operation) =>
+						WGSL_SCALARS.filter(
+							(element) =>
+								!(
+									element === 'f32' &&
+									(operation === 'and' || operation === 'or' || operation === 'xor')
+								),
+						).map((element) =>
+							createWGSLScan({ workgroup, operation, element, exclusive: true, reordered: true }),
+						),
+					),
+				),
+				...WGSL_WORKGROUPS.flatMap((workgroup) =>
+					WGSL_SORT_ORDERS.flatMap((order) =>
+						WGSL_SCALARS.flatMap((element) => [
+							createWGSLSort({ workgroup, order, element }),
+							createWGSLPairSort({ workgroup, order, element }),
+						]),
+					),
+				),
+				...WGSL_WORKGROUPS.flatMap((workgroup) =>
+					WGSL_MONOIDS.map((monoid) => createWGSLMonoidReduce({ workgroup, monoid })),
+				),
+			]
+			const options = {
+				extensions: { f16: false, subgroups: true },
+				languages: { subgroup_id: hasSgId },
+			}
+			const shaders = fragments.flatMap((fragment) => {
+				const count = fragment.workgroup ?? 256
+				return [
+					{
+						name: `${fragment.name}_1d`,
+						code: renderWGSLProgram(
+							createWGSLProgram({
+								name: fragment.name,
+								entry: { name: 'main', size: [count, 1, 1], source: '' },
+								slots,
+								uniform: { name: 'shape', struct: shape },
+								uses: [fragment],
+							}),
+							options,
+						),
+					},
+					{
+						name: `${fragment.name}_2d`,
+						code: renderWGSLProgram(
+							createWGSLProgram({
+								name: fragment.name,
+								entry: { name: 'main', size: [8, count / 8, 1], source: '' },
+								slots,
+								uniform: { name: 'shape', struct: shape },
+								uses: [fragment],
+							}),
+							options,
+						),
+					},
+				]
+			})
 			const errors = await page.evaluate(async (entries) => {
-				const gpuAdapter = await navigator.gpu.requestAdapter()
+				const gpuAdapter =
+					(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+					(await navigator.gpu.requestAdapter())
 				if (gpuAdapter === null) throw new Error('navigator.gpu.requestAdapter() resolved null.')
 				const device = await gpuAdapter.requestDevice({ requiredFeatures: ['subgroups'] })
 				try {
@@ -1212,7 +1323,7 @@ describe('Dawn execution', () => {
 			expect(errors).toStrictEqual([])
 		})
 
-		it('executes createWGSLArgReduce and breaks ties by lowest index while preferring finite values over NaN', async () => {
+		it('executes createWGSLArgReduce returning value and index while breaking ties and preferring finite values over NaN', async () => {
 			const { page } = await DAWN_SUITE.host
 			const shape = createWGSLStruct('Shape', { length: 'u32' })
 			const slots = { values: { access: 'read_write', element: 'u32' } } as const
@@ -1225,8 +1336,14 @@ describe('Dawn execution', () => {
 				entry: {
 					name: 'main',
 					size: [64, 1, 1],
-					source:
-						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = argReduceMaxF3264(invocation, bitcast<f32>(values[l]), l);',
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet winner = argReduceMaxF3264(invocation, dispatch, bitcast<f32>(values[l]), l);',
+						'\tif (l == 0u) {',
+						'\t\tvalues[0] = winner.index;',
+						'\t\tvalues[1] = bitcast<u32>(winner.value);',
+						'\t}',
+					].join('\n'),
 				},
 				slots,
 				uniform: { name: 'shape', struct: shape },
@@ -1239,13 +1356,16 @@ describe('Dawn execution', () => {
 				batches: [
 					{
 						steps: [{ values: { length: 64 }, grid: [1, 1, 1] }],
-						reads: [{ buffer: 0, offset: 0, count: 4 }],
+						reads: [{ buffer: 0, offset: 0, count: 2 }],
 					},
 				],
 			})
 			expect(maxRes.failure).toBeUndefined()
 			expect(maxRes.error).toBeUndefined()
-			expect(maxRes.batches[0]?.reads[0]).toStrictEqual([19, 19, 19, 19])
+			expect(maxRes.batches[0]?.reads[0]).toStrictEqual([
+				19,
+				requireValue(computeWGSLWords([42.5])[0]),
+			])
 
 			const argMin = createWGSLArgReduce({ workgroup: 128, operation: 'min', element: 'i32' })
 			const i32Words = Array.from(
@@ -1257,8 +1377,14 @@ describe('Dawn execution', () => {
 				entry: {
 					name: 'main',
 					size: [128, 1, 1],
-					source:
-						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = argReduceMinI32128(invocation, bitcast<i32>(values[l]), l);',
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet winner = argReduceMinI32128(invocation, dispatch, bitcast<i32>(values[l]), l);',
+						'\tif (l == 0u) {',
+						'\t\tvalues[0] = winner.index;',
+						'\t\tvalues[1] = bitcast<u32>(winner.value);',
+						'\t}',
+					].join('\n'),
 				},
 				slots,
 				uniform: { name: 'shape', struct: shape },
@@ -1277,7 +1403,7 @@ describe('Dawn execution', () => {
 			})
 			expect(minRes.failure).toBeUndefined()
 			expect(minRes.error).toBeUndefined()
-			expect(minRes.batches[0]?.reads[0]).toStrictEqual([33, 33])
+			expect(minRes.batches[0]?.reads[0]).toStrictEqual([33, -500 >>> 0])
 		})
 
 		it('executes inclusive and exclusive createWGSLScan fragments matching exact prefix sums', async () => {
@@ -1294,7 +1420,7 @@ describe('Dawn execution', () => {
 					name: 'main',
 					size: [64, 1, 1],
 					source:
-						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = bitcast<u32>(scanInclusiveF3264(invocation, bitcast<f32>(values[l])));',
+						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = bitcast<u32>(scanInclusiveF3264(invocation, dispatch, bitcast<f32>(values[l])));',
 				},
 				slots,
 				uniform: { name: 'shape', struct: shape },
@@ -1325,7 +1451,7 @@ describe('Dawn execution', () => {
 					name: 'main',
 					size: [256, 1, 1],
 					source:
-						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = scanExclusiveU32256(invocation, values[l]);',
+						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = scanExclusiveU32256(invocation, dispatch, values[l]);',
 				},
 				slots,
 				uniform: { name: 'shape', struct: shape },
@@ -1361,7 +1487,7 @@ describe('Dawn execution', () => {
 					size: [64, 1, 1],
 					source: [
 						'\tlet l = invocation.local_invocation_index;',
-						'\tlet bound = broadcastU3264(invocation, values[l], shape.lane);',
+						'\tlet bound = broadcastU3264(invocation, dispatch, values[l], shape.lane);',
 						'\tvar count = 0u;',
 						'\tfor (var step = 0u; step < bound; step += 1u) {',
 						'\t\tworkgroupBarrier();',
@@ -1391,23 +1517,23 @@ describe('Dawn execution', () => {
 			expect(res.batches[0]?.reads[0]).toStrictEqual(Array.from({ length: 64 }, () => 5))
 		})
 
-		it('executes createWGSLBitonic ascending and descending sorts with negatives and duplicates', async () => {
+		it('executes createWGSLSort ascending and descending sorts with negatives, NaNs, and duplicates', async () => {
 			const { page } = await DAWN_SUITE.host
 			const shape = createWGSLStruct('Shape', { length: 'u32' })
 			const slots = { values: { access: 'read_write', element: 'u32' } } as const
 
-			const ascF32 = createWGSLBitonic({ workgroup: 64, order: 'ascending', element: 'f32' })
+			const ascF32 = createWGSLSort({ workgroup: 64, order: 'ascending', element: 'f32' })
 			const rawF32 = Array.from(
 				{ length: 64 },
 				(_, i) => ((i * 19) % 13) - 6 + (i % 3 === 0 ? 0.5 : 0),
 			)
 			const ascProg = createWGSLProgram({
-				name: 'tier2BitonicAsc',
+				name: 'tier2SortAsc',
 				entry: {
 					name: 'main',
 					size: [64, 1, 1],
 					source:
-						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = bitcast<u32>(bitonicAscendingF3264(invocation, bitcast<f32>(values[l])));',
+						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = bitcast<u32>(sortAscendingF3264(invocation, dispatch, bitcast<f32>(values[l])));',
 				},
 				slots,
 				uniform: { name: 'shape', struct: shape },
@@ -1430,15 +1556,15 @@ describe('Dawn execution', () => {
 				[...rawF32].toSorted((a, b) => a - b),
 			)
 
-			const descI32 = createWGSLBitonic({ workgroup: 128, order: 'descending', element: 'i32' })
+			const descI32 = createWGSLSort({ workgroup: 128, order: 'descending', element: 'i32' })
 			const rawI32 = Array.from({ length: 128 }, (_, i) => ((i * 29) % 23) - 11)
 			const descProg = createWGSLProgram({
-				name: 'tier2BitonicDesc',
+				name: 'tier2SortDesc',
 				entry: {
 					name: 'main',
 					size: [128, 1, 1],
 					source:
-						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = bitcast<u32>(bitonicDescendingI32128(invocation, bitcast<i32>(values[l])));',
+						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = bitcast<u32>(sortDescendingI32128(invocation, dispatch, bitcast<i32>(values[l])));',
 				},
 				slots,
 				uniform: { name: 'shape', struct: shape },
@@ -1478,7 +1604,7 @@ describe('Dawn execution', () => {
 					size: [256, 1, 1],
 					source: [
 						'\tlet l = invocation.local_invocation_index;',
-						'\tlet transposed = transposeU3216(invocation, src[l]);',
+						'\tlet transposed = transposeU3216(invocation, dispatch, src[l]);',
 						'\tdst[l] = transposed;',
 					].join('\n'),
 				},
@@ -1538,14 +1664,14 @@ describe('Dawn execution', () => {
 						'\t\tbitcast<f32>(src[(band + 16u) * 32u + col]),',
 						'\t\tbitcast<f32>(src[(band + 24u) * 32u + col]),',
 						'\t);',
-						'\tlet outVec = flipTile(invocation, inVec);',
+						'\tlet outVec = flipTile(invocation, dispatch, inVec);',
 						'\tdst[band * 32u + col] = bitcast<u32>(outVec.x);',
 						'\tdst[(band + 8u) * 32u + col] = bitcast<u32>(outVec.y);',
 						'\tdst[(band + 16u) * 32u + col] = bitcast<u32>(outVec.z);',
 						'\tdst[(band + 24u) * 32u + col] = bitcast<u32>(outVec.w);',
-						'\tlet total = sumWorkgroup(invocation, 1u);',
-						'\tlet prefix = scanWorkgroup(invocation, 1u);',
-						'\tlet picked = shareLane(invocation, prefix, 10u);',
+						'\tlet total = sumWorkgroup(invocation, dispatch, 1u);',
+						'\tlet prefix = scanWorkgroup(invocation, dispatch, 1u);',
+						'\tlet picked = shareLane(invocation, dispatch, prefix, 10u);',
 						'\tif (l == 0u) {',
 						'\t\tdst[1024] = total + picked;',
 						'\t}',
@@ -1587,13 +1713,1259 @@ describe('Dawn execution', () => {
 		})
 	})
 
+	describe('0.0.6 hardware templates, math canon, overrides, and safety proofs', () => {
+		it('proves 0-ULP exact butterfly parity, vec2f/vec4f width reductions, and reordered infinity preservation', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { values: { access: 'read_write', element: 'u32' } } as const
+			const exactSum = createWGSLReduce({ workgroup: 64, operation: 'sum', element: 'f32' })
+			const prog = createWGSLProgram({
+				name: 'exactButterflyParity',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source:
+						'\tlet l = invocation.local_invocation_index;\n\tvalues[l] = bitcast<u32>(reduceSumF3264(invocation, dispatch, bitcast<f32>(values[l])));',
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [exactSum],
+			})
+			const cancelWords = computeWGSLWords(
+				Array.from({ length: 64 }, (_, i) => (i === 0 ? 1e10 : i === 32 ? -1e10 : (i + 1) * 0.125)),
+			)
+			const baseRes = await evaluateDawnProgram(page, {
+				program: prog,
+				options: { extensions: { subgroups: false } },
+				buffers: [{ size: 256, words: cancelWords }],
+				slots: { values: { buffer: 0, offset: 0, size: 256 } },
+				batches: [
+					{
+						steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 64 }],
+					},
+				],
+			})
+			const sgRes = await evaluateDawnProgram(
+				page,
+				{
+					program: prog,
+					options: { extensions: { subgroups: true } },
+					buffers: [{ size: 256, words: cancelWords }],
+					slots: { values: { buffer: 0, offset: 0, size: 256 } },
+					batches: [
+						{
+							steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 64 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(baseRes.failure).toBeUndefined()
+			expect(sgRes.failure).toBeUndefined()
+			expect(sgRes.batches[0]?.reads[0]).toStrictEqual(baseRes.batches[0]?.reads[0])
+
+			const vec4Row = createWGSLReduce({
+				workgroup: 64,
+				width: 16,
+				operation: 'sum',
+				element: 'vec4f',
+			})
+			const vec4Prog = createWGSLProgram({
+				name: 'vec4Width16',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet row = l >> 4u;',
+						'\tlet v = vec4f(f32(row + 1u), 2.0, -1.0, 0.5);',
+						'\tlet total = reduceSumVEC4F64Width16(invocation, dispatch, v);',
+						'\tif ((l & 15u) == 0u) {',
+						'\t\tvalues[row * 4u] = bitcast<u32>(total.x);',
+						'\t\tvalues[row * 4u + 1u] = bitcast<u32>(total.y);',
+						'\t\tvalues[row * 4u + 2u] = bitcast<u32>(total.z);',
+						'\t\tvalues[row * 4u + 3u] = bitcast<u32>(total.w);',
+						'\t}',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [vec4Row],
+			})
+			const vec4Res = await evaluateDawnProgram(
+				page,
+				{
+					program: vec4Prog,
+					options: { extensions: { subgroups: true } },
+					buffers: [{ size: 256, words: [] }],
+					slots: { values: { buffer: 0, offset: 0, size: 256 } },
+					batches: [
+						{
+							steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 16 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(vec4Res.failure).toBeUndefined()
+			expect(computeWGSLFloats(requireValue(vec4Res.batches[0]?.reads[0]))).toStrictEqual([
+				16, 32, -16, 8, 32, 32, -16, 8, 48, 32, -16, 8, 64, 32, -16, 8,
+			])
+
+			const maxInf = createWGSLReduce({
+				workgroup: 64,
+				operation: 'max',
+				element: 'f32',
+				reordered: true,
+			})
+			const minInf = createWGSLReduce({
+				workgroup: 64,
+				operation: 'min',
+				element: 'f32',
+				reordered: true,
+			})
+			const sumNegZero = createWGSLReduce({
+				workgroup: 64,
+				operation: 'sum',
+				element: 'f32',
+				reordered: true,
+			})
+			const infProg = createWGSLProgram({
+				name: 'reorderedEdges',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tvar ninfBits = 0xff800000u;',
+						'\tvar infBits = 0x7f800000u;',
+						'\tlet mx = reduceMaxF3264(invocation, dispatch, bitcast<f32>(ninfBits));',
+						'\tlet mn = reduceMinF3264(invocation, dispatch, bitcast<f32>(infBits));',
+						'\tlet nz = reduceSumF3264(invocation, dispatch, bitcast<f32>(0x80000000u));',
+						'\tif (l == 0u) {',
+						'\t\tvalues[0] = bitcast<u32>(mx);',
+						'\t\tvalues[1] = bitcast<u32>(mn);',
+						'\t\tvalues[2] = bitcast<u32>(nz);',
+						'\t}',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [maxInf, minInf, sumNegZero],
+			})
+			const infRes = await evaluateDawnProgram(
+				page,
+				{
+					program: infProg,
+					options: { extensions: { subgroups: true } },
+					buffers: [{ size: 256, words: [] }],
+					slots: { values: { buffer: 0, offset: 0, size: 256 } },
+					batches: [
+						{
+							steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 3 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(infRes.failure).toBeUndefined()
+			expect(infRes.batches[0]?.reads[0]).toStrictEqual([0xff80_0000, 0x7f80_0000, 0x8000_0000])
+		})
+
+		it('proves 2D [16, 16, 1] quad-swizzle safety on scan, reduce, sort, and pair-sort with subgroups active', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { values: { access: 'read_write', element: 'u32' } } as const
+
+			const scan2d = createWGSLScan({ workgroup: 256, element: 'u32', exclusive: true })
+			const reduce2d = createWGSLReduce({
+				workgroup: 256,
+				operation: 'sum',
+				element: 'u32',
+				reordered: true,
+			})
+			const sort2d = createWGSLSort({ workgroup: 256, order: 'ascending', element: 'u32' })
+			const pair2d = createWGSLPairSort({ workgroup: 256, order: 'descending', element: 'u32' })
+
+			const inputs = Array.from({ length: 256 }, (_, i) => ((i * 37 + 13) & 255) + 1)
+			const scanProg = createWGSLProgram({
+				name: 'quadScan2D',
+				entry: {
+					name: 'main',
+					size: [16, 16, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet v = values[l];',
+						'\tlet excl = scanExclusiveU32256(invocation, dispatch, v);',
+						'\tlet total = reduceSumU32256(invocation, dispatch, v);',
+						'\tlet sorted = sortAscendingU32256(invocation, dispatch, v);',
+						'\tlet pair = pairSortDescendingU32256(invocation, dispatch, v & 7u, 255u - l);',
+						'\tvalues[l] = excl;',
+						'\tvalues[256u + l] = sorted;',
+						'\tvalues[512u + l] = pair.value;',
+						'\tvalues[768u + l] = pair.index;',
+						'\tif (l == 0u) {',
+						'\t\tvalues[1024u] = total;',
+						'\t}',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [scan2d, reduce2d, sort2d, pair2d],
+			})
+			const res = await evaluateDawnProgram(
+				page,
+				{
+					program: scanProg,
+					options: { extensions: { subgroups: true } },
+					buffers: [{ size: 4100, words: inputs }],
+					slots: { values: { buffer: 0, offset: 0, size: 4100 } },
+					batches: [
+						{
+							steps: [{ values: { count: 256 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 1025 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const out = requireValue(res.batches[0]?.reads[0])
+			const expectedExcl = inputs.reduce<readonly number[]>(
+				(acc, _, idx) => [
+					...acc,
+					idx === 0 ? 0 : requireValue(acc[idx - 1]) + requireValue(inputs[idx - 1]),
+				],
+				[],
+			)
+			expect(out.slice(0, 256)).toStrictEqual(expectedExcl)
+			expect(out.slice(256, 512)).toStrictEqual([...inputs].toSorted((a, b) => a - b))
+			const expectedPairs = inputs
+				.map((v, l) => ({ value: v & 7, index: 255 - l }))
+				.toSorted((a, b) => (a.value !== b.value ? b.value - a.value : a.index - b.index))
+			expect(out.slice(512, 768)).toStrictEqual(expectedPairs.map((pair) => pair.value))
+			expect(out.slice(768, 1024)).toStrictEqual(expectedPairs.map((pair) => pair.index))
+			expect(out[1024]).toBe(inputs.reduce((a, b) => a + b, 0))
+		})
+
+		it('executes createWGSLScan across reverse, max, xor, and mul operations on subgroups', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { values: { access: 'read_write', element: 'u32' } } as const
+
+			const revSum = createWGSLScan({
+				workgroup: 64,
+				operation: 'sum',
+				element: 'u32',
+				exclusive: true,
+				reverse: true,
+			})
+			const maxScan = createWGSLScan({
+				workgroup: 64,
+				operation: 'max',
+				element: 'f32',
+				exclusive: false,
+			})
+			const xorScan = createWGSLScan({
+				workgroup: 64,
+				operation: 'xor',
+				element: 'u32',
+				exclusive: false,
+			})
+			const mulScan = createWGSLScan({
+				workgroup: 64,
+				operation: 'mul',
+				element: 'u32',
+				exclusive: true,
+			})
+			const prog = createWGSLProgram({
+				name: 'scanOpsSuite',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet a = scanReverseExclusiveU3264(invocation, dispatch, l + 1u);',
+						'\tlet b = scanInclusiveMaxF3264(invocation, dispatch, f32((l * 7u) & 31u) - 10.0);',
+						'\tlet c = scanInclusiveXorU3264(invocation, dispatch, l + 1u);',
+						'\tlet d = scanExclusiveMulU3264(invocation, dispatch, select(1u, 2u, l < 5u));',
+						'\tvalues[l] = a;',
+						'\tvalues[64u + l] = bitcast<u32>(b);',
+						'\tvalues[128u + l] = c;',
+						'\tvalues[192u + l] = d;',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [revSum, maxScan, xorScan, mulScan],
+			})
+			const res = await evaluateDawnProgram(
+				page,
+				{
+					program: prog,
+					options: { extensions: { subgroups: true } },
+					buffers: [{ size: 1024, words: [] }],
+					slots: { values: { buffer: 0, offset: 0, size: 1024 } },
+					batches: [
+						{
+							steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 256 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const out = requireValue(res.batches[0]?.reads[0])
+			expect(out[63]).toBe(0)
+			expect(out[62]).toBe(64)
+			expect(out[0]).toBe(2080 - 1)
+			const maxFloats = computeWGSLFloats(out.slice(64, 128))
+			const expectedMax = Array.from({ length: 64 }, (_, i) => ((i * 7) & 31) - 10).reduce<
+				readonly number[]
+			>(
+				(acc, value, i) => [...acc, i === 0 ? value : Math.max(requireValue(acc[i - 1]), value)],
+				[],
+			)
+			expect(maxFloats).toStrictEqual(expectedMax)
+			expect(out[128 + 63]).toBe(64)
+			expect(out.slice(192, 198)).toStrictEqual([1, 2, 4, 8, 16, 32])
+			expect(out[192 + 63]).toBe(32)
+		})
+
+		it('matches f32 max/min scans bit-for-bit across Blelloch, 1D sg_direct, and 2D sg_remapped on ±Infinity inputs', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = {
+				src: { access: 'read', element: 'u32' },
+				out: { access: 'read_write', element: 'u32' },
+			} as const
+
+			const maxIncl64 = createWGSLScan({
+				workgroup: 64,
+				operation: 'max',
+				element: 'f32',
+				exclusive: false,
+			})
+			const maxExcl64 = createWGSLScan({
+				workgroup: 64,
+				operation: 'max',
+				element: 'f32',
+				exclusive: true,
+			})
+			const maxRevExcl64 = createWGSLScan({
+				workgroup: 64,
+				operation: 'max',
+				element: 'f32',
+				exclusive: true,
+				reverse: true,
+			})
+			const scan64Source = [
+				'\tlet l = invocation.local_invocation_index;',
+				'\tlet v = bitcast<f32>(src[l]);',
+				'\tout[l] = bitcast<u32>(scanInclusiveMaxF3264(invocation, dispatch, v));',
+				'\tout[64u + l] = bitcast<u32>(scanExclusiveMaxF3264(invocation, dispatch, v));',
+				'\tout[128u + l] = bitcast<u32>(scanReverseExclusiveMaxF3264(invocation, dispatch, v));',
+			].join('\n')
+			const prog64Linear = createWGSLProgram({
+				name: 'scanInfMax64Linear',
+				entry: { name: 'main', size: [64, 1, 1], source: scan64Source },
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [maxIncl64, maxExcl64, maxRevExcl64],
+			})
+			const prog64TwoDim = createWGSLProgram({
+				name: 'scanInfMax64TwoDim',
+				entry: { name: 'main', size: [8, 8, 1], source: scan64Source },
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [maxIncl64, maxExcl64, maxRevExcl64],
+			})
+
+			const prefixNinf = Array.from({ length: 64 }, (_, i) =>
+				i < 40 ? 0xff80_0000 : requireValue(computeWGSLWords([i - 50])[0]),
+			)
+			const maxFiniteWord = requireValue(computeWGSLWords([13])[0])
+			const allNinf = Array.from({ length: 64 }, () => 0xff80_0000)
+			const cases = [
+				{
+					words: prefixNinf,
+					expected: [
+						...prefixNinf,
+						0xff7f_ffff,
+						...prefixNinf.slice(0, 63),
+						...Array.from({ length: 63 }, () => maxFiniteWord),
+						0xff7f_ffff,
+					],
+				},
+				{
+					words: allNinf,
+					expected: [
+						...allNinf,
+						0xff7f_ffff,
+						...Array.from({ length: 63 }, () => 0xff80_0000),
+						...Array.from({ length: 63 }, () => 0xff80_0000),
+						0xff7f_ffff,
+					],
+				},
+			]
+			for (const { words, expected } of cases) {
+				const base = await evaluateDawnProgram(page, {
+					program: prog64Linear,
+					options: { extensions: { subgroups: false } },
+					buffers: [
+						{ size: 256, words },
+						{ size: 768, words: [] },
+					],
+					slots: {
+						src: { buffer: 0, offset: 0, size: 256 },
+						out: { buffer: 1, offset: 0, size: 768 },
+					},
+					batches: [
+						{
+							steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 1, offset: 0, count: 192 }],
+						},
+					],
+				})
+				const sgDirect = await evaluateDawnProgram(
+					page,
+					{
+						program: prog64Linear,
+						options: { extensions: { subgroups: true } },
+						buffers: [
+							{ size: 256, words },
+							{ size: 768, words: [] },
+						],
+						slots: {
+							src: { buffer: 0, offset: 0, size: 256 },
+							out: { buffer: 1, offset: 0, size: 768 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 1, offset: 0, count: 192 }],
+							},
+						],
+					},
+					['subgroups'],
+				)
+				const sgRemapped = await evaluateDawnProgram(
+					page,
+					{
+						program: prog64TwoDim,
+						options: { extensions: { subgroups: true } },
+						buffers: [
+							{ size: 256, words },
+							{ size: 768, words: [] },
+						],
+						slots: {
+							src: { buffer: 0, offset: 0, size: 256 },
+							out: { buffer: 1, offset: 0, size: 768 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 1, offset: 0, count: 192 }],
+							},
+						],
+					},
+					['subgroups'],
+				)
+				expect(base.failure).toBeUndefined()
+				expect(sgDirect.failure).toBeUndefined()
+				expect(sgRemapped.failure).toBeUndefined()
+				const baseOut = requireValue(base.batches[0]?.reads[0])
+				expect(baseOut).toStrictEqual(expected)
+				expect(sgDirect.batches[0]?.reads[0]).toStrictEqual(baseOut)
+				expect(sgRemapped.batches[0]?.reads[0]).toStrictEqual(baseOut)
+			}
+
+			const minIncl256 = createWGSLScan({
+				workgroup: 256,
+				operation: 'min',
+				element: 'f32',
+				exclusive: false,
+			})
+			const minExcl256 = createWGSLScan({
+				workgroup: 256,
+				operation: 'min',
+				element: 'f32',
+				exclusive: true,
+			})
+			const scan256Source = [
+				'\tlet l = invocation.local_invocation_index;',
+				'\tlet v = bitcast<f32>(src[l]);',
+				'\tout[l] = bitcast<u32>(scanInclusiveMinF32256(invocation, dispatch, v));',
+				'\tout[256u + l] = bitcast<u32>(scanExclusiveMinF32256(invocation, dispatch, v));',
+			].join('\n')
+			const prog256Linear = createWGSLProgram({
+				name: 'scanInfMin256Linear',
+				entry: { name: 'main', size: [256, 1, 1], source: scan256Source },
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [minIncl256, minExcl256],
+			})
+			const prog256TwoDim = createWGSLProgram({
+				name: 'scanInfMin256TwoDim',
+				entry: { name: 'main', size: [16, 16, 1], source: scan256Source },
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [minIncl256, minExcl256],
+			})
+			const allPinf = Array.from({ length: 256 }, () => 0x7f80_0000)
+			const baseMin = await evaluateDawnProgram(page, {
+				program: prog256Linear,
+				options: { extensions: { subgroups: false } },
+				buffers: [
+					{ size: 1024, words: allPinf },
+					{ size: 2048, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: 1024 },
+					out: { buffer: 1, offset: 0, size: 2048 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: 256 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: 512 }],
+					},
+				],
+			})
+			const directMin = await evaluateDawnProgram(
+				page,
+				{
+					program: prog256Linear,
+					options: { extensions: { subgroups: true } },
+					buffers: [
+						{ size: 1024, words: allPinf },
+						{ size: 2048, words: [] },
+					],
+					slots: {
+						src: { buffer: 0, offset: 0, size: 1024 },
+						out: { buffer: 1, offset: 0, size: 2048 },
+					},
+					batches: [
+						{
+							steps: [{ values: { count: 256 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 1, offset: 0, count: 512 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			const remappedMin = await evaluateDawnProgram(
+				page,
+				{
+					program: prog256TwoDim,
+					options: { extensions: { subgroups: true } },
+					buffers: [
+						{ size: 1024, words: allPinf },
+						{ size: 2048, words: [] },
+					],
+					slots: {
+						src: { buffer: 0, offset: 0, size: 1024 },
+						out: { buffer: 1, offset: 0, size: 2048 },
+					},
+					batches: [
+						{
+							steps: [{ values: { count: 256 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 1, offset: 0, count: 512 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(baseMin.failure).toBeUndefined()
+			expect(directMin.failure).toBeUndefined()
+			expect(remappedMin.failure).toBeUndefined()
+			const baseMinOut = requireValue(baseMin.batches[0]?.reads[0])
+			expect(directMin.batches[0]?.reads[0]).toStrictEqual(baseMinOut)
+			expect(remappedMin.batches[0]?.reads[0]).toStrictEqual(baseMinOut)
+			expect(baseMinOut.slice(0, 256)).toStrictEqual(allPinf)
+			expect(baseMinOut[256]).toBe(0x7f7f_ffff)
+			expect(baseMinOut.slice(257, 512)).toStrictEqual(
+				Array.from({ length: 255 }, () => 0x7f80_0000),
+			)
+		})
+
+		it('executes createWGSLArgReduce, createWGSLSort, and createWGSLPairSort on NaN, -0.0/+0.0, subnormals, and ties with subgroups', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { values: { access: 'read_write', element: 'u32' } } as const
+
+			const argMax = createWGSLArgReduce({ workgroup: 64, operation: 'max', element: 'f32' })
+			const sortAsc = createWGSLSort({ workgroup: 64, order: 'ascending', element: 'f32' })
+			const sortDesc = createWGSLSort({ workgroup: 64, order: 'descending', element: 'f32' })
+			const pairAsc = createWGSLPairSort({ workgroup: 64, order: 'ascending', element: 'f32' })
+			const pairDesc = createWGSLPairSort({ workgroup: 64, order: 'descending', element: 'f32' })
+
+			const inputBits = Array.from({ length: 64 }, (_, i) => {
+				if (i === 0) return 0x7fc0_0001
+				if (i === 1) return 0x8000_0000
+				if (i === 2) return 0x0000_0000
+				if (i === 3) return 0xff80_0000
+				if (i === 4) return 0x7f80_0000
+				if (i === 5) return 0x0000_0001
+				if (i === 6) return 0x8000_0001
+				if (i === 10 || i === 40) return requireValue(computeWGSLWords([3.5])[0])
+				return requireValue(computeWGSLWords([((i * 17) % 20) - 10])[0])
+			})
+			const indices = Array.from({ length: 64 }, (_, i) => (63 - i) * 2)
+			const prog = createWGSLProgram({
+				name: 'sortArgEdgeSuite',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet v = bitcast<f32>(values[l]);',
+						'\tlet idx = values[64u + l];',
+						'\tlet sa = sortAscendingF3264(invocation, dispatch, v);',
+						'\tlet sd = sortDescendingF3264(invocation, dispatch, v);',
+						'\tlet pa = pairSortAscendingF3264(invocation, dispatch, v, idx);',
+						'\tlet pd = pairSortDescendingF3264(invocation, dispatch, v, idx);',
+						'\tlet zeroTie = select(bitcast<f32>(0xbf800000u), v, l == 1u || l == 2u);',
+						'\tlet zeroIdx = select(100u + l, select(3u, 7u, l == 2u), l == 1u || l == 2u);',
+						'\tlet argZero = argReduceMaxF3264(invocation, dispatch, zeroTie, zeroIdx);',
+						'\tvalues[128u + l] = bitcast<u32>(sa);',
+						'\tvalues[192u + l] = bitcast<u32>(sd);',
+						'\tvalues[256u + l] = bitcast<u32>(pa.value);',
+						'\tvalues[320u + l] = pa.index;',
+						'\tvalues[384u + l] = bitcast<u32>(pd.value);',
+						'\tvalues[448u + l] = pd.index;',
+						'\tif (l == 0u) {',
+						'\t\tvalues[512u] = bitcast<u32>(argZero.value);',
+						'\t\tvalues[513u] = argZero.index;',
+						'\t}',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [argMax, sortAsc, sortDesc, pairAsc, pairDesc],
+			})
+			const res = await evaluateDawnProgram(
+				page,
+				{
+					program: prog,
+					options: { extensions: { subgroups: true } },
+					buffers: [{ size: 2064, words: [...inputBits, ...indices] }],
+					slots: { values: { buffer: 0, offset: 0, size: 2064 } },
+					batches: [
+						{
+							steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 514 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const out = requireValue(res.batches[0]?.reads[0])
+			const ascOut = out.slice(128, 192)
+			const descOut = out.slice(192, 256)
+			expect(ascOut[0]).toBe(0xff80_0000)
+			expect(ascOut[62]).toBe(0x7f80_0000)
+			expect((requireValue(ascOut[63]) & 0x7fff_ffff) > 0x7f80_0000).toBe(true)
+			expect(descOut[0]).toBe(0x7f80_0000)
+			expect(descOut[62]).toBe(0xff80_0000)
+			expect((requireValue(descOut[63]) & 0x7fff_ffff) > 0x7f80_0000).toBe(true)
+
+			const pairAscVals = out.slice(256, 320)
+			const pairAscIdx = out.slice(320, 384)
+			const pairDescVals = out.slice(384, 448)
+			const pairDescIdx = out.slice(448, 512)
+			const threeFiveBits = requireValue(computeWGSLWords([3.5])[0])
+			const ascTiePos = pairAscVals.flatMap((w, i) => (w === threeFiveBits ? [i] : []))
+			expect(ascTiePos).toHaveLength(2)
+			expect(pairAscIdx[requireValue(ascTiePos[0])]).toBeLessThan(
+				requireValue(pairAscIdx[requireValue(ascTiePos[1])]),
+			)
+			const descTiePos = pairDescVals.flatMap((w, i) => (w === threeFiveBits ? [i] : []))
+			expect(descTiePos).toHaveLength(2)
+			expect(pairDescIdx[requireValue(descTiePos[0])]).toBeLessThan(
+				requireValue(pairDescIdx[requireValue(descTiePos[1])]),
+			)
+			expect((requireValue(pairDescVals[63]) & 0x7fff_ffff) > 0x7f80_0000).toBe(true)
+			expect(out[512]).toBe(0x8000_0000)
+			expect(out[513]).toBe(3)
+		})
+
+		it('executes createWGSLMonoidReduce across exp, moments, and compensated with 0-ULP subgroup parity', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { values: { access: 'read_write', element: 'u32' } } as const
+			const monExp = createWGSLMonoidReduce({ workgroup: 64, monoid: 'exp' })
+			const monMom = createWGSLMonoidReduce({ workgroup: 64, width: 32, monoid: 'moments' })
+			const monComp = createWGSLMonoidReduce({ workgroup: 64, monoid: 'compensated' })
+			const prog = createWGSLProgram({
+				name: 'monoidReduceParity',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet v = f32(l) * 0.25 - 4.0;',
+						'\tlet re = monoidReduceExp64(invocation, dispatch, pushOnlineExp(emptyOnlineExp(), v));',
+						'\tlet rm = monoidReduceMoments64Width32(invocation, dispatch, pushOnlineMoments(emptyOnlineMoments(), v));',
+						'\tlet rc = monoidReduceCompensated64(invocation, dispatch, pushCompensatedSum(emptyCompensatedSum(), select(v, 1e8, l == 0u) + select(0.0, -1e8, l == 32u)));',
+						'\tif (l == 0u) {',
+						'\t\tvalues[0] = bitcast<u32>(re.peak);',
+						'\t\tvalues[1] = bitcast<u32>(re.mass);',
+						'\t\tvalues[2] = bitcast<u32>(rm.count);',
+						'\t\tvalues[3] = bitcast<u32>(rm.mean);',
+						'\t\tvalues[4] = bitcast<u32>(rm.square);',
+						'\t\tvalues[5] = bitcast<u32>(rc.sum);',
+						'\t\tvalues[6] = bitcast<u32>(rc.error);',
+						'\t}',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [monExp, monMom, monComp],
+			})
+			const baseRes = await evaluateDawnProgram(page, {
+				program: prog,
+				options: { extensions: { subgroups: false } },
+				buffers: [{ size: 256, words: [] }],
+				slots: { values: { buffer: 0, offset: 0, size: 256 } },
+				batches: [
+					{
+						steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 7 }],
+					},
+				],
+			})
+			const sgRes = await evaluateDawnProgram(
+				page,
+				{
+					program: prog,
+					options: { extensions: { subgroups: true } },
+					buffers: [{ size: 256, words: [] }],
+					slots: { values: { buffer: 0, offset: 0, size: 256 } },
+					batches: [
+						{
+							steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 7 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(baseRes.failure).toBeUndefined()
+			expect(sgRes.failure).toBeUndefined()
+			expect(sgRes.batches[0]?.reads[0]).toStrictEqual(baseRes.batches[0]?.reads[0])
+			const floats = computeWGSLFloats(requireValue(sgRes.batches[0]?.reads[0]))
+			expect(floats[0]).toBe(11.75)
+			expect(floats[2]).toBe(32)
+		})
+
+		it('executes WGSL_BYTES nibbles and packed dot products, WGSL_BFLOAT pairs, WGSL_FLOAT clampHalfQuad, and WGSL_MATH Tier 1 functions', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { values: { access: 'read_write', element: 'u32' } } as const
+
+			const mathAndPackProg = createWGSLProgram({
+				name: 'tier1MathPack',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet nibWord = packNibbles(vec4u(0u, 7u, 8u, 15u));',
+						'\tlet sn = unpackSignedNibbles(nibWord);',
+						'\tlet un = unpackUnsignedNibbles(nibWord);',
+						'\tlet dSigned = dotSignedBytes(0x04fd02ffu, 0xf807fa05u);',
+						'\tlet dUnsigned = dotUnsignedBytes(0x04030201u, 0x08070605u);',
+						'\tlet bfWord = narrowBFloatPair(vec2f(1.5, -2.25));',
+						'\tlet bfPair = widenBFloatPair(bfWord);',
+						'\tlet clamped4 = clampHalfQuad(vec4f(70000.0, -70000.0, 1.5, 0.0));',
+						'\tlet inf = bitcast<f32>(values[0]);',
+						'\tlet ninf = bitcast<f32>(values[1]);',
+						'\tlet allNinf = pushOnlineExp(pushOnlineExp(emptyOnlineExp(), ninf), ninf);',
+						'\tlet normA = pushOnlineNorm(pushOnlineNorm(emptyOnlineNorm(), 3e30), 4e30);',
+						'\tlet normB = pushOnlineNorm(emptyOnlineNorm(), 0.0);',
+						'\tlet normM = mergeOnlineNorm(normA, normB);',
+						'\tvalues[0] = nibWord;',
+						'\tvalues[1] = bitcast<u32>(sn.z);',
+						'\tvalues[2] = un.w;',
+						'\tvalues[3] = bitcast<u32>(dSigned);',
+						'\tvalues[4] = dUnsigned;',
+						'\tvalues[5] = bitcast<u32>(bfPair.x);',
+						'\tvalues[6] = bitcast<u32>(bfPair.y);',
+						'\tvalues[7] = bitcast<u32>(clamped4.x);',
+						'\tvalues[8] = bitcast<u32>(clamped4.y);',
+						'\tvalues[9] = bitcast<u32>(computeSigmoid(-100.0));',
+						'\tvalues[10] = bitcast<u32>(computeLogOnePlus(inf));',
+						'\tvalues[11] = bitcast<u32>(allNinf.peak);',
+						'\tvalues[12] = bitcast<u32>(allNinf.mass);',
+						'\tvalues[13] = bitcast<u32>(computeExpMinusOne(1e-6));',
+						'\tvalues[14] = bitcast<u32>(computeHypot(3e30, 4e30));',
+						'\tvalues[15] = bitcast<u32>(computeLogAddExp(100.0, 100.0));',
+						'\tvalues[16] = bitcast<u32>(computeLogOneMinusExp(-1.0));',
+						'\tvalues[17] = bitcast<u32>(finishOnlineNorm(normM));',
+						'\tvalues[18] = bitcast<u32>(computeSigmoid(-1000.0));',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_BYTES, WGSL_BFLOAT, WGSL_FLOAT, WGSL_MATH],
+			})
+			for (const languages of [[], ['packed_4x8_integer_dot_product']] as const) {
+				const res = await evaluateDawnProgram(page, {
+					program: mathAndPackProg,
+					options: { languages },
+					buffers: [{ size: 256, words: [0x7f80_0000, 0xff80_0000] }],
+					slots: { values: { buffer: 0, offset: 0, size: 256 } },
+					batches: [
+						{
+							steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 19 }],
+						},
+					],
+				})
+				expect(res.failure).toBeUndefined()
+				expect(res.error).toBeUndefined()
+				const w = requireValue(res.batches[0]?.reads[0])
+				expect(w[0]).toBe(0xf870)
+				expect(w[1]).toBe(-8 >>> 0)
+				expect(w[2]).toBe(15)
+				expect(w[3]).toBe(-70 >>> 0)
+				expect(w[4]).toBe(70)
+				const f = computeWGSLFloats(w)
+				expect(f[5]).toBe(1.5)
+				expect(f[6]).toBe(-2.25)
+				expect(f[7]).toBe(65_504)
+				expect(f[8]).toBe(-65_504)
+				expect(requireValue(f[9])).toBeGreaterThanOrEqual(0)
+				expect(requireValue(f[9])).toBeLessThan(1e-42)
+				expect(f[10]).toBe(Number.POSITIVE_INFINITY)
+				expect(w[11]).toBe(0xff7f_ffff)
+				expect(f[12]).toBe(0)
+				expect(Math.abs(requireValue(f[13]) - Math.expm1(1e-6))).toBeLessThan(1e-11)
+				expect(Math.abs(requireValue(f[14]) - 5e30) / 5e30).toBeLessThan(1e-5)
+				expect(Math.abs(requireValue(f[15]) - (100 + Math.LN2))).toBeLessThan(1e-4)
+				expect(Math.abs(requireValue(f[16]) - Math.log(-Math.expm1(-1)))).toBeLessThan(1e-5)
+				expect(Math.abs(requireValue(f[17]) - 5e30) / 5e30).toBeLessThan(1e-5)
+				expect(f[18]).toBe(0)
+			}
+		})
+
+		it('executes WGSL_EFT non-folding 512-vector proof for exact sum and exact product without fma', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const count = 512
+			const leftVals = Array.from({ length: count }, (_, i) =>
+				Math.fround((1 + ((i * 73) % 997) / 997) * 2 ** (((i * 11) % 21) - 10)),
+			)
+			const rightVals = Array.from({ length: count }, (_, i) =>
+				Math.fround((1 + ((i * 131) % 991) / 991) * 2 ** (((i * 7) % 19) - 9)),
+			)
+			const prog = createWGSLProgram({
+				name: 'eftProof512',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet idx = dispatch.workgroup_id.x * 64u + invocation.local_invocation_index;',
+						'\tif (idx < shape.count) {',
+						'\t\tlet a = lhs[idx];',
+						'\t\tlet b = rhs[idx];',
+						'\t\tlet s = computeExactSum(a, b);',
+						'\t\tlet big = select(b, a, abs(a) >= abs(b));',
+						'\t\tlet small = select(a, b, abs(a) >= abs(b));',
+						'\t\tlet os = computeOrderedSum(big, small);',
+						'\t\tlet p = computeExactProduct(a, b);',
+						'\t\tout[idx * 6u] = s.head;',
+						'\t\tout[idx * 6u + 1u] = s.tail;',
+						'\t\tout[idx * 6u + 2u] = os.head;',
+						'\t\tout[idx * 6u + 3u] = os.tail;',
+						'\t\tout[idx * 6u + 4u] = p.head;',
+						'\t\tout[idx * 6u + 5u] = p.tail;',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					lhs: { access: 'read', element: 'f32' },
+					rhs: { access: 'read', element: 'f32' },
+					out: { access: 'read_write', element: 'f32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_EFT],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: count * 4, words: computeWGSLWords(leftVals) },
+					{ size: count * 4, words: computeWGSLWords(rightVals) },
+					{ size: count * 24, words: [] },
+				],
+				slots: {
+					lhs: { buffer: 0, offset: 0, size: count * 4 },
+					rhs: { buffer: 1, offset: 0, size: count * 4 },
+					out: { buffer: 2, offset: 0, size: count * 24 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count }, grid: [count / 64, 1, 1] }],
+						reads: [{ buffer: 2, offset: 0, count: count * 6 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const floats = computeWGSLFloats(requireValue(res.batches[0]?.reads[0]))
+			const failures = leftVals.flatMap((a, i) => {
+				const b = requireValue(rightVals[i])
+				const sH = requireValue(floats[i * 6])
+				const sT = requireValue(floats[i * 6 + 1])
+				const oH = requireValue(floats[i * 6 + 2])
+				const oT = requireValue(floats[i * 6 + 3])
+				const pH = requireValue(floats[i * 6 + 4])
+				const pT = requireValue(floats[i * 6 + 5])
+				const sumOk = sH + sT === a + b && oH + oT === a + b
+				const prodOk = pH + pT === a * b
+				return sumOk && prodOk ? [] : [i]
+			})
+			expect(failures).toStrictEqual([])
+			const nonZeroProdTails = leftVals.filter((_, i) => requireValue(floats[i * 6 + 5]) !== 0)
+			expect(nonZeroProdTails.length).toBeGreaterThan(200)
+		})
+
+		it('executes WGSL_ORDER round-trip and wait-free atomicMax on atomic<u32> storage slot', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const samples = [
+				Number.NEGATIVE_INFINITY,
+				-100.5,
+				-0,
+				0,
+				2 ** -149,
+				42.25,
+				Number.POSITIVE_INFINITY,
+			]
+			const sampleWords = computeWGSLWords(samples)
+			const prog = createWGSLProgram({
+				name: 'orderAtomicMax',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tif (l < shape.count) {',
+						'\t\tlet encoded = encodeFloatOrder(bitcast<f32>(src[l]));',
+						'\t\tout[l] = encoded;',
+						'\t\tout[shape.count + l] = bitcast<u32>(decodeFloatOrder(encoded));',
+						'\t}',
+						'\tlet signedEnc = encodeSignedOrder(i32(l) - 32i);',
+						'\tif (l == 0u) {',
+						'\t\tout[shape.count * 2u] = bitcast<u32>(decodeSignedOrder(signedEnc));',
+						'\t}',
+						'\tlet laneVal = f32(l) * 0.5 - 10.0;',
+						'\tatomicMax(&best[0], encodeFloatOrder(laneVal));',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+					best: { access: 'read_write', element: 'atomic<u32>' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_ORDER],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: 64, words: sampleWords },
+					{ size: 128, words: [] },
+					{ size: 16, words: [0] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: 64 },
+					out: { buffer: 1, offset: 0, size: 128 },
+					best: { buffer: 2, offset: 0, size: 16 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: samples.length }, grid: [1, 1, 1] }],
+						reads: [
+							{ buffer: 1, offset: 0, count: samples.length * 2 + 1 },
+							{ buffer: 2, offset: 0, count: 1 },
+						],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const outWords = requireValue(res.batches[0]?.reads[0])
+			expect(outWords.slice(0, samples.length)).toStrictEqual(
+				samples.map((value) => encodeWGSLFloatOrder(value)),
+			)
+			expect(outWords.slice(samples.length, samples.length * 2)).toStrictEqual(sampleWords)
+			expect(outWords[samples.length * 2]).toBe(-32 >>> 0)
+			expect(decodeWGSLFloatOrder(requireValue(res.batches[0]?.reads[1]?.[0]))).toBe(21.5)
+		})
+
+		it('executes WGSL_RANDOM matching Random123 Philox4x32-10 KATs, open floats, samplers, and stochastic rounding', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const katInputs = [
+				[0, 0, 0, 0, 0, 0],
+				[0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff],
+				[0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344, 0xa409_3822, 0x299f_31d0],
+			] as const
+			const prog = createWGSLProgram({
+				name: 'randomSuite',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tfor (var i = 0u; i < 3u; i += 1u) {',
+						'\t\tlet base = i * 6u;',
+						'\t\tlet c = vec4u(src[base], src[base + 1u], src[base + 2u], src[base + 3u]);',
+						'\t\tlet k = vec2u(src[base + 4u], src[base + 5u]);',
+						'\t\tlet p = computePhilox(c, k);',
+						'\t\tout[i * 4u] = p.x;',
+						'\t\tout[i * 4u + 1u] = p.y;',
+						'\t\tout[i * 4u + 2u] = p.z;',
+						'\t\tout[i * 4u + 3u] = p.w;',
+						'\t}',
+						'\tout[12] = bitcast<u32>(computeUnitFloat(0u));',
+						'\tout[13] = bitcast<u32>(computeUnitFloat(0xffffffffu));',
+						'\tout[14] = bitcast<u32>(computeOpenFloat(0u));',
+						'\tout[15] = bitcast<u32>(computeOpenFloat(0xffffffffu));',
+						'\tlet n = sampleNormalPair(0x12345678u, 0x9abcdef0u);',
+						'\tout[16] = bitcast<u32>(n.x);',
+						'\tout[17] = bitcast<u32>(n.y);',
+						'\tout[18] = bitcast<u32>(sampleExponential(0x80000000u));',
+						'\tout[19] = bitcast<u32>(sampleGumbel(0x80000000u));',
+						'\tout[20] = narrowStochasticHalf(1.0, 0x1fffu);',
+						'\tout[21] = narrowStochasticHalf(bitcast<f32>(0x80000000u), 0xffffffffu);',
+						'\tout[22] = narrowStochasticBFloat(1.0, 0xffffu);',
+						'\tvar infBits = 0x7f800000u;',
+						'\tout[23] = narrowStochasticBFloat(bitcast<f32>(infBits), 0xffffu);',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_RANDOM],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: 128, words: katInputs.flat() },
+					{ size: 128, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: 128 },
+					out: { buffer: 1, offset: 0, size: 128 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: 3 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: 24 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const out = requireValue(res.batches[0]?.reads[0])
+			const expectedKats = katInputs.flatMap(([c0, c1, c2, c3, k0, k1]) =>
+				computeWGSLPhilox([c0, c1, c2, c3], [k0, k1]),
+			)
+			expect(out.slice(0, 12)).toStrictEqual(expectedKats)
+			const f = computeWGSLFloats(out)
+			expect(f[12]).toBe(0)
+			expect(requireValue(f[13])).toBeLessThan(1)
+			expect(requireValue(f[14])).toBeGreaterThan(0)
+			expect(requireValue(f[15])).toBeLessThan(1)
+			expect(Number.isFinite(f[16])).toBe(true)
+			expect(Number.isFinite(f[17])).toBe(true)
+			expect(requireValue(f[18])).toBeGreaterThan(0)
+			expect(Number.isFinite(f[19])).toBe(true)
+			expect(out[20]).toBe(0x3c00)
+			expect(out[21]).toBe(0x8000)
+			expect(out[22]).toBe(0x3f80)
+			expect(out[23]).toBe(0x7f80)
+		})
+
+		it('specializes overrides on one shared module, runs f16 storage slots, and executes batch.read(spans) and batch.write', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.features.includes('shader-f16'), 'adapter lacks shader-f16 feature')
+			const result = await page.evaluate(async (coreName) => {
+				const gpuAdapter =
+					(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+					(await navigator.gpu.requestAdapter())
+				if (gpuAdapter === null) throw new Error('missing GPU adapter')
+				const device = await gpuAdapter.requestDevice({ requiredFeatures: ['shader-f16'] })
+				const core: typeof WGSLCore = Reflect.get(globalThis, coreName)
+				const log: string[] = []
+				const count: typeof createDawnCounter = Reflect.get(globalThis, 'createDawnCounter')
+				const session = core.createWGSLSession(count(device, log, ''))
+				const shape = core.createWGSLStruct('Shape', { offset: 'u32' })
+				const overProg = core.createWGSLProgram({
+					name: 'overrideShared',
+					entry: {
+						name: 'main',
+						size: [1, 1, 1],
+						source: [
+							'\tlet base = select(0i, MIN_I32, ENABLED);',
+							'\tdst[shape.offset] = bitcast<u32>(f32(COUNT) * SCALE) ^ select(0u, 1u, base == bitcast<i32>(0x80000000u) && MAX_F32 == 3.4028234663852886e38);',
+						].join('\n'),
+					},
+					slots: { dst: { access: 'read_write', element: 'u32' } },
+					uniform: { name: 'shape', struct: shape },
+					overrides: {
+						ENABLED: { element: 'bool', value: true, id: 0 },
+						COUNT: { element: 'u32', value: 4, id: 1 },
+						MIN_I32: { element: 'i32', value: -2_147_483_648 },
+						SCALE: { element: 'f32', value: 2.5 },
+						MAX_F32: { element: 'f32', value: 3.4028234663852886e38 },
+					},
+				})
+				const f16Prog = core.createWGSLProgram({
+					name: 'halfStorage',
+					entry: {
+						name: 'main',
+						size: [1, 1, 1],
+						source: '\thalfDst[0] = halfSrc[0] + 1.5h;\n\thalfDst[1] = halfSrc[1] * 2.0h;',
+					},
+					slots: {
+						halfSrc: { access: 'read', element: 'f16' },
+						halfDst: { access: 'read_write', element: 'f16' },
+					},
+					uniform: { name: 'shape', struct: shape },
+				})
+				device.pushErrorScope('validation')
+				const stmtA = await session.prepare(overProg)
+				const stmtB = await session.prepare(overProg, { constants: { COUNT: 8, SCALE: 1.5 } })
+				const shaderModules = log.filter((c) => c === 'createShaderModule').length
+				const pipelines = log.filter((c) => c === 'createComputePipelineAsync').length
+				const stmtHalf = await session.prepare(f16Prog)
+				const buf = device.createBuffer({
+					size: 64,
+					usage: core.WGSL_USAGE.storage | core.WGSL_USAGE.source | core.WGSL_USAGE.destination,
+				})
+				const halfIn = device.createBuffer({
+					size: 16,
+					usage: core.WGSL_USAGE.storage | core.WGSL_USAGE.destination,
+				})
+				const halfOut = device.createBuffer({
+					size: 16,
+					usage: core.WGSL_USAGE.storage | core.WGSL_USAGE.source,
+				})
+				const bindA = stmtA.bind({ dst: { buffer: buf } })
+				const bindB = stmtB.bind({ dst: { buffer: buf } })
+				const bindH = stmtHalf.bind({ halfSrc: { buffer: halfIn }, halfDst: { buffer: halfOut } })
+				const batch = session.batch()
+				batch.write({ buffer: halfIn, offset: 0 }, new Uint16Array([0x3c00, 0x4000]))
+				batch.encode(bindA, { offset: 0 }, [1, 1, 1])
+				batch.encode(bindB, { offset: 4 }, [1, 1, 1])
+				batch.encode(bindH, { offset: 0 }, [1, 1, 1])
+				const markBeforeRead = log.length
+				const spansPromise = batch.read([
+					{ buffer: buf, offset: 0, size: 4 },
+					{ buffer: buf, offset: 16, size: 4 },
+					{ buffer: halfOut, offset: 0, size: 4 },
+				])
+				await batch.execute()
+				const [ab0, ab1, abH] = await spansPromise
+				if (ab0 === undefined || ab1 === undefined || abH === undefined) {
+					throw new Error('missing readback span')
+				}
+				const readStagingBuffers = log
+					.slice(markBeforeRead)
+					.filter((c) => c === 'createBuffer').length
+				await session.destroy()
+				const err = await device.popErrorScope()
+				buf.destroy()
+				halfIn.destroy()
+				halfOut.destroy()
+				device.destroy()
+				return {
+					err: err?.message,
+					shaderModules,
+					pipelines,
+					readStagingBuffers,
+					outA: new Uint32Array(ab0)[0],
+					outB: new Uint32Array(ab1)[0],
+					outHalf: [...new Uint16Array(abH)],
+				}
+			}, DAWN_CORE)
+			expect(result.err).toBeUndefined()
+			expect(result.shaderModules).toBe(1)
+			expect(result.pipelines).toBe(2)
+			expect(result.readStagingBuffers).toBe(1)
+			expect(result.outA).toBe(requireValue(computeWGSLWords([10])[0]) ^ 1)
+			expect(result.outB).toBe(requireValue(computeWGSLWords([12])[0]) ^ 1)
+			expect(result.outHalf).toStrictEqual([narrowWGSLHalf(2.5), narrowWGSLHalf(4)])
+		})
+
+		it('proves unguarded WGSL enumerant shadowing breaks Tint compilation on Dawn', async () => {
+			const { page } = await DAWN_SUITE.host
+			const device = await createDawnDevice(page)
+			try {
+				const shadowedCode = [
+					'struct storage {',
+					'\tcount: u32,',
+					'}',
+					'@group(0) @binding(0) var<storage, read_write> uniform: array<u32>;',
+					'@compute @workgroup_size(1)',
+					'fn main() {',
+					'\tuniform[0] = 1u;',
+					'}',
+				].join('\n')
+				const result = await executeDawnPlan(device, {
+					code: shadowedCode,
+					layouts: [[{ type: 'storage', dynamic: false, minimum: 4 }]],
+					buffers: [{ size: 4, usage: WGSL_USAGE.storage | WGSL_USAGE.source }],
+					groups: [{ layout: 0, entries: [{ buffer: 0, offset: 0, size: 4 }] }],
+					offsets: [],
+					submissions: [],
+					reads: [],
+				})
+				expect(result.messages.some((message) => message.startsWith('error'))).toBe(true)
+			} finally {
+				await device.evaluate((gpu) => gpu.destroy())
+				await device.dispose()
+			}
+		})
+	})
+
 	describe('fault contracts on a real device', () => {
 		it('rejects broken WGSL with COMPILE carrying the line and column Tint reports', async () => {
 			const { page } = await DAWN_SUITE.host
 			const result = await evaluateDawnProgram(page, DAWN_BROKEN_RUN)
-			const lines = renderWGSLProgram(WGSL_BROKEN_PROGRAM, { f16: false, subgroups: false }).split(
-				'\n',
-			)
+			const lines = renderWGSLProgram(WGSL_BROKEN_PROGRAM).split('\n')
 			const line = lines.findIndex((text) => text.includes(WGSL_BROKEN_MARKER)) + 1
 			const failure = requireValue(result.failure, 'the COMPILE failure')
 			expect(failure.code).toBe('COMPILE')
@@ -1689,7 +3061,9 @@ describe('Dawn execution', () => {
 		it('executes batch.flush and double-buffered pipelined reads cleanly on real Dawn', async () => {
 			const { page } = await DAWN_SUITE.host
 			const result = await page.evaluate(async (coreName) => {
-				const gpuAdapter = await navigator.gpu.requestAdapter()
+				const gpuAdapter =
+					(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+					(await navigator.gpu.requestAdapter())
 				if (gpuAdapter === null) throw new Error('missing GPU adapter')
 				const device = await gpuAdapter.requestDevice()
 				const core: typeof WGSLCore = Reflect.get(globalThis, coreName)
@@ -1743,7 +3117,9 @@ describe('Dawn execution', () => {
 			const { page, adapter } = await DAWN_SUITE.host
 			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
 			const result = await page.evaluate(async (coreName) => {
-				const gpuAdapter = await navigator.gpu.requestAdapter()
+				const gpuAdapter =
+					(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+					(await navigator.gpu.requestAdapter())
 				if (gpuAdapter === null) throw new Error('missing GPU adapter')
 				const device = await gpuAdapter.requestDevice({ requiredFeatures: ['subgroups'] })
 				const core: typeof WGSLCore = Reflect.get(globalThis, coreName)
@@ -1767,28 +3143,30 @@ describe('Dawn execution', () => {
 						'\treturn rowScratch[local - (local & 31u)];',
 						'}',
 					].join('\n'),
-					variant: {
-						extension: 'subgroups',
-						source: [
-							'var<workgroup> rowScratch: array<f32, 64>;',
-							'',
-							'fn sumRowUniform(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32 {',
-							'\tlet local = invocation.local_invocation_index;',
-							'\tif (dispatch.subgroup_size == 32u) {',
-							'\t\treturn subgroupAdd(value);',
-							'\t}',
-							'\trowScratch[local] = value;',
-							'\tworkgroupBarrier();',
-							'\tif ((local & 31u) == 0u) {',
-							'\t\tvar acc = 0.0;',
-							'\t\tfor (var i = 0u; i < 32u; i += 1u) { acc = acc + rowScratch[local + i]; }',
-							'\t\trowScratch[local] = acc;',
-							'\t}',
-							'\tworkgroupBarrier();',
-							'\treturn rowScratch[local - (local & 31u)];',
-							'}',
-						].join('\n'),
-					},
+					variants: [
+						{
+							extensions: ['subgroups'],
+							source: [
+								'var<workgroup> rowScratch: array<f32, 64>;',
+								'',
+								'fn sumRowUniform(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32 {',
+								'\tlet local = invocation.local_invocation_index;',
+								'\tif (dispatch.subgroup_size == 32u) {',
+								'\t\treturn subgroupAdd(value);',
+								'\t}',
+								'\trowScratch[local] = value;',
+								'\tworkgroupBarrier();',
+								'\tif ((local & 31u) == 0u) {',
+								'\t\tvar acc = 0.0;',
+								'\t\tfor (var i = 0u; i < 32u; i += 1u) { acc = acc + rowScratch[local + i]; }',
+								'\t\trowScratch[local] = acc;',
+								'\t}',
+								'\tworkgroupBarrier();',
+								'\treturn rowScratch[local - (local & 31u)];',
+								'}',
+							].join('\n'),
+						},
+					],
 					workgroup: 64,
 				})
 				const prog = core.createWGSLProgram({

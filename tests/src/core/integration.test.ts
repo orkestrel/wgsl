@@ -15,12 +15,15 @@ import {
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
 import { readMatrix } from '@orkestrel/test/server'
-import { WGSL_TRACE_MODES } from '@src/core'
+import { createWGSLProgram, createWGSLSession, WGSL_TRACE_MODES } from '@src/core'
+import { requireValue } from '@orkestrel/test'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
 	collectWGSLSessionCases,
 	collectWGSLTraceCases,
 	createWGSLSessionFixture,
+	WGSL_COUNT_SHAPE,
+	WGSL_FILL_PROGRAM,
 	WGSL_SESSION_ARRANGEMENTS,
 	WGSL_SESSION_DEVICES,
 	WGSL_SESSION_EVENTS,
@@ -28,11 +31,13 @@ import {
 	WGSL_SESSION_HANDLES,
 	WGSL_SESSION_STATES,
 	WGSL_SESSION_STATUSES,
+	WGSL_STORAGE_USAGE,
 	WGSL_TRACE_BATCHES,
 	WGSL_TRACE_FEATURES,
 	WGSL_TRACE_OUTCOMES,
 	WGSL_TRACE_PRIORS,
 	WGSL_TRACE_SESSIONS,
+	WGSLCounter,
 } from '../../setup.js'
 
 const MATRIX = readMatrix(new URL('../../fixtures/matrices/', import.meta.url), 'session')
@@ -61,7 +66,7 @@ describe('session matrix', () => {
 		it('carries no structural finding or witnessed conflict', () => {
 			const findings = scanMatrix(MATRIX)
 			expect(findings).toStrictEqual([])
-			expect(MATRIX.rows).toHaveLength(55)
+			expect(MATRIX.rows).toHaveLength(63)
 		})
 
 		it('rules every state, event, device, and handle cell once, reachable from open, with destroyed terminal', () => {
@@ -149,12 +154,15 @@ describe('session matrix', () => {
 			}
 		})
 
-		it.for(['lose', 'copy', 'clear'])('catches the matrix omitting the %s event', (event) => {
-			const silent = filterMatrixRows(MATRIX, (row) =>
-				row.checks.every((check) => check.value !== event),
-			)
-			expect(scanMatrixUnlisted(silent, 'event', WGSL_SESSION_EVENTS)).toHaveLength(1)
-		})
+		it.for(['lose', 'copy', 'clear', 'write', 'bind'])(
+			'catches the matrix omitting the %s event',
+			(event) => {
+				const silent = filterMatrixRows(MATRIX, (row) =>
+					row.checks.every((check) => check.value !== event),
+				)
+				expect(scanMatrixUnlisted(silent, 'event', WGSL_SESSION_EVENTS)).toHaveLength(1)
+			},
+		)
 
 		it('catches a corrupted outcome, an uncovered subject, and a dead row', async () => {
 			const cases = await OBSERVED.promise
@@ -218,5 +226,54 @@ describe('trace matrix', () => {
 		expect(
 			[...new Set(cases.map(({ observed }) => observed['sessionTrace']))].toSorted(),
 		).toStrictEqual([...WGSL_TRACE_OUTCOMES].toSorted())
+	})
+})
+
+describe('runtime composition', () => {
+	it('composes ordered writes, dispatches, coalesced reads, and specialized override pipelines cleanly', async () => {
+		const counter = new WGSLCounter({ features: ['timestamp-query'] })
+		const session = createWGSLSession(counter.device, { trace: { mode: 'pass' } })
+		const program = createWGSLProgram({
+			name: 'pipeline',
+			entry: { name: 'main', size: [1, 1, 1], source: '' },
+			slots: { destination: { access: 'read_write', element: 'u32' } },
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+			overrides: { SCALE: { element: 'u32', value: 1 } },
+		})
+		const first = await session.prepare(program, { constants: { SCALE: 2 } })
+		const second = await session.prepare(program, { constants: { SCALE: 4 } })
+		const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const spare = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const firstBind = first.bind({ destination: { buffer } })
+		const secondBind = second.bind({ destination: { buffer: spare } })
+		expect(counter.count('createShaderModule')).toBe(1)
+		expect(counter.count('createComputePipelineAsync')).toBe(2)
+
+		const batch = session.batch()
+		batch.encode(firstBind, { count: 1 }, [1, 1, 1])
+		batch.write({ buffer, offset: 0 }, Uint32Array.from([11, 22, 33, 44]))
+		batch.write({ buffer: spare, offset: 16 }, Uint32Array.from([55, 66]))
+		batch.encode(secondBind, { count: 2 }, [1, 1, 1])
+		const spans = batch.read([
+			{ buffer, offset: 0, size: 16 },
+			{ buffer: spare, offset: 16, size: 8 },
+		])
+		await batch.execute()
+
+		const [left, right] = await spans
+		expect(Array.from(new Uint32Array(requireValue(left)))).toStrictEqual([11, 22, 33, 44])
+		expect(Array.from(new Uint32Array(requireValue(right)))).toStrictEqual([55, 66])
+		const trace = requireValue(batch.trace, 'composition trace')
+		expect(trace.writes).toBe(2)
+		expect(trace.flushes).toBe(1)
+		expect(trace.dispatches).toBe(2)
+		expect(trace.bytes).toBe(48)
+		expect(trace.passes.map((pass) => pass.cause)).toStrictEqual(['write', 'read'])
+
+		const fill = await session.prepare(WGSL_FILL_PROGRAM)
+		await session.destroy()
+		expect(() => fill.bind({ destination: { buffer } })).toThrow(
+			expect.objectContaining({ code: 'DESTROYED' }),
+		)
 	})
 })

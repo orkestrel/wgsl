@@ -1,10 +1,11 @@
 import type {
-	WGSLExtension,
 	WGSLFragment,
 	WGSLGrid,
 	WGSLProgram,
+	WGSLRenderOptions,
 	WGSLSection,
 	WGSLSectionRole,
+	WGSLVariant,
 } from './types.js'
 import {
 	isArray,
@@ -13,7 +14,7 @@ import {
 	isSafeInteger,
 	preview,
 } from '@orkestrel/contract'
-import { WGSL_EXTENSIONS } from './constants.js'
+import { WGSL_EXTENSIONS, WGSL_LANGUAGES } from './constants.js'
 import { WGSLError } from './errors.js'
 
 /**
@@ -81,44 +82,146 @@ export function collectWGSLFragments(roots: readonly WGSLFragment[]): readonly W
 }
 
 /**
+ * Resolves the first matching conditional variant of a fragment for one render capability set.
+ *
+ * @remarks
+ * Evaluates `fragment.variants` in declaration order and returns the first variant whose
+ * `extensions`, `languages`, `subgroup` bounds (`options.subgroup.minimum >= (variant.subgroup.minimum ?? 4)`
+ * and `options.subgroup.maximum <= (variant.subgroup.maximum ?? 128)`), and `linear` requirement
+ * (`options?.linear !== false` when `variant.linear === true`) all hold, or `undefined` when none
+ * matches. A variant declaring `'subgroup_id'` in `languages` or `subgroup` bounds also requires
+ * `options?.extensions?.subgroups === true`.
+ *
+ * @param fragment - The fragment whose variants are checked
+ * @param options - The active extensions, language extensions, subgroup bounds, and linearity flag
+ * @returns The first matching variant, or `undefined` to fall back to `fragment.source`
+ *
+ * @example
+ * ```ts
+ * resolveWGSLVariant(WGSL_JOIN, { extensions: { subgroups: true }, linear: true }) !== undefined // true
+ * ```
+ */
+export function resolveWGSLVariant(
+	fragment: WGSLFragment,
+	options?: WGSLRenderOptions,
+): WGSLVariant | undefined {
+	return fragment.variants.find((variant) => {
+		if (
+			variant.extensions !== undefined &&
+			!variant.extensions.every((extension) => options?.extensions?.[extension] === true)
+		) {
+			return false
+		}
+		const subgroupRequired =
+			variant.subgroup !== undefined ||
+			(variant.languages !== undefined && variant.languages.includes('subgroup_id'))
+		if (subgroupRequired && options?.extensions?.subgroups !== true) {
+			return false
+		}
+		if (
+			variant.languages !== undefined &&
+			!variant.languages.every((language) => options?.languages?.[language] === true)
+		) {
+			return false
+		}
+		if (variant.subgroup !== undefined) {
+			const range = options?.subgroup
+			if (range === undefined || range.minimum > range.maximum) return false
+			const minimum = variant.subgroup.minimum ?? 4
+			const maximum = variant.subgroup.maximum ?? 128
+			if (range.minimum < minimum || range.maximum > maximum) return false
+		}
+		if (variant.linear === true && options?.linear === false) {
+			return false
+		}
+		return true
+	})
+}
+
+/**
  * Collects the sections of a program's rendered WGSL text, each with its role, its producer, and its line range.
  *
  * @remarks
- * The sections follow `WGSL_SECTION_ROLES` order: the `enable` directives, named `enable`, when an
- * active variant names an extension; the uniform struct declaration, named for the struct; the
- * `Dispatch` struct, named `Dispatch`; the `Invocation` struct, named `Invocation`; the binding
- * lines, named `bindings`; one `fragment` section per linked fragment whose active body is not
- * empty, named for the fragment; and the entry function, named for the entry. An empty section is
- * left out, as the renderer leaves it out. `line` is the section's 1-based first line and `end` its
- * inclusive last line in `renderWGSLProgram` output, which joins the sections' `source` values with
- * one blank line and ends with a line feed, so the next section starts at `end + 2`.
+ * The sections follow `WGSL_SECTION_ROLES` order: `requires` language-extension directives in
+ * `WGSL_LANGUAGES` order; `enable` extension directives in `WGSL_EXTENSIONS` order (including `f16`
+ * whenever any storage slot declares `f16`, `vec2h`, or `vec4h`, and `subgroups` whenever
+ * `subgroup_id` is active); `override` pipeline-overridable
+ * constant declarations; the uniform struct declaration; the `Dispatch` struct (adding
+ * `subgroup_size` when `subgroups` is enabled and `num_subgroups` when `subgroup_id` is required);
+ * the `Invocation` struct (adding `subgroup_invocation_id` when `subgroups` is enabled and
+ * `subgroup_id` when `subgroup_id` is required); the binding lines; one `fragment` section per
+ * linked fragment whose active body is non-empty; and the entry function. Variant linearity holds
+ * only when `(options?.linear ?? true) && program.entry.size[1] === 1 && program.entry.size[2] === 1`.
  *
  * @param program - The program to render
- * @param extensions - Whether each extension is active
+ * @param options - The active extensions, language extensions, subgroup bounds, and linearity flag
  * @returns The sections in render order, each frozen, in a frozen list
  *
  * @example
  * ```ts
- * collectWGSLSections(program, { f16: false, subgroups: false })[0]?.role // 'struct'
+ * collectWGSLSections(program)[0]?.role // 'struct'
  * ```
  */
 export function collectWGSLSections(
 	program: WGSLProgram,
-	extensions: Readonly<Record<WGSLExtension, boolean>>,
+	options?: WGSLRenderOptions,
 ): readonly WGSLSection[] {
+	const [x, y, z] = program.entry.size
+	const linear = (options?.linear ?? true) && y === 1 && z === 1
+	const resolvedOptions: WGSLRenderOptions = {
+		...(options?.extensions !== undefined ? { extensions: options.extensions } : {}),
+		...(options?.languages !== undefined ? { languages: options.languages } : {}),
+		...(options?.subgroup !== undefined ? { subgroup: options.subgroup } : {}),
+		linear,
+	}
 	const variants = program.fragments.map((fragment) =>
-		fragment.variant !== undefined && extensions[fragment.variant.extension]
-			? fragment.variant
-			: undefined,
+		resolveWGSLVariant(fragment, resolvedOptions),
 	)
-	const enabled = Object.keys(WGSL_EXTENSIONS).filter((name) =>
-		variants.some((variant) => variant?.extension === name),
+	const required = WGSL_LANGUAGES.filter((name) =>
+		variants.some((variant) => variant?.languages?.includes(name) === true),
 	)
+	const subgroupIdRequired = required.includes('subgroup_id')
+	const halfSlot = Object.values(program.slots).some(
+		(slot) => slot.element === 'f16' || slot.element === 'vec2h' || slot.element === 'vec4h',
+	)
+	const enabled = Object.keys(WGSL_EXTENSIONS).filter(
+		(name) =>
+			(name === 'f16' && halfSlot) ||
+			(name === 'subgroups' && subgroupIdRequired) ||
+			variants.some((variant) => variant?.extensions?.some((ext) => ext === name) === true),
+	)
+	const overrides = Object.entries(program.overrides).map(([name, declaration]) => {
+		const prefix = declaration.id === undefined ? '' : `@id(${declaration.id}) `
+		if (declaration.value === undefined) {
+			return `${prefix}override ${name}: ${declaration.element};`
+		}
+		if (declaration.element === 'bool') {
+			return `${prefix}override ${name}: bool = ${declaration.value ? 'true' : 'false'};`
+		}
+		if (declaration.element === 'u32') {
+			return `${prefix}override ${name}: u32 = ${declaration.value}u;`
+		}
+		if (declaration.element === 'i32') {
+			const literal =
+				declaration.value === -2_147_483_648 ? 'bitcast<i32>(0x80000000u)' : `${declaration.value}i`
+			return `${prefix}override ${name}: i32 = ${literal};`
+		}
+		const text = Object.is(declaration.value, -0) ? '-0.0' : String(declaration.value)
+		const literal =
+			text.includes('.') || text.includes('e') || text.includes('E') ? text : `${text}.0`
+		return `${prefix}override ${name}: f32 = ${literal};`
+	})
 	const subgroupsEnabled = enabled.includes('subgroups')
-	const dispatchSubgroup = subgroupsEnabled ? ['\t@builtin(subgroup_size) subgroup_size: u32,'] : []
-	const invocationSubgroup = subgroupsEnabled
-		? ['\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,']
-		: []
+	const dispatchSubgroup = [
+		...(subgroupsEnabled ? ['\t@builtin(subgroup_size) subgroup_size: u32,'] : []),
+		...(subgroupIdRequired ? ['\t@builtin(num_subgroups) num_subgroups: u32,'] : []),
+	]
+	const invocationSubgroup = [
+		...(subgroupsEnabled
+			? ['\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,']
+			: []),
+		...(subgroupIdRequired ? ['\t@builtin(subgroup_id) subgroup_id: u32,'] : []),
+	]
 	const dispatch = [
 		'struct Dispatch {',
 		'\t@builtin(workgroup_id) workgroup_id: vec3u,',
@@ -139,7 +242,6 @@ export function collectWGSLSections(
 		),
 		`@group(1) @binding(0) var<uniform> ${program.uniform.name}: ${program.uniform.struct.name};`,
 	]
-	const [x, y, z] = program.entry.size
 	const entry = [
 		`@compute @workgroup_size(${x}, ${y}, ${z})`,
 		`fn ${program.entry.name}(invocation: Invocation, dispatch: Dispatch) {`,
@@ -147,7 +249,9 @@ export function collectWGSLSections(
 		'}',
 	]
 	const parts: ReadonlyArray<readonly [role: WGSLSectionRole, name: string, source: string]> = [
+		['requires', 'requires', required.map((name) => `requires ${name};`).join('\n')],
 		['enable', 'enable', enabled.map((name) => `enable ${name};`).join('\n')],
+		['override', 'override', overrides.join('\n')],
 		['struct', program.uniform.struct.name, program.uniform.struct.source],
 		['dispatch', 'Dispatch', dispatch.join('\n')],
 		['invocation', 'Invocation', invocation.join('\n')],
@@ -172,36 +276,23 @@ export function collectWGSLSections(
 }
 
 /**
- * Renders a program's complete WGSL text for one set of active extensions.
+ * Renders a program's complete WGSL text for one render capability set.
  *
  * @remarks
- * The text holds, in order: an `enable` directive for each extension a linked fragment's active
- * variant names, in `WGSL_EXTENSIONS` order; the uniform struct declaration; the `Dispatch` struct,
- * which carries the workgroup-uniform builtins `workgroup_id` and `num_workgroups`, plus
- * `subgroup_size` when `enable subgroups;` is emitted; the `Invocation` struct, which carries the
- * per-lane builtin `local_invocation_index`, plus `subgroup_invocation_id` when `enable subgroups;`
- * is emitted; one
- * `@group(0) @binding(N)` storage line per slot in declaration order and the `@group(1) @binding(0)`
- * uniform line; each linked fragment's active body, unchanged; and the entry function
- * `fn <entry>(invocation: Invocation, dispatch: Dispatch)`. The split lets a helper that takes only
- * `dispatch` return early before a barrier without a per-lane value reaching that condition. A
- * fragment's variant is active when `extensions` switches its extension on. The text joins the
- * `source` of each `collectWGSLSections` section with one blank line, so the two never disagree.
+ * Joins the `source` of each `collectWGSLSections` section with one blank line and terminates with
+ * a line feed, so `renderWGSLProgram` and `collectWGSLSections` never disagree.
  *
  * @param program - The program to render
- * @param extensions - Whether each extension is active
+ * @param options - The active extensions, language extensions, subgroup bounds, and linearity flag
  * @returns The WGSL text, ending in a line feed
  *
  * @example
  * ```ts
- * renderWGSLProgram(program, { f16: false, subgroups: false }).startsWith('struct Shape {') // true
+ * renderWGSLProgram(program).startsWith('struct Shape {') // true
  * ```
  */
-export function renderWGSLProgram(
-	program: WGSLProgram,
-	extensions: Readonly<Record<WGSLExtension, boolean>>,
-): string {
-	const sections = collectWGSLSections(program, extensions)
+export function renderWGSLProgram(program: WGSLProgram, options?: WGSLRenderOptions): string {
+	const sections = collectWGSLSections(program, options)
 	return `${sections.map((section) => section.source).join('\n\n')}\n`
 }
 
@@ -209,39 +300,43 @@ export function renderWGSLProgram(
  * Renders one fragment and every fragment it reaches as WGSL text a tool or a test can compile beside its own entry.
  *
  * @remarks
- * The text holds the sections `collectWGSLSections` gives a program that links only `[fragment]`,
- * keeping the `enable` directives, the `Dispatch` struct, with its `subgroup_size` member when
- * `enable subgroups;` is emitted, the `Invocation` struct, with its `subgroup_invocation_id` member
- * when `enable subgroups;` is emitted, and each linked fragment's active body
- * that is not empty, in dependency order. It leaves out the uniform struct, the binding lines, and
- * the entry function, so the text holds no `@group`, `@binding`, or `@compute` attribute. Thrown with
- * code `VALIDATION` when the linker finds two distinct fragments of one name or a cycle.
+ * Builds a synthetic program whose entry size is `[fragment.workgroup ?? 1, 1, 1]` when
+ * `options?.linear !== false` or `[1, fragment.workgroup ?? 1, 1]` when `options?.linear === false`,
+ * delegates to `collectWGSLSections`, and keeps only `requires`, `enable`, `dispatch`, `invocation`,
+ * and `fragment` sections. Leaves out the uniform struct, overrides, bindings, and entry function.
+ * Thrown with code `VALIDATION` when the linker finds two distinct fragments of one name or a cycle.
  *
  * @param fragment - The fragment to render
- * @param extensions - Whether each extension is active
+ * @param options - The active extensions, language extensions, subgroup bounds, and linearity flag
  * @returns The WGSL text, ending in a line feed
  *
  * @example
  * ```ts
- * renderWGSLFragment(WGSL_HALF, { f16: false, subgroups: false }).endsWith('}\n') // true
+ * renderWGSLFragment(WGSL_HALF).endsWith('}\n') // true
  * ```
  */
-export function renderWGSLFragment(
-	fragment: WGSLFragment,
-	extensions: Readonly<Record<WGSLExtension, boolean>>,
-): string {
+export function renderWGSLFragment(fragment: WGSLFragment, options?: WGSLRenderOptions): string {
+	const count = fragment.workgroup ?? 1
+	const size: WGSLGrid = (options?.linear ?? true) ? [count, 1, 1] : [1, count, 1]
 	const program: WGSLProgram = {
 		name: fragment.name,
-		entry: { name: fragment.name, size: [1, 1, 1], source: '' },
+		entry: { name: fragment.name, size, source: '' },
 		slots: {},
 		uniform: {
 			name: fragment.name,
 			struct: { name: '', fields: {}, size: 0, offsets: {}, members: [], source: '' },
 		},
+		overrides: {},
 		fragments: collectWGSLFragments([fragment]),
 	}
-	const roles: readonly WGSLSectionRole[] = ['enable', 'dispatch', 'invocation', 'fragment']
-	const sections = collectWGSLSections(program, extensions).filter((section) =>
+	const roles: readonly WGSLSectionRole[] = [
+		'requires',
+		'enable',
+		'dispatch',
+		'invocation',
+		'fragment',
+	]
+	const sections = collectWGSLSections(program, options).filter((section) =>
 		roles.includes(section.role),
 	)
 	return `${sections.map((section) => section.source).join('\n\n')}\n`
@@ -452,6 +547,134 @@ export function packWGSLBytes(values: readonly [number, number, number, number])
 }
 
 /**
+ * Encodes an `f32` value into an order-preserving `u32` key, as `encodeFloatOrder` in `WGSL_ORDER` does.
+ *
+ * @remarks
+ * Rounds `value` to `f32`, canonicalizes every `NaN` to quiet `0x7fc00000` (encoded as
+ * `0xffc00000`), and maps IEEE-754 total order (`-Infinity < ... < -0.0 < +0.0 < ... < +Infinity`)
+ * bijectively into `u32` unsigned order. Thrown with code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The floating-point value to encode
+ * @returns The order-preserving unsigned 32-bit key
+ *
+ * @example
+ * ```ts
+ * encodeWGSLFloatOrder(-0) < encodeWGSLFloatOrder(0) // true
+ * ```
+ */
+export function encodeWGSLFloatOrder(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(`A value to encode must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	const view = new DataView(new ArrayBuffer(4))
+	view.setFloat32(0, value)
+	const raw = Number.isNaN(value) ? 0x7fc0_0000 : view.getUint32(0)
+	const mask = (raw & 0x8000_0000) !== 0 ? 0xffff_ffff : 0x8000_0000
+	return (raw ^ mask) >>> 0
+}
+
+/**
+ * Decodes an order-preserving `u32` key back to its `f32` value, as `decodeFloatOrder` in `WGSL_ORDER` does.
+ *
+ * @remarks
+ * Inverts `encodeWGSLFloatOrder` bit-for-bit across all non-NaN `f32` values (including `-0` and
+ * `+0`) and returns `NaN` for NaN keys. Thrown with code `ARGUMENT` when `bits` is not an integer
+ * from `0` to `0xffffffff`.
+ *
+ * @param bits - The order-preserving unsigned 32-bit key
+ * @returns The decoded `f32` value
+ *
+ * @example
+ * ```ts
+ * decodeWGSLFloatOrder(encodeWGSLFloatOrder(-1.5)) // -1.5
+ * ```
+ */
+export function decodeWGSLFloatOrder(bits: number): number {
+	if (!isSafeInteger(bits) || bits < 0 || bits > 0xffff_ffff) {
+		throw new WGSLError(
+			`An encoded float key must be an integer from 0 to 0xffffffff; received ${preview(bits)}.`,
+			{ code: 'ARGUMENT', context: { bits } },
+		)
+	}
+	const mask = (bits & 0x8000_0000) !== 0 ? 0x8000_0000 : 0xffff_ffff
+	const view = new DataView(new ArrayBuffer(4))
+	view.setUint32(0, (bits ^ mask) >>> 0)
+	return view.getFloat32(0)
+}
+
+/**
+ * Computes one 10-round Random123 Philox4x32 output block, as `computePhilox` in `WGSL_RANDOM` does.
+ *
+ * @remarks
+ * Uses exact 32-by-32-to-64-bit multiplication (`0xd2511f53` and `0xcd9e8d57`) and Weyl key schedule
+ * (`0x9e3779b9` and `0xbb67ae85`), matching the official Random123 known-answer vectors bit-for-bit.
+ * Thrown with code `ARGUMENT` when `counter` is not 4 unsigned 32-bit integers or `key` is not 2
+ * unsigned 32-bit integers.
+ *
+ * @param counter - The 4-word 128-bit counter
+ * @param key - The 2-word 64-bit key
+ * @returns The 4 unsigned 32-bit output words, frozen
+ *
+ * @example
+ * ```ts
+ * computeWGSLPhilox([0, 0, 0, 0], [0, 0])[0] // 0x6627e8d5
+ * ```
+ */
+export function computeWGSLPhilox(
+	counter: readonly [number, number, number, number],
+	key: readonly [number, number],
+): readonly [number, number, number, number] {
+	if (
+		!isArray(counter) ||
+		counter.length !== 4 ||
+		!counter.every((word) => isSafeInteger(word) && word >= 0 && word <= 0xffff_ffff)
+	) {
+		throw new WGSLError(
+			`A Philox counter must be 4 integers, each from 0 to 0xffffffff; received ${preview(counter)}.`,
+			{ code: 'ARGUMENT', context: { counter } },
+		)
+	}
+	if (
+		!isArray(key) ||
+		key.length !== 2 ||
+		!key.every((word) => isSafeInteger(word) && word >= 0 && word <= 0xffff_ffff)
+	) {
+		throw new WGSLError(
+			`A Philox key must be 2 integers, each from 0 to 0xffffffff; received ${preview(key)}.`,
+			{ code: 'ARGUMENT', context: { key } },
+		)
+	}
+	const [x0, x1, x2, x3] = counter
+	const [k0, k1] = key
+	const [out0, out1, out2, out3] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].reduce<
+		readonly [number, number, number, number, number, number]
+	>(
+		([c0, c1, c2, c3, key0, key1]) => {
+			const p0 = 0xd251_1f53n * BigInt(c0)
+			const p1 = 0xcd9e_8d57n * BigInt(c2)
+			const hi0 = Number((p0 >> 32n) & 0xffff_ffffn)
+			const lo0 = Number(p0 & 0xffff_ffffn)
+			const hi1 = Number((p1 >> 32n) & 0xffff_ffffn)
+			const lo1 = Number(p1 & 0xffff_ffffn)
+			return [
+				(hi1 ^ c1 ^ key0) >>> 0,
+				lo1 >>> 0,
+				(hi0 ^ c3 ^ key1) >>> 0,
+				lo0 >>> 0,
+				(key0 + 0x9e37_79b9) >>> 0,
+				(key1 + 0xbb67_ae85) >>> 0,
+			]
+		},
+		[x0, x1, x2, x3, k0, k1],
+	)
+	const result: readonly [number, number, number, number] = [out0, out1, out2, out3]
+	return Object.freeze(result)
+}
+
+/**
  * Computes a dispatch's workgroup counts for a total: the x axis up to the limit, then the y axis.
  *
  * @remarks
@@ -460,7 +683,8 @@ export function packWGSLBytes(values: readonly [number, number, number, number])
  * `WGSL_PLACE` fragment declares as `readPlace(dispatch: Dispatch)`, so a workgroup past the total
  * finds no work. A total of 0 gives one workgroup. Thrown with code
  * `ARGUMENT` when `total` is not a non-negative safe integer, `-0` included, or `limit` is not a
- * positive safe integer, and with code `LIMIT` when the total passes `limit * limit`.
+ * positive safe integer, and with code `LIMIT` when the grid exceeds `limit` on `y`, exceeds a
+ * `u32` axis count, or makes `x * y` exceed `2^32` (which would wrap `readPlace`).
  *
  * @param total - The number of workgroups
  * @param limit - The device's `maxComputeWorkgroupsPerDimension`
@@ -486,9 +710,10 @@ export function computeWGSLGrid(total: number, limit: number): WGSLGrid {
 	}
 	const x = Math.max(1, Math.min(total, limit))
 	const y = Math.max(1, Math.ceil(total / x))
-	if (y > limit) {
+	if (y > limit || x > 0xffff_ffff || x * y > 0x1_0000_0000) {
+		const cap = limit <= 65_536 ? limit * limit : 0x1_0000_0000
 		throw new WGSLError(
-			`A dispatch of ${total} workgroups passes the limit of ${limit} on each of two axes; split it into dispatches of at most ${limit * limit} workgroups.`,
+			`A dispatch of ${total} workgroups passes the two-axis u32 grid limit under ${limit} per axis; split it into dispatches of at most ${cap} workgroups.`,
 			{ code: 'LIMIT', context: { total, limit } },
 		)
 	}

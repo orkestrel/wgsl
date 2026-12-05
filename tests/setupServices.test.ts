@@ -82,10 +82,10 @@ import {
 } from './setupServices.js'
 
 describe('resolveDawnLaunch', () => {
-	it('returns the chromium channel in headless mode with the WebGPU argument by default', () => {
+	it('returns the chromium channel in headless mode with the WebGPU arguments by default', () => {
 		expect(resolveDawnLaunch({})).toStrictEqual({
 			headless: true,
-			args: ['--enable-unsafe-webgpu'],
+			args: ['--enable-unsafe-webgpu', '--force_high_performance_gpu'],
 			channel: 'chromium',
 		})
 	})
@@ -98,7 +98,7 @@ describe('resolveDawnLaunch', () => {
 			}),
 		).toStrictEqual({
 			headless: true,
-			args: ['--enable-unsafe-webgpu'],
+			args: ['--enable-unsafe-webgpu', '--force_high_performance_gpu'],
 			executablePath: '/opt/chromium/chrome',
 		})
 	})
@@ -106,7 +106,7 @@ describe('resolveDawnLaunch', () => {
 	it('returns PLAYWRIGHT_CHANNEL when no executable path is set', () => {
 		expect(resolveDawnLaunch({ PLAYWRIGHT_CHANNEL: 'msedge' })).toStrictEqual({
 			headless: true,
-			args: ['--enable-unsafe-webgpu'],
+			args: ['--enable-unsafe-webgpu', '--force_high_performance_gpu'],
 			channel: 'msedge',
 		})
 	})
@@ -114,7 +114,11 @@ describe('resolveDawnLaunch', () => {
 	it('ignores empty overrides', () => {
 		expect(
 			resolveDawnLaunch({ PLAYWRIGHT_EXECUTABLE_PATH: '', PLAYWRIGHT_CHANNEL: '' }),
-		).toStrictEqual({ headless: true, args: ['--enable-unsafe-webgpu'], channel: 'chromium' })
+		).toStrictEqual({
+			headless: true,
+			args: ['--enable-unsafe-webgpu', '--force_high_performance_gpu'],
+			channel: 'chromium',
+		})
 	})
 })
 
@@ -370,7 +374,7 @@ describe('executeDawnBatches', () => {
 		)
 		expect(requireValue(first).distinct).toBe(true)
 		expect(requireValue(first).calls.filter((call) => call === 'createBuffer')).toHaveLength(4)
-		expect(requireValue(second).calls.filter((call) => call === 'createBuffer')).toHaveLength(2)
+		expect(requireValue(second).calls.filter((call) => call === 'createBuffer')).toHaveLength(0)
 		expect(requireValue(second).reads).toStrictEqual(requireValue(first).reads)
 		await session.destroy()
 	})

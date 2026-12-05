@@ -658,6 +658,7 @@ describe('WGSLBatch', () => {
 		expect(trace.switches).toBe(1)
 		expect(trace.copies).toBe(1)
 		expect(trace.clears).toBe(1)
+		expect(trace.writes).toBe(0)
 		expect(trace.bytes).toBe(56)
 		expect(trace.flushes).toBe(0)
 		expect(trace.dropped).toBe(0)
@@ -947,5 +948,268 @@ describe('WGSLBatch', () => {
 		await Promise.all([first.execute(), second.execute()])
 		expect(Array.from(new Uint8Array(out0))).toStrictEqual([5, 6, 7, 8])
 		expect(Array.from(new Uint8Array(out1))).toStrictEqual([9, 10, 11, 12])
+	})
+
+	it('`read` coalesces multi-span arrays into one staging buffer and returns frozen caller-owned slices', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device, { trace: { mode: 'pass' } })
+		const first = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const second = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		first.bytes.set(new Uint8Array(Uint32Array.from([1, 2, 3, 4]).buffer), 0)
+		second.bytes.set(new Uint8Array(Uint32Array.from([10, 20]).buffer), 64)
+		first.bytes.set(new Uint8Array(Uint32Array.from([99, 100, 101]).buffer), 128)
+		counter.clear()
+
+		const batch = session.batch()
+		const reading = batch.read([
+			{ buffer: first, size: 16 },
+			{ buffer: second, offset: 64, size: 8 },
+			{ buffer: first, offset: 128, size: 12 },
+		])
+		await batch.execute()
+		const slices = await reading
+
+		const staging = counter.buffers.filter((buffer) => buffer.label === 'wgsl staging')
+		expect(staging).toHaveLength(1)
+		expect(counter.count('createBuffer')).toBe(1)
+		expect(counter.count('buffer.mapAsync')).toBe(1)
+		expect(counter.count('buffer.getMappedRange')).toBe(1)
+		expect(counter.count('buffer.unmap')).toBe(1)
+		expect(counter.copies.calls).toStrictEqual([
+			[first, 0, staging[0], 0, 16],
+			[second, 64, staging[0], 16, 8],
+			[first, 128, staging[0], 24, 12],
+		])
+		expect(Object.isFrozen(slices)).toBe(true)
+		expect(slices).toHaveLength(3)
+		expect(Array.from(new Uint32Array(requireValue(slices[0])))).toStrictEqual([1, 2, 3, 4])
+		expect(Array.from(new Uint32Array(requireValue(slices[1])))).toStrictEqual([10, 20])
+		expect(Array.from(new Uint32Array(requireValue(slices[2])))).toStrictEqual([99, 100, 101])
+		new Uint32Array(requireValue(slices[0])).fill(0)
+		expect(Array.from(new Uint32Array(first.bytes.buffer, 0, 4))).toStrictEqual([1, 2, 3, 4])
+		expect(batch.trace?.bytes).toBe(36)
+	})
+
+	it('`read` refuses malformed span arrays with ARGUMENT and over-limit totals with LIMIT while keeping the open pass', async () => {
+		const counter = new WGSLCounter({ limits: { maxBufferSize: 64 } })
+		const session = createWGSLSession(counter.device, { uniform: { size: 64 } })
+		const statement = await session.prepare(WGSL_FILL_PROGRAM)
+		const buffer = counter.buffer({ size: 64, usage: WGSL_STORAGE_USAGE })
+		const bare = counter.buffer({ size: 64, usage: WGSL_USAGE.storage })
+		const binding = statement.bind({ destination: { buffer } })
+		counter.clear()
+
+		const batch = session.batch()
+		batch.encode(binding, { count: 1 }, [1, 1, 1])
+		const sparse = new Array<{ readonly buffer: GPUBuffer; readonly size: number }>(2)
+		sparse[0] = { buffer, size: 4 }
+		for (const spans of [
+			[],
+			sparse,
+			[null],
+			[{ buffer: bare, size: 4 }],
+			[{ buffer, offset: 2, size: 4 }],
+			[{ buffer, offset: 0, size: 2 }],
+			[{ buffer, offset: 60, size: 8 }],
+		]) {
+			expect(() => Reflect.apply(batch.read, batch, [spans])).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT' }),
+			)
+		}
+		expect(() =>
+			batch.read([
+				{ buffer, offset: 0, size: 40 },
+				{ buffer, offset: 0, size: 32 },
+			]),
+		).toThrow(expect.objectContaining({ code: 'LIMIT', context: { size: 72, limit: 64 } }))
+		const oversized = counter.buffer({ size: 128, usage: WGSL_STORAGE_USAGE })
+		expect(() => batch.read(oversized, 0, 80)).toThrow(
+			expect.objectContaining({ code: 'LIMIT', context: { size: 80, limit: 64 } }),
+		)
+		expect(counter.count('pass.end')).toBe(0)
+		expect(counter.count('encoder.copyBufferToBuffer')).toBe(0)
+		batch.abort()
+	})
+
+	it('`write` flushes earlier commands before queue.writeBuffer, accepts every byte source, and records trace counts', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device, { trace: { mode: 'pass' } })
+		const statement = await session.prepare(WGSL_FILL_PROGRAM)
+		const target = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const binding = statement.bind({ destination: { buffer: target } })
+		counter.clear()
+
+		const raw = new ArrayBuffer(16)
+		new Uint32Array(raw).set([1, 2, 3, 4])
+		const view = new Uint32Array([10, 20, 30, 40]).subarray(1, 3)
+		const floats = Float32Array.from([1.5, -2.5])
+		const dataView = new DataView(new Uint32Array([0, 77, 88, 0]).buffer, 4, 8)
+
+		const batch = session.batch()
+		batch.encode(binding, { count: 1 }, [1, 1, 1])
+		batch.write({ buffer: target, offset: 0 }, raw)
+		batch.write({ buffer: target, offset: 16 }, view)
+		batch.write({ buffer: target, offset: 24 }, floats)
+		batch.write({ buffer: target, offset: 32 }, dataView)
+		batch.encode(binding, { count: 2 }, [1, 1, 1])
+
+		const order = counter.calls.calls
+			.map(([method]) => method)
+			.filter(
+				(method) =>
+					method === 'pass.end' ||
+					method === 'encoder.finish' ||
+					method === 'queue.submit' ||
+					method === 'queue.writeBuffer',
+			)
+		expect(order.slice(0, 8)).toStrictEqual([
+			'pass.end',
+			'queue.writeBuffer',
+			'encoder.finish',
+			'queue.submit',
+			'queue.writeBuffer',
+			'queue.writeBuffer',
+			'queue.writeBuffer',
+			'queue.writeBuffer',
+		])
+		await batch.execute()
+		expect(Array.from(new Uint32Array(target.bytes.buffer, 0, 10))).toStrictEqual([
+			1, 2, 3, 4, 20, 30, 0x3fc0_0000, 0xc020_0000, 77, 88,
+		])
+		const trace = requireValue(batch.trace, 'write trace')
+		expect(trace.writes).toBe(4)
+		expect(trace.flushes).toBe(1)
+		expect(trace.bytes).toBe(40)
+		expect(trace.passes).toStrictEqual([
+			{ index: 0, dispatches: 1, switches: 0, cause: 'write' },
+			{ index: 1, dispatches: 1, switches: 0, cause: 'submit' },
+		])
+	})
+
+	it('`write` skips flushing when nothing was recorded and scopes queue.writeBuffer errors onto the session', async () => {
+		const cleanCounter = new WGSLCounter()
+		const cleanSession = createWGSLSession(cleanCounter.device, { trace: { mode: 'pass' } })
+		const cleanBuffer = cleanCounter.buffer({ size: 64, usage: WGSL_STORAGE_USAGE })
+		cleanCounter.clear()
+		const cleanBatch = cleanSession.batch()
+		cleanBatch.write({ buffer: cleanBuffer }, Uint8Array.from([1, 2, 3, 4]))
+		await cleanBatch.execute()
+		expect(cleanCounter.count('queue.submit')).toBe(0)
+		expect(cleanCounter.count('queue.writeBuffer')).toBe(1)
+		expect(cleanBatch.trace?.flushes).toBe(0)
+		expect(cleanBatch.trace?.writes).toBe(1)
+		expect(cleanBatch.trace?.bytes).toBe(4)
+
+		const faultCounter = new WGSLCounter()
+		const faultSession = createWGSLSession(faultCounter.device)
+		const faultBuffer = faultCounter.buffer({ size: 64, usage: WGSL_STORAGE_USAGE })
+		const faultBatch = faultSession.batch()
+		faultCounter.raise('validation', 'The write failed.', 'write')
+		faultBatch.write({ buffer: faultBuffer }, Uint32Array.from([9]))
+		await expect(faultBatch.execute()).rejects.toMatchObject({
+			code: 'VALIDATION',
+			context: { filter: 'validation', message: 'The write failed.' },
+		})
+		expect(faultSession.status).toBe('failed')
+	})
+
+	it('`write` refuses invalid destinations, byte sources, and lifecycle states without closing an open pass', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		const statement = await session.prepare(WGSL_FILL_PROGRAM)
+		const buffer = counter.buffer({ size: 64, usage: WGSL_STORAGE_USAGE })
+		const bare = counter.buffer({ size: 64, usage: WGSL_USAGE.storage | WGSL_USAGE.source })
+		const binding = statement.bind({ destination: { buffer } })
+		counter.clear()
+
+		const batch = session.batch()
+		batch.encode(binding, { count: 1 }, [1, 1, 1])
+		for (const args of [
+			[null, new ArrayBuffer(4)],
+			[{ buffer: bare }, new ArrayBuffer(4)],
+			[{ buffer, offset: 2 }, new ArrayBuffer(4)],
+			[{ buffer, offset: -4 }, new ArrayBuffer(4)],
+			[{ buffer }, 'bytes'],
+			[{ buffer }, null],
+			[{ buffer }, new ArrayBuffer(0)],
+			[{ buffer }, new ArrayBuffer(2)],
+			[{ buffer }, new ArrayBuffer(6)],
+			[{ buffer, offset: 60 }, new ArrayBuffer(8)],
+		]) {
+			expect(() => Reflect.apply(batch.write, batch, args)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT' }),
+			)
+		}
+		expect(counter.count('pass.end')).toBe(0)
+		expect(counter.count('queue.writeBuffer')).toBe(0)
+
+		batch.submit()
+		expect(() => batch.write({ buffer }, new ArrayBuffer(4))).toThrow(
+			expect.objectContaining({ code: 'VALIDATION', context: { status: 'submitted' } }),
+		)
+		await batch.execute()
+
+		const aborted = session.batch()
+		aborted.abort()
+		expect(() => aborted.write({ buffer }, new ArrayBuffer(4))).toThrow(
+			expect.objectContaining({ code: 'VALIDATION', context: { status: 'aborted' } }),
+		)
+	})
+
+	it('`abort` restores unsubmitted staging at once and defers flushed staging until earlier submissions drain', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const batch = session.batch()
+		const flushedRead = batch.read(buffer, 0, 16)
+		counter.hold()
+		batch.flush()
+		const unsubmittedRead = batch.read(buffer, 16, 16)
+		const [flushedStaging, unsubmittedStaging] = counter.buffers.filter(
+			(candidate) => candidate.label === 'wgsl staging',
+		)
+		expect(flushedStaging).toBeDefined()
+		expect(unsubmittedStaging).toBeDefined()
+
+		batch.abort()
+		await expect(flushedRead).rejects.toMatchObject({ code: 'ABORT' })
+		await expect(unsubmittedRead).rejects.toMatchObject({ code: 'ABORT' })
+
+		const next = session.batch()
+		const firstNext = next.read(buffer, 0, 16)
+		const secondNext = next.read(buffer, 16, 16)
+		const nextTargets = counter.copies.calls.slice(-2).map(([, , destination]) => destination)
+		expect(nextTargets).toContain(unsubmittedStaging)
+		expect(nextTargets).not.toContain(flushedStaging)
+
+		counter.release()
+		await next.execute()
+		await Promise.all([firstNext, secondNext])
+
+		const after = session.batch()
+		const reads = [0, 16, 32].map((offset) => after.read(buffer, offset, 16))
+		const afterTargets = counter.copies.calls.slice(-3).map(([, , destination]) => destination)
+		expect(afterTargets).toContain(flushedStaging)
+		await after.execute()
+		await Promise.all(reads)
+	})
+
+	it('`abort` skips mapped slicing after submit while keeping submitted true and unmapping cleanly', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		const buffer = counter.buffer({ size: 64, usage: WGSL_STORAGE_USAGE })
+		buffer.bytes.set([1, 2, 3, 4], 0)
+		counter.hold()
+		const batch = session.batch()
+		const read = batch.read(buffer, 0, 4)
+		batch.submit()
+		batch.abort()
+		expect(batch.submitted).toBe(true)
+		counter.release()
+		await expect(read).rejects.toMatchObject({ code: 'ABORT' })
+		await batch.execute()
+		expect(counter.count('buffer.getMappedRange')).toBe(0)
+		const staging = requireValue(counter.buffers.find((b) => b.label === 'wgsl staging'))
+		expect(staging.mapState).toBe('unmapped')
 	})
 })

@@ -1,26 +1,39 @@
-import type { WGSLProgram } from '@src/core'
+import type { WGSLFragment, WGSLProgram, WGSLRenderOptions } from '@src/core'
 import {
 	collectWGSLFragments,
 	collectWGSLSections,
 	computeWGSLGrid,
 	computeWGSLOffset,
+	computeWGSLPhilox,
 	createWGSLFragment,
 	createWGSLProgram,
 	createWGSLStruct,
+	decodeWGSLFloatOrder,
+	encodeWGSLFloatOrder,
 	narrowWGSLBFloat,
 	narrowWGSLHalf,
 	packWGSLBytes,
 	renderWGSLFragment,
 	renderWGSLProgram,
+	resolveWGSLVariant,
 	unpackWGSLBytes,
+	WGSL_BFLOAT,
+	WGSL_BYTES,
+	WGSL_COMPENSATED,
+	WGSL_EFT,
+	WGSL_FLOAT,
 	WGSL_HALF,
+	WGSL_HASH,
 	WGSL_JOIN,
 	WGSL_MATH,
+	WGSL_ORDER,
 	WGSL_PEAK,
 	WGSL_PLACE,
-	WGSL_ROW,
+	WGSL_RANDOM,
 	WGSL_SECTION_ROLES,
 	WGSL_SUM,
+	WGSL_TILE,
+	WGSL_WELFORD,
 	widenWGSLBFloat,
 	widenWGSLHalf,
 } from '@src/core'
@@ -29,10 +42,15 @@ import { describe, expect, it } from 'vitest'
 import {
 	computeWGSLFloats,
 	computeWGSLWords,
+	createWGSLCycle,
 	WGSL_BFLOAT_WORDS,
 	WGSL_BYTES_WORDS,
 	WGSL_COMPOSED_PROGRAM,
+	WGSL_DIAMOND_BASE,
+	WGSL_DIAMOND_LEFT,
 	WGSL_DIAMOND_PROGRAM,
+	WGSL_DIAMOND_RIGHT,
+	WGSL_DIAMOND_TOP,
 	WGSL_HALF_CASES,
 	WGSL_HALF_PROGRAM,
 	WGSL_JOIN_PROGRAM,
@@ -42,28 +60,46 @@ import {
 	WGSL_SPLIT_PROGRAM,
 	WGSL_SUM_PROGRAM,
 	WGSL_WIDE_PROGRAM,
-	createWGSLCycle,
-	WGSL_DIAMOND_BASE,
-	WGSL_DIAMOND_LEFT,
-	WGSL_DIAMOND_RIGHT,
-	WGSL_DIAMOND_TOP,
 } from '../../setup.js'
 
 const HALF = createWGSLFragment({
 	name: 'half',
 	source: 'fn half(value: f32) -> f32 { return value * 0.5; }',
-	variant: {
-		extension: 'f16',
-		source: 'fn half(value: f32) -> f32 { return f32(f16(value) * 0.5h); }',
-	},
+	variants: [
+		{
+			extensions: ['f16'],
+			source: 'fn half(value: f32) -> f32 { return f32(f16(value) * 0.5h); }',
+		},
+	],
 })
 const TOTAL = createWGSLFragment({
 	name: 'total',
 	source: 'fn total(value: f32, invocation: Invocation) -> f32 { return value; }',
-	variant: {
-		extension: 'subgroups',
-		source: 'fn total(value: f32, invocation: Invocation) -> f32 { return subgroupAdd(value); }',
-	},
+	variants: [
+		{
+			extensions: ['subgroups'],
+			source: 'fn total(value: f32, invocation: Invocation) -> f32 { return subgroupAdd(value); }',
+		},
+	],
+})
+const SUBGROUP_ID_FRAG = createWGSLFragment({
+	name: 'sgIdFrag',
+	source: 'fn sgIdFrag(invocation: Invocation, dispatch: Dispatch) -> u32 { return 0u; }',
+	variants: [
+		{
+			extensions: ['subgroups'],
+			languages: ['subgroup_id'],
+			linear: true,
+			source:
+				'fn sgIdFrag(invocation: Invocation, dispatch: Dispatch) -> u32 { return invocation.subgroup_id + dispatch.num_subgroups; }',
+		},
+		{
+			extensions: ['subgroups'],
+			languages: ['subgroup_id'],
+			source:
+				'fn sgIdFrag(invocation: Invocation, dispatch: Dispatch) -> u32 { return dispatch.num_subgroups; }',
+		},
+	],
 })
 const SHAPE = createWGSLStruct('Shape', { rows: 'u32', scale: 'f32' })
 const SLOTS = Object.freeze({
@@ -113,7 +149,7 @@ const BLANK = createWGSLFragment({ name: 'blank', source: '' })
 const GONE = createWGSLFragment({
 	name: 'gone',
 	source: 'fn gone() {}',
-	variant: { extension: 'f16', source: '' },
+	variants: [{ extensions: ['f16'], source: '' }],
 })
 const HOLLOW = createWGSLProgram({
 	name: 'hollow',
@@ -122,11 +158,22 @@ const HOLLOW = createWGSLProgram({
 	uniform: { name: 'shape', struct: SHAPE },
 	uses: [BLANK, GONE, SQUARE],
 })
-const EXTENSION_SETS = Object.freeze([
-	{ f16: false, subgroups: false },
-	{ f16: true, subgroups: false },
-	{ f16: false, subgroups: true },
-	{ f16: true, subgroups: true },
+const OPTION_SETS: readonly WGSLRenderOptions[] = Object.freeze([
+	{},
+	{ extensions: { f16: false, subgroups: false } },
+	{ extensions: { f16: true, subgroups: false } },
+	{ extensions: { f16: false, subgroups: true } },
+	{ extensions: { f16: true, subgroups: true } },
+	{
+		extensions: { f16: true, subgroups: true },
+		languages: { packed_4x8_integer_dot_product: true, subgroup_id: true },
+		subgroup: { minimum: 32, maximum: 32 },
+	},
+	{
+		extensions: { f16: true, subgroups: true },
+		languages: { packed_4x8_integer_dot_product: true, subgroup_id: true },
+		linear: false,
+	},
 ])
 const DISPATCH_TEXT = [
 	'struct Dispatch {',
@@ -141,6 +188,14 @@ const SUBGROUP_DISPATCH_TEXT = [
 	'\t@builtin(subgroup_size) subgroup_size: u32,',
 	'}',
 ].join('\n')
+const SUBGROUP_ID_DISPATCH_TEXT = [
+	'struct Dispatch {',
+	'\t@builtin(workgroup_id) workgroup_id: vec3u,',
+	'\t@builtin(num_workgroups) num_workgroups: vec3u,',
+	'\t@builtin(subgroup_size) subgroup_size: u32,',
+	'\t@builtin(num_subgroups) num_subgroups: u32,',
+	'}',
+].join('\n')
 const INVOCATION_TEXT = [
 	'struct Invocation {',
 	'\t@builtin(local_invocation_index) local_invocation_index: u32,',
@@ -150,6 +205,13 @@ const SUBGROUP_INVOCATION_TEXT = [
 	'struct Invocation {',
 	'\t@builtin(local_invocation_index) local_invocation_index: u32,',
 	'\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,',
+	'}',
+].join('\n')
+const SUBGROUP_ID_INVOCATION_TEXT = [
+	'struct Invocation {',
+	'\t@builtin(local_invocation_index) local_invocation_index: u32,',
+	'\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,',
+	'\t@builtin(subgroup_id) subgroup_id: u32,',
 	'}',
 ].join('\n')
 
@@ -190,6 +252,8 @@ describe('computeWGSLGrid', () => {
 		{ total: 65_535, limit: 65_535, expected: [65_535, 1, 1] },
 		{ total: 70_000, limit: 65_535, expected: [65_535, 2, 1] },
 		{ total: 65_535 * 65_535, limit: 65_535, expected: [65_535, 65_535, 1] },
+		{ total: 65_536 * 65_536, limit: 65_536, expected: [65_536, 65_536, 1] },
+		{ total: 0xffff_ffff, limit: 0xffff_ffff, expected: [0xffff_ffff, 1, 1] },
 		{ total: 10, limit: 4, expected: [4, 3, 1] },
 	])('splits $total workgroups under a limit of $limit', ({ total, limit, expected }) => {
 		const grid = computeWGSLGrid(total, limit)
@@ -197,9 +261,21 @@ describe('computeWGSLGrid', () => {
 		expect(Object.isFrozen(grid)).toBe(true)
 	})
 
-	it('refuses a total past the limit squared with LIMIT', () => {
+	it('refuses a total past the limit squared or past u32 readPlace bounds with LIMIT', () => {
 		expect(() => computeWGSLGrid(17, 4)).toThrow(
 			expect.objectContaining({ code: 'LIMIT', context: { total: 17, limit: 4 } }),
+		)
+		expect(() => computeWGSLGrid(0x1_0000_0001, 100_000)).toThrow(
+			expect.objectContaining({ code: 'LIMIT', context: { total: 0x1_0000_0001, limit: 100_000 } }),
+		)
+		expect(() => computeWGSLGrid(0x1_0000_0000, 100_000)).toThrow(
+			expect.objectContaining({ code: 'LIMIT', context: { total: 0x1_0000_0000, limit: 100_000 } }),
+		)
+		expect(() => computeWGSLGrid(0x1_0000_0000, 0x1_0000_0000)).toThrow(
+			expect.objectContaining({
+				code: 'LIMIT',
+				context: { total: 0x1_0000_0000, limit: 0x1_0000_0000 },
+			}),
 		)
 	})
 
@@ -261,6 +337,133 @@ describe('collectWGSLFragments', () => {
 	})
 })
 
+describe('resolveWGSLVariant', () => {
+	it('picks the first matching variant in declaration order across extensions, languages, subgroup bounds, and linearity', () => {
+		const tiered = createWGSLFragment({
+			name: 'tiered',
+			source: 'fn tiered() -> u32 { return 0u; }',
+			variants: [
+				{
+					extensions: ['subgroups'],
+					subgroup: { minimum: 32, maximum: 32 },
+					linear: true,
+					source: 'fn tiered() -> u32 { return 1u; }',
+				},
+				{
+					extensions: ['subgroups'],
+					languages: ['subgroup_id'],
+					subgroup: { minimum: 16 },
+					source: 'fn tiered() -> u32 { return 2u; }',
+				},
+				{
+					extensions: ['subgroups'],
+					source: 'fn tiered() -> u32 { return 3u; }',
+				},
+			],
+		})
+		expect(resolveWGSLVariant(tiered)).toBeUndefined()
+		expect(
+			resolveWGSLVariant(tiered, {
+				extensions: { subgroups: true },
+				subgroup: { minimum: 32, maximum: 32 },
+			})?.source,
+		).toBe('fn tiered() -> u32 { return 1u; }')
+		expect(
+			resolveWGSLVariant(tiered, {
+				extensions: { subgroups: true },
+				languages: { subgroup_id: true },
+				subgroup: { minimum: 32, maximum: 32 },
+				linear: false,
+			})?.source,
+		).toBe('fn tiered() -> u32 { return 2u; }')
+		expect(
+			resolveWGSLVariant(tiered, {
+				extensions: { subgroups: true },
+				languages: { subgroup_id: true },
+				subgroup: { minimum: 16, maximum: 64 },
+			})?.source,
+		).toBe('fn tiered() -> u32 { return 2u; }')
+		expect(
+			resolveWGSLVariant(tiered, {
+				extensions: { subgroups: true },
+				languages: { subgroup_id: true },
+				subgroup: { minimum: 8, maximum: 32 },
+			})?.source,
+		).toBe('fn tiered() -> u32 { return 3u; }')
+		expect(
+			resolveWGSLVariant(tiered, {
+				extensions: { subgroups: true },
+				subgroup: { minimum: 64, maximum: 32 },
+			})?.source,
+		).toBe('fn tiered() -> u32 { return 3u; }')
+	})
+
+	it('skips linear variants when linear is false and accepts them when omitted or true', () => {
+		expect(resolveWGSLVariant(WGSL_JOIN, { extensions: { subgroups: true } })).toBe(
+			WGSL_JOIN.variants[0],
+		)
+		expect(resolveWGSLVariant(WGSL_JOIN, { extensions: { subgroups: true }, linear: true })).toBe(
+			WGSL_JOIN.variants[0],
+		)
+		expect(
+			resolveWGSLVariant(WGSL_JOIN, { extensions: { subgroups: true }, linear: false }),
+		).toBeUndefined()
+	})
+
+	it('requires extensions.subgroups when a raw variant declares subgroup_id or subgroup bounds', () => {
+		const rawSgId: WGSLFragment = Object.freeze({
+			name: 'rawSgId',
+			source: 'fn rawSgId() -> u32 { return 0u; }',
+			uses: Object.freeze([]),
+			variants: Object.freeze([
+				Object.freeze({
+					languages: Object.freeze(['subgroup_id'] as const),
+					source: 'fn rawSgId() -> u32 { return 1u; }',
+				}),
+			]),
+		})
+		const rawBounds: WGSLFragment = Object.freeze({
+			name: 'rawBounds',
+			source: 'fn rawBounds() -> u32 { return 0u; }',
+			uses: Object.freeze([]),
+			variants: Object.freeze([
+				Object.freeze({
+					subgroup: Object.freeze({ minimum: 32, maximum: 32 }),
+					source: 'fn rawBounds() -> u32 { return 1u; }',
+				}),
+			]),
+		})
+		expect(resolveWGSLVariant(rawSgId, { languages: { subgroup_id: true } })).toBeUndefined()
+		expect(
+			resolveWGSLVariant(rawSgId, {
+				extensions: { subgroups: false },
+				languages: { subgroup_id: true },
+			}),
+		).toBeUndefined()
+		expect(
+			resolveWGSLVariant(rawSgId, {
+				extensions: { subgroups: true },
+				languages: { subgroup_id: true },
+			}),
+		).toBe(rawSgId.variants[0])
+		expect(
+			resolveWGSLVariant(rawBounds, { subgroup: { minimum: 32, maximum: 32 } }),
+		).toBeUndefined()
+		expect(
+			resolveWGSLVariant(rawBounds, {
+				extensions: { subgroups: false },
+				subgroup: { minimum: 32, maximum: 32 },
+			}),
+		).toBeUndefined()
+		expect(
+			resolveWGSLVariant(rawBounds, {
+				extensions: { subgroups: true },
+				subgroup: { minimum: 32, maximum: 32 },
+			}),
+		).toBe(rawBounds.variants[0])
+	})
+})
+
 describe('renderWGSLProgram', () => {
 	it('renders the struct, builtins, bindings, fragments, and entry in order', () => {
 		const square = createWGSLFragment({
@@ -278,7 +481,7 @@ describe('renderWGSLProgram', () => {
 			uniform: { name: 'shape', struct: SHAPE },
 			uses: [square],
 		})
-		expect(renderWGSLProgram(program, { f16: true, subgroups: true })).toBe(
+		expect(renderWGSLProgram(program, { extensions: { f16: true, subgroups: true } })).toBe(
 			[
 				'struct Shape {',
 				'\trows: u32,',
@@ -312,7 +515,7 @@ describe('renderWGSLProgram', () => {
 	})
 
 	it('renders a diamond fragment shared by two users exactly once', () => {
-		const text = renderWGSLProgram(DIAMOND, { f16: false, subgroups: false })
+		const text = renderWGSLProgram(DIAMOND)
 		expect(text.split(WGSL_DIAMOND_BASE.source)).toHaveLength(2)
 		expect(text.indexOf(WGSL_DIAMOND_BASE.source)).toBeLessThan(
 			text.indexOf(WGSL_DIAMOND_LEFT.source),
@@ -323,37 +526,114 @@ describe('renderWGSLProgram', () => {
 	})
 
 	it('emits enable f16 before enable subgroups when both variants are active', () => {
-		const text = renderWGSLProgram(VARIANTS, { f16: true, subgroups: true })
+		const text = renderWGSLProgram(VARIANTS, { extensions: { f16: true, subgroups: true } })
 		expect(text.startsWith('enable f16;\nenable subgroups;\n\nstruct Shape {')).toBe(true)
-		expect(text).toContain(requireValue(HALF.variant).source)
-		expect(text).toContain(requireValue(TOTAL.variant).source)
+		expect(text).toContain(requireValue(HALF.variants[0]).source)
+		expect(text).toContain(requireValue(TOTAL.variants[0]).source)
 		expect(text).not.toContain(HALF.source)
 		expect(text).toContain('\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,')
 		expect(text).toContain('\t@builtin(subgroup_size) subgroup_size: u32,')
 	})
 
-	it('keeps subgroup_size on uniform Dispatch and subgroup_invocation_id on per-lane Invocation', () => {
-		const text = renderWGSLProgram(VARIANTS, { f16: false, subgroups: true })
-		expect(text).toContain(
-			[
-				'struct Dispatch {',
-				'\t@builtin(workgroup_id) workgroup_id: vec3u,',
-				'\t@builtin(num_workgroups) num_workgroups: vec3u,',
-				'\t@builtin(subgroup_size) subgroup_size: u32,',
-				'}',
-				'',
-				'struct Invocation {',
-				'\t@builtin(local_invocation_index) local_invocation_index: u32,',
-				'\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,',
-				'}',
-			].join('\n'),
+	it('emits requires before enable and adds subgroup_id builtins when subgroup_id is required', () => {
+		const program = createWGSLProgram({
+			name: 'sgId',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: '\tlet x = sgIdFrag(invocation, dispatch);',
+			},
+			slots: SLOTS,
+			uniform: { name: 'shape', struct: SHAPE },
+			uses: [SUBGROUP_ID_FRAG],
+		})
+		const oneDim = renderWGSLProgram(program, {
+			extensions: { subgroups: true },
+			languages: { subgroup_id: true },
+		})
+		expect(oneDim.startsWith('requires subgroup_id;\n\nenable subgroups;\n\nstruct Shape {')).toBe(
+			true,
 		)
+		expect(oneDim).toContain(SUBGROUP_ID_DISPATCH_TEXT)
+		expect(oneDim).toContain(SUBGROUP_ID_INVOCATION_TEXT)
+		expect(oneDim).toContain(requireValue(SUBGROUP_ID_FRAG.variants[0]).source)
+
+		const twoDimProgram = createWGSLProgram({
+			name: 'sgId2D',
+			entry: { name: 'main', size: [8, 8, 1], source: '\tlet x = sgIdFrag(invocation, dispatch);' },
+			slots: SLOTS,
+			uniform: { name: 'shape', struct: SHAPE },
+			uses: [SUBGROUP_ID_FRAG],
+		})
+		const twoDim = renderWGSLProgram(twoDimProgram, {
+			extensions: { subgroups: true },
+			languages: { subgroup_id: true },
+		})
+		expect(twoDim).toContain(requireValue(SUBGROUP_ID_FRAG.variants[1]).source)
+		expect(twoDim).not.toContain('invocation.subgroup_id +')
+	})
+
+	it('emits enable f16 automatically when a storage slot uses f16, vec2h, or vec4h', () => {
+		for (const element of ['f16', 'vec2h', 'vec4h'] as const) {
+			const program = createWGSLProgram({
+				name: `half_${element}`,
+				entry: { name: 'main', size: [64, 1, 1], source: '' },
+				slots: { dataSlot: { access: 'read_write', element } },
+				uniform: { name: 'shape', struct: SHAPE },
+			})
+			const rendered = renderWGSLProgram(program)
+			expect(rendered.startsWith('enable f16;\n\nstruct Shape {')).toBe(true)
+			expect(rendered).toContain(`var<storage, read_write> dataSlot: array<${element}>;`)
+		}
+	})
+
+	it('emits pipeline-overridable constant declarations with clean WGSL literals and optional ids', () => {
+		const program = createWGSLProgram({
+			name: 'withOverrides',
+			entry: { name: 'main', size: [64, 1, 1], source: '' },
+			slots: SLOTS,
+			uniform: { name: 'shape', struct: SHAPE },
+			overrides: {
+				FLAG: { element: 'bool', value: true, id: 0 },
+				OFF: { element: 'bool', value: false },
+				COUNT: { element: 'u32', value: 64, id: 1 },
+				SHIFT: { element: 'i32', value: -2_147_483_648 },
+				NEG: { element: 'i32', value: -7 },
+				SCALE: { element: 'f32', value: 2 },
+				NEGZERO: { element: 'f32', value: -0 },
+				EPS: { element: 'f32', value: 1e-7 },
+				REQUIRED: { element: 'u32', id: 7 },
+			},
+		})
+		const sections = collectWGSLSections(program)
+		expect(sections[0]).toStrictEqual({
+			role: 'override',
+			name: 'override',
+			source: [
+				'@id(0) override FLAG: bool = true;',
+				'override OFF: bool = false;',
+				'@id(1) override COUNT: u32 = 64u;',
+				'override SHIFT: i32 = bitcast<i32>(0x80000000u);',
+				'override NEG: i32 = -7i;',
+				'override SCALE: f32 = 2.0;',
+				'override NEGZERO: f32 = -0.0;',
+				'override EPS: f32 = 1e-7;',
+				'@id(7) override REQUIRED: u32;',
+			].join('\n'),
+			line: 1,
+			end: 9,
+		})
+	})
+
+	it('keeps subgroup_size on uniform Dispatch and subgroup_invocation_id on per-lane Invocation', () => {
+		const text = renderWGSLProgram(VARIANTS, { extensions: { f16: false, subgroups: true } })
+		expect(text).toContain(`${SUBGROUP_DISPATCH_TEXT}\n\n${SUBGROUP_INVOCATION_TEXT}`)
 		expect(text).toContain('fn main(invocation: Invocation, dispatch: Dispatch) {')
 		expect(text.split('@builtin(workgroup_id)')).toHaveLength(2)
 	})
 
 	it('emits no enable directive and the default bodies when no extension is active', () => {
-		const text = renderWGSLProgram(VARIANTS, { f16: false, subgroups: false })
+		const text = renderWGSLProgram(VARIANTS)
 		expect(text).not.toContain('enable ')
 		expect(text).toContain(HALF.source)
 		expect(text).toContain(TOTAL.source)
@@ -361,31 +641,35 @@ describe('renderWGSLProgram', () => {
 	})
 
 	it('emits only the directive whose variant is active', () => {
-		const text = renderWGSLProgram(VARIANTS, { f16: true, subgroups: false })
+		const text = renderWGSLProgram(VARIANTS, { extensions: { f16: true, subgroups: false } })
 		expect(text.startsWith('enable f16;\n\nstruct Shape {')).toBe(true)
 		expect(text).not.toContain('enable subgroups;')
 		expect(text).not.toContain('subgroup_invocation_id')
 	})
 
 	it('emits no directive for an active extension no linked variant names', () => {
-		const text = renderWGSLProgram(DIAMOND, { f16: true, subgroups: true })
+		const text = renderWGSLProgram(DIAMOND, { extensions: { f16: true, subgroups: true } })
 		expect(text).not.toContain('enable ')
 		expect(text).not.toContain('subgroup_size')
 	})
 
 	it('renders WGSL_SUM and WGSL_PEAK with their subgroups variants only when subgroups are active', () => {
-		const sum = renderWGSLProgram(WGSL_SUM_PROGRAM, { f16: true, subgroups: true })
-		const peak = renderWGSLProgram(WGSL_PEAK_PROGRAM, { f16: false, subgroups: false })
+		const sum = renderWGSLProgram(WGSL_SUM_PROGRAM, { extensions: { f16: true, subgroups: true } })
+		const peak = renderWGSLProgram(WGSL_PEAK_PROGRAM)
 		expect(sum.startsWith('enable subgroups;\n\n')).toBe(true)
-		expect(sum).toContain(requireValue(WGSL_SUM.variant).source)
+		expect(sum).toContain(requireValue(WGSL_SUM.variants[0]).source)
 		expect(sum).toContain('\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,')
 		expect(peak).toContain(WGSL_PEAK.source)
 		expect(peak).not.toContain('subgroupMax')
 	})
 
 	it('renders WGSL_PLACE and WGSL_HALF with no directive under any extension set', () => {
-		const place = renderWGSLProgram(WGSL_PLACE_PROGRAM, { f16: true, subgroups: true })
-		const half = renderWGSLProgram(WGSL_HALF_PROGRAM, { f16: true, subgroups: true })
+		const place = renderWGSLProgram(WGSL_PLACE_PROGRAM, {
+			extensions: { f16: true, subgroups: true },
+		})
+		const half = renderWGSLProgram(WGSL_HALF_PROGRAM, {
+			extensions: { f16: true, subgroups: true },
+		})
 		expect(place).not.toContain('enable ')
 		expect(place).toContain(WGSL_PLACE.source)
 		expect(half).not.toContain('enable ')
@@ -393,25 +677,19 @@ describe('renderWGSLProgram', () => {
 	})
 
 	it('renders WGSL_HALF once in a diamond that reaches it directly and through WGSL_SUM beside it', () => {
-		const text = renderWGSLProgram(WGSL_DIAMOND_PROGRAM, { f16: false, subgroups: true })
+		const text = renderWGSLProgram(WGSL_DIAMOND_PROGRAM, { extensions: { subgroups: true } })
 		expect(text.split(WGSL_HALF.source)).toHaveLength(2)
 		expect(text.indexOf(WGSL_HALF.source)).toBeLessThan(text.indexOf('fn total('))
-		expect(text).toContain(requireValue(WGSL_SUM.variant).source)
-		expect(
-			renderWGSLProgram(WGSL_COMPOSED_PROGRAM, { f16: false, subgroups: false }).indexOf(
-				WGSL_PEAK.source,
-			),
-		).toBeLessThan(
-			renderWGSLProgram(WGSL_COMPOSED_PROGRAM, { f16: false, subgroups: false }).indexOf(
-				WGSL_PLACE.source,
-			),
+		expect(text).toContain(requireValue(WGSL_SUM.variants[0]).source)
+		expect(renderWGSLProgram(WGSL_COMPOSED_PROGRAM).indexOf(WGSL_PEAK.source)).toBeLessThan(
+			renderWGSLProgram(WGSL_COMPOSED_PROGRAM).indexOf(WGSL_PLACE.source),
 		)
 	})
 })
 
 describe('collectWGSLSections', () => {
 	it('returns each section with its role, producer, text, and 1-based inclusive line range in render order', () => {
-		const sections = collectWGSLSections(SQUARES, { f16: true, subgroups: true })
+		const sections = collectWGSLSections(SQUARES, { extensions: { f16: true, subgroups: true } })
 		expect(sections).toStrictEqual([
 			{ role: 'struct', name: 'Shape', source: SHAPE.source, line: 1, end: 4 },
 			{ role: 'dispatch', name: 'Dispatch', source: DISPATCH_TEXT, line: 6, end: 9 },
@@ -446,7 +724,7 @@ describe('collectWGSLSections', () => {
 	})
 
 	it('opens with the enable section and shifts each later section past it', () => {
-		const sections = collectWGSLSections(VARIANTS, { f16: true, subgroups: true })
+		const sections = collectWGSLSections(VARIANTS, { extensions: { f16: true, subgroups: true } })
 		expect(sections[0]).toStrictEqual({
 			role: 'enable',
 			name: 'enable',
@@ -470,7 +748,7 @@ describe('collectWGSLSections', () => {
 		expect(sections[3]?.source).toBe(SUBGROUP_INVOCATION_TEXT)
 	})
 
-	it('joins to renderWGSLProgram verbatim and indexes its lines for every program and extension set', () => {
+	it('joins to renderWGSLProgram verbatim and indexes its lines for every program and render option set', () => {
 		const programs: readonly WGSLProgram[] = [
 			SQUARES,
 			DIAMOND,
@@ -485,10 +763,10 @@ describe('collectWGSLSections', () => {
 			WGSL_WIDE_PROGRAM,
 		]
 		const mismatches = programs.flatMap((program) =>
-			EXTENSION_SETS.flatMap((extensions) => {
-				const text = renderWGSLProgram(program, extensions)
+			OPTION_SETS.flatMap((options) => {
+				const text = renderWGSLProgram(program, options)
 				const lines = text.split('\n')
-				const sections = collectWGSLSections(program, extensions)
+				const sections = collectWGSLSections(program, options)
 				const joined = `${sections.map((section) => section.source).join('\n\n')}\n` === text
 				const indexed = sections.every(
 					(section) => lines.slice(section.line - 1, section.end).join('\n') === section.source,
@@ -504,15 +782,15 @@ describe('collectWGSLSections', () => {
 							WGSL_SECTION_ROLES.indexOf(requireValue(sections[index - 1]).role),
 				)
 				const closed = requireValue(sections.at(-1)).end === lines.length - 1
-				return joined && indexed && spaced && ordered && closed ? [] : [[program.name, extensions]]
+				return joined && indexed && spaced && ordered && closed ? [] : [[program.name, options]]
 			}),
 		)
 		expect(mismatches).toStrictEqual([])
 	})
 
 	it('leaves out an empty fragment body and an empty active variant, keeping the directive the variant names', () => {
-		const off = collectWGSLSections(HOLLOW, { f16: false, subgroups: false })
-		const on = collectWGSLSections(HOLLOW, { f16: true, subgroups: false })
+		const off = collectWGSLSections(HOLLOW)
+		const on = collectWGSLSections(HOLLOW, { extensions: { f16: true, subgroups: false } })
 		expect(
 			off.filter((section) => section.role === 'fragment').map((section) => section.name),
 		).toStrictEqual(['gone', 'square'])
@@ -531,7 +809,7 @@ describe('collectWGSLSections', () => {
 	})
 
 	it('names each fragment section for its fragment in link order', () => {
-		const sections = collectWGSLSections(WGSL_MEGA_PROGRAM, { f16: false, subgroups: true })
+		const sections = collectWGSLSections(WGSL_MEGA_PROGRAM, { extensions: { subgroups: true } })
 		expect(
 			sections.filter((section) => section.role === 'fragment').map((section) => section.name),
 		).toStrictEqual(WGSL_MEGA_PROGRAM.fragments.map((fragment) => fragment.name))
@@ -541,27 +819,43 @@ describe('collectWGSLSections', () => {
 
 describe('renderWGSLFragment', () => {
 	it('renders the Dispatch and Invocation structs before a fragment that uses none', () => {
-		expect(renderWGSLFragment(WGSL_HALF, { f16: true, subgroups: true })).toBe(
+		expect(renderWGSLFragment(WGSL_HALF, { extensions: { f16: true, subgroups: true } })).toBe(
 			`${[DISPATCH_TEXT, INVOCATION_TEXT, WGSL_HALF.source].join('\n\n')}\n`,
 		)
 	})
 
-	it('renders the enable directive and the subgroup builtins only when the variant is active', () => {
-		expect(renderWGSLFragment(WGSL_JOIN, { f16: false, subgroups: true })).toBe(
+	it('renders the enable directive and subgroup builtins only when a matching linear variant is active', () => {
+		expect(renderWGSLFragment(WGSL_JOIN, { extensions: { subgroups: true } })).toBe(
 			`${[
 				'enable subgroups;',
 				SUBGROUP_DISPATCH_TEXT,
 				SUBGROUP_INVOCATION_TEXT,
-				requireValue(WGSL_JOIN.variant).source,
+				requireValue(WGSL_JOIN.variants[0]).source,
 			].join('\n\n')}\n`,
 		)
-		expect(renderWGSLFragment(WGSL_JOIN, { f16: true, subgroups: false })).toBe(
+		expect(renderWGSLFragment(WGSL_JOIN, { extensions: { subgroups: true }, linear: false })).toBe(
+			`${[DISPATCH_TEXT, INVOCATION_TEXT, WGSL_JOIN.source].join('\n\n')}\n`,
+		)
+		expect(renderWGSLFragment(WGSL_JOIN, { extensions: { f16: true, subgroups: false } })).toBe(
 			`${[DISPATCH_TEXT, INVOCATION_TEXT, WGSL_JOIN.source].join('\n\n')}\n`,
 		)
 	})
 
+	it('renders requires directives when a language-gated variant matches', () => {
+		expect(
+			renderWGSLFragment(WGSL_BYTES, { languages: { packed_4x8_integer_dot_product: true } }),
+		).toBe(
+			`${[
+				'requires packed_4x8_integer_dot_product;',
+				DISPATCH_TEXT,
+				INVOCATION_TEXT,
+				requireValue(WGSL_BYTES.variants[0]).source,
+			].join('\n\n')}\n`,
+		)
+	})
+
 	it('renders every fragment the root reaches once, in dependency order', () => {
-		expect(renderWGSLFragment(WGSL_DIAMOND_TOP, { f16: false, subgroups: false })).toBe(
+		expect(renderWGSLFragment(WGSL_DIAMOND_TOP)).toBe(
 			`${[
 				DISPATCH_TEXT,
 				INVOCATION_TEXT,
@@ -574,25 +868,33 @@ describe('renderWGSLFragment', () => {
 	})
 
 	it('leaves out an empty fragment body', () => {
-		expect(renderWGSLFragment(BLANK, { f16: false, subgroups: false })).toBe(
-			`${[DISPATCH_TEXT, INVOCATION_TEXT].join('\n\n')}\n`,
-		)
-		expect(renderWGSLFragment(GONE, { f16: true, subgroups: false })).toBe(
+		expect(renderWGSLFragment(BLANK)).toBe(`${[DISPATCH_TEXT, INVOCATION_TEXT].join('\n\n')}\n`)
+		expect(renderWGSLFragment(GONE, { extensions: { f16: true } })).toBe(
 			`${['enable f16;', DISPATCH_TEXT, INVOCATION_TEXT].join('\n\n')}\n`,
 		)
 	})
 
-	it('holds no group, binding, compute, or uniform text for any shipped fragment under any extension set', () => {
-		const texts = [
+	it('holds no group, binding, compute, or uniform text for any shipped fragment under any render option set', () => {
+		const shipped = [
 			WGSL_PLACE,
 			WGSL_SUM,
 			WGSL_PEAK,
 			WGSL_HALF,
+			WGSL_BYTES,
+			WGSL_BFLOAT,
+			WGSL_FLOAT,
 			WGSL_MATH,
 			WGSL_JOIN,
-			WGSL_ROW,
-		].flatMap((fragment) =>
-			EXTENSION_SETS.map((extensions) => renderWGSLFragment(fragment, extensions)),
+			WGSL_WELFORD,
+			WGSL_COMPENSATED,
+			WGSL_HASH,
+			WGSL_TILE,
+			WGSL_ORDER,
+			WGSL_EFT,
+			WGSL_RANDOM,
+		]
+		const texts = shipped.flatMap((fragment) =>
+			OPTION_SETS.map((options) => renderWGSLFragment(fragment, options)),
 		)
 		expect(
 			texts.filter((text) =>
@@ -604,7 +906,7 @@ describe('renderWGSLFragment', () => {
 
 	it('refuses a cycle with VALIDATION', () => {
 		const [first] = createWGSLCycle()
-		expect(() => renderWGSLFragment(first, { f16: false, subgroups: false })).toThrow(
+		expect(() => renderWGSLFragment(first)).toThrow(
 			expect.objectContaining({
 				code: 'VALIDATION',
 				context: { cycle: ['first', 'second', 'first'] },
@@ -810,6 +1112,106 @@ describe('packWGSLBytes', () => {
 	])('refuses $label with ARGUMENT', ({ values }) => {
 		expect(() => Reflect.apply(packWGSLBytes, undefined, [values])).toThrow(
 			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT', context: { values } }),
+		)
+	})
+})
+
+describe('encodeWGSLFloatOrder and decodeWGSLFloatOrder', () => {
+	it('orders IEEE-754 f32 values strictly from -Infinity through -0, +0, +Infinity to canonical NaN', () => {
+		const ordered = [
+			Number.NEGATIVE_INFINITY,
+			-3.402_823_466_385_288_6e38,
+			-1.5,
+			-(2 ** -149),
+			-0,
+			0,
+			2 ** -149,
+			1.5,
+			3.402_823_466_385_288_6e38,
+			Number.POSITIVE_INFINITY,
+			Number.NaN,
+		]
+		const keys = ordered.map((value) => encodeWGSLFloatOrder(value))
+		expect(keys[0]).toBe(0x007f_ffff)
+		expect(keys[4]).toBe(0x7fff_ffff)
+		expect(keys[5]).toBe(0x8000_0000)
+		expect(keys[9]).toBe(0xff80_0000)
+		expect(keys[10]).toBe(0xffc0_0000)
+		expect(keys.every((key, index) => index === 0 || key > requireValue(keys[index - 1]))).toBe(
+			true,
+		)
+		const decoded = keys.map((key) => decodeWGSLFloatOrder(key))
+		expect(Object.is(decoded[4], -0)).toBe(true)
+		expect(Object.is(decoded[5], 0)).toBe(true)
+		expect(Number.isNaN(decoded[10])).toBe(true)
+		expect(decoded.slice(0, 10)).toStrictEqual(ordered.slice(0, 10))
+	})
+
+	it('refuses invalid values and bit patterns with ARGUMENT', () => {
+		for (const bad of ['1', undefined, null, 1n]) {
+			expect(() => Reflect.apply(encodeWGSLFloatOrder, undefined, [bad])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+		for (const badBits of [-1, 0x1_0000_0000, 0.5, Number.NaN]) {
+			expect(() => decodeWGSLFloatOrder(badBits)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { bits: badBits },
+				}),
+			)
+		}
+	})
+})
+
+describe('computeWGSLPhilox', () => {
+	it.for([
+		{
+			label: 'zero counter and zero key',
+			counter: [0, 0, 0, 0] as const,
+			key: [0, 0] as const,
+			expected: [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8] as const,
+		},
+		{
+			label: 'all-ones counter and key',
+			counter: [0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff] as const,
+			key: [0xffff_ffff, 0xffff_ffff] as const,
+			expected: [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd] as const,
+		},
+		{
+			label: 'pi-digits Random123 vector',
+			counter: [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344] as const,
+			key: [0xa409_3822, 0x299f_31d0] as const,
+			expected: [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1] as const,
+		},
+	])('matches Random123 Philox4x32-10 KAT for $label', ({ counter, key, expected }) => {
+		const output = computeWGSLPhilox(counter, key)
+		expect(output).toStrictEqual(expected)
+		expect(Object.isFrozen(output)).toBe(true)
+	})
+
+	it('refuses malformed counter or key tuples with ARGUMENT', () => {
+		expect(() =>
+			Reflect.apply(computeWGSLPhilox, undefined, [
+				[0, 0, 0],
+				[0, 0],
+			]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(computeWGSLPhilox, undefined, [
+				[-1, 0, 0, 0],
+				[0, 0],
+			]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(computeWGSLPhilox, undefined, [
+				[0, 0, 0, 0],
+				[0, 0x1_0000_0000],
+			]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() => Reflect.apply(computeWGSLPhilox, undefined, [[0, 0, 0, 0], [0]])).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
 	})
 })

@@ -24,8 +24,15 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	"shape.source // 'struct Shape {\\n\\trows: u32,\\n\\tepsilon: f32,\\n\\tpast: i32,\\n}'",
 	"source: 'fn square(value: f32) -> f32 { return value * value; }',",
 	"'\\t\\tdestination[index] = square(source[index]);',",
-	'const text = renderWGSLProgram(program, { f16: false, subgroups: false })',
+	'const text = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })',
 	"source: 'fn total(value: f32) -> f32 { return subgroupAdd(value); }',",
+	'resolveWGSLVariant(total, { extensions: { subgroups: true }, linear: true }) !== undefined // true',
+	'resolveWGSLVariant(total, { extensions: { subgroups: true }, linear: false }) // undefined',
+	"isWGSLStorageElement('vec4f') // true",
+	"isWGSLOverrideScalar('bool') // true",
+	"isWGSLLanguage('subgroup_id') // true",
+	'const halfScale = await session.prepare(scaled, { constants: { ENABLED: true, SCALE: 0.5 } })',
+	'const fullScale = await session.prepare(scaled, { constants: { ENABLED: true, SCALE: 1.0 } })',
 	'computeWGSLGrid(70_000, 65_535) // [65535, 2, 1]',
 	'computeWGSLOffset(36, 256) // 256',
 	'const slab = new WGSLSlab(device, { buffer, capacity: 65_536 })',
@@ -44,6 +51,11 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'batch.encode(binding, { rows: 16 }, [1, 1, 1])',
 	'const bytes = batch.read(buffer, 0, 256)',
 	'await session.destroy()',
+	'batch.write({ buffer: work }, new Uint32Array([1, 2, 3, 4]))',
+	'batch.copy({ buffer: work, offset: 256 }, { buffer: stash }, 256)',
+	'batch.clear(work, 256, 256)',
+	'{ buffer: stash, offset: 0, size: 128 },',
+	'{ buffer: stash, offset: 128, size: 128 },',
 	'first.encode(binding, { rows: 64 }, [1, 1, 1])',
 	'first.submit()',
 	'const pending = second.read(buffer, 0, 256)',
@@ -51,14 +63,19 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	"await pending.catch((error) => error.code) // 'ABORT'",
 	"'\\tdestination[index] = sumPartials(invocation, widenHalf(source[index]));',",
 	'uses: [WGSL_HALF, WGSL_SUM],',
-	'batch.copy({ buffer: work, offset: 256 }, { buffer: stash }, 256)',
-	'batch.clear(work, 256, 256)',
-	'const bytes = batch.read(stash, 0, 256)',
-	"createWGSLReduce({ workgroup: 64, operation: 'sum', element: 'f32' }).name // 'reduceSumF3264'",
+	'encodeWGSLFloatOrder(-0) < encodeWGSLFloatOrder(0) // true',
+	'decodeWGSLFloatOrder(encodeWGSLFloatOrder(-1.5)) // -1.5',
+	'computeWGSLPhilox([0, 0, 0, 0], [0, 0])[0] // 0x6627e8d5',
+	"WGSL_ORDER.name // 'order'",
+	"WGSL_EFT.name // 'eft'",
+	"WGSL_RANDOM.name // 'random'",
+	"createWGSLReduce({ workgroup: 256, width: 32, operation: 'sum', element: 'f32' }).name // 'reduceSumF32256Width32'",
 	"createWGSLArgReduce({ workgroup: 128, operation: 'max', element: 'f32' }).name // 'argReduceMaxF32128'",
 	"createWGSLScan({ workgroup: 256, element: 'u32', exclusive: true }).name // 'scanExclusiveU32256'",
 	"createWGSLBroadcast({ workgroup: 64, element: 'f32' }).name // 'broadcastF3264'",
-	"createWGSLBitonic({ workgroup: 128, order: 'ascending', element: 'u32' }).name // 'bitonicAscendingU32128'",
+	"createWGSLSort({ workgroup: 128, order: 'ascending', element: 'u32' }).name // 'sortAscendingU32128'",
+	"createWGSLPairSort({ workgroup: 128, order: 'descending', element: 'f32' }).name // 'pairSortDescendingF32128'",
+	"createWGSLMonoidReduce({ workgroup: 64, monoid: 'exp' }).name // 'monoidReduceExp64'",
 	"createWGSLTranspose({ tile: 32, element: 'f32' }).workgroup // 256",
 	"isWGSLIdentifier('reduceSum') // true",
 	"isWGSLIdentifier('class') // false",
@@ -82,22 +99,34 @@ await new GuideCommand({
 	const {
 		computeWGSLGrid,
 		computeWGSLOffset,
+		computeWGSLPhilox,
 		createWGSLArgReduce,
-		createWGSLBitonic,
 		createWGSLBroadcast,
 		createWGSLFragment,
+		createWGSLMonoidReduce,
+		createWGSLPairSort,
 		createWGSLProgram,
 		createWGSLReduce,
 		createWGSLScan,
 		createWGSLSession,
+		createWGSLSort,
 		createWGSLStruct,
 		createWGSLTranspose,
+		decodeWGSLFloatOrder,
+		encodeWGSLFloatOrder,
 		isWGSLError,
 		isWGSLIdentifier,
+		isWGSLLanguage,
+		isWGSLOverrideScalar,
+		isWGSLStorageElement,
 		renderWGSLProgram,
+		resolveWGSLVariant,
 		WGSL_COMPENSATED,
+		WGSL_EFT,
 		WGSL_HALF,
 		WGSL_HASH,
+		WGSL_ORDER,
+		WGSL_RANDOM,
 		WGSL_SUM,
 		WGSL_TILE,
 		WGSL_USAGE,
@@ -242,19 +271,28 @@ await new GuideCommand({
 				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
 				uses: [square],
 			})
-			const text = renderWGSLProgram(program, { f16: false, subgroups: false })
+			const text = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
 			expect(text.trimEnd()).toBe(rendered.code.trimEnd())
 		})
 
-		it('enables subgroups and adds its builtins for the variant fence', () => {
+		it('enables subgroups and enforces linearity for the variant fence', () => {
 			const total = createWGSLFragment({
 				name: 'total',
 				source: 'fn total(value: f32) -> f32 { return value; }',
-				variant: {
-					extension: 'subgroups',
-					source: 'fn total(value: f32) -> f32 { return subgroupAdd(value); }',
-				},
+				variants: [
+					{
+						extensions: ['subgroups'],
+						linear: true,
+						source: 'fn total(value: f32) -> f32 { return subgroupAdd(value); }',
+					},
+				],
 			})
+			expect(
+				resolveWGSLVariant(total, { extensions: { subgroups: true }, linear: true }),
+			).toBeDefined()
+			expect(
+				resolveWGSLVariant(total, { extensions: { subgroups: true }, linear: false }),
+			).toBeUndefined()
 			const program = createWGSLProgram({
 				name: 'sums',
 				entry: { name: 'main', size: [64, 1, 1], source: '' },
@@ -262,13 +300,42 @@ await new GuideCommand({
 				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
 				uses: [total],
 			})
-			const active = renderWGSLProgram(program, { f16: true, subgroups: true })
+			const active = renderWGSLProgram(program, { extensions: { f16: true, subgroups: true } })
 			expect(active.startsWith('enable subgroups;\n\n')).toBe(true)
 			expect(active).toContain('return subgroupAdd(value);')
 			expect(active).toContain('@builtin(subgroup_size) subgroup_size: u32,')
-			const inactive = renderWGSLProgram(program, { f16: true, subgroups: false })
+			const inactive = renderWGSLProgram(program, { extensions: { f16: true, subgroups: false } })
 			expect(inactive).not.toContain('enable ')
 			expect(inactive).toContain('fn total(value: f32) -> f32 { return value; }')
+		})
+
+		it('compiles the override fence shader once and specializes two pipelines', async () => {
+			expect(isWGSLStorageElement('vec4f')).toBe(true)
+			expect(isWGSLOverrideScalar('bool')).toBe(true)
+			expect(isWGSLLanguage('subgroup_id')).toBe(true)
+			const counter = new WGSLCounter()
+			const session = createWGSLSession(counter.device, { languages: ['subgroup_id'] })
+			expect(session.languages.subgroup_id).toBe(true)
+			const scaled = createWGSLProgram({
+				name: 'scaled',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: '\tdestination[invocation.local_invocation_index] = select(0.0, SCALE, ENABLED);',
+				},
+				slots: { destination: { access: 'read_write', element: 'f32' } },
+				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { count: 'u32' }) },
+				overrides: {
+					SCALE: { element: 'f32', value: 1.0 },
+					ENABLED: { element: 'bool', id: 0 },
+				},
+			})
+			const halfScale = await session.prepare(scaled, { constants: { ENABLED: true, SCALE: 0.5 } })
+			const fullScale = await session.prepare(scaled, { constants: { ENABLED: true, SCALE: 1.0 } })
+			expect(halfScale.pipeline).not.toBe(fullScale.pipeline)
+			expect(counter.count('createShaderModule')).toBe(1)
+			expect(counter.count('createComputePipelineAsync')).toBe(2)
+			await session.destroy()
 		})
 
 		it('sizes the dispatch the grid fence documents', () => {
@@ -357,7 +424,7 @@ await new GuideCommand({
 			expect(counter.count('queue.submit')).toBe(1)
 		})
 
-		it('records the copy and the clear the batch fence documents, then the read', async () => {
+		it('records write, copy, clear, and coalesced span reads in the batch fence', async () => {
 			const counter = new WGSLCounter()
 			const { device } = counter
 			const session = createWGSLSession(device)
@@ -365,12 +432,18 @@ await new GuideCommand({
 			const work = device.createBuffer({ size: 1024, usage })
 			const stash = device.createBuffer({ size: 1024, usage })
 			const batch = session.batch()
+			batch.write({ buffer: work }, new Uint32Array([1, 2, 3, 4]))
 			batch.copy({ buffer: work, offset: 256 }, { buffer: stash }, 256)
 			batch.clear(work, 256, 256)
 			batch.clear(work)
-			const bytes = batch.read(stash, 0, 256)
+			const spans = batch.read([
+				{ buffer: stash, offset: 0, size: 128 },
+				{ buffer: stash, offset: 128, size: 128 },
+			])
 			await batch.execute()
-			expect((await bytes).byteLength).toBe(256)
+			const resolved = await spans
+			expect(resolved.map((entry) => entry.byteLength)).toStrictEqual([128, 128])
+			expect(counter.writes.calls.length).toBe(1)
 			expect(counter.copies.calls.slice(0, 1)).toStrictEqual([[work, 256, stash, 0, 256]])
 			expect(counter.clears.calls).toStrictEqual([
 				[work, 256, 256],
@@ -382,7 +455,7 @@ await new GuideCommand({
 			await session.destroy()
 		})
 
-		it('links WGSL_HALF and WGSL_SUM and renders the subgroups variant only when it is active', async () => {
+		it('links WGSL_HALF and WGSL_SUM and renders the subgroups variant only when active', async () => {
 			const program = createWGSLProgram({
 				name: 'total',
 				entry: {
@@ -401,23 +474,23 @@ await new GuideCommand({
 				uses: [WGSL_HALF, WGSL_SUM],
 			})
 			expect(program.fragments).toStrictEqual([WGSL_HALF, WGSL_SUM])
-			const plain = renderWGSLProgram(program, { f16: false, subgroups: false })
+			const plain = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
 			expect(plain).toContain(
 				'\tdestination[index] = sumPartials(invocation, widenHalf(source[index]));',
 			)
 			expect(plain).toContain(WGSL_HALF.source)
 			expect(plain).toContain(WGSL_SUM.source)
 			expect(plain).not.toContain('enable ')
-			const active = renderWGSLProgram(program, { f16: false, subgroups: true })
+			const active = renderWGSLProgram(program, { extensions: { f16: false, subgroups: true } })
 			expect(active.startsWith('enable subgroups;\n')).toBe(true)
-			expect(active).toContain(requireValue(WGSL_SUM.variant).source)
+			expect(active).toContain(requireValue(WGSL_SUM.variants[0]).source)
 			expect(active).toContain(WGSL_HALF.source)
 			const counter = new WGSLCounter({ features: ['subgroups'] })
 			await createWGSLSession(counter.device).prepare(program)
 			expect(counter.shaders.calls).toStrictEqual([[active]])
 		})
 
-		it('records batch trace counts and builds the Tier 2 canon fences document', async () => {
+		it('records batch trace counts and builds the Tier 1 and Tier 2 canon fences', async () => {
 			const counter = new WGSLCounter()
 			const { device } = counter
 			const tracedSession = createWGSLSession(device, { trace: { mode: 'pass', capacity: 64 } })
@@ -431,10 +504,17 @@ await new GuideCommand({
 			tracedBatch.encode(binding, { rows: 32 }, [1, 1, 1])
 			await tracedBatch.execute()
 			expect(tracedBatch.trace?.dispatches).toBe(1)
+			expect(tracedBatch.trace?.writes).toBe(0)
 			expect(tracedSession.trace?.passes.length).toBe(1)
-			expect(createWGSLReduce({ workgroup: 64, operation: 'sum', element: 'f32' }).name).toBe(
-				'reduceSumF3264',
-			)
+			expect(encodeWGSLFloatOrder(-0) < encodeWGSLFloatOrder(0)).toBe(true)
+			expect(decodeWGSLFloatOrder(encodeWGSLFloatOrder(-1.5))).toBe(-1.5)
+			expect(computeWGSLPhilox([0, 0, 0, 0], [0, 0])[0]).toBe(0x6627e8d5)
+			expect(WGSL_ORDER.name).toBe('order')
+			expect(WGSL_EFT.name).toBe('eft')
+			expect(WGSL_RANDOM.name).toBe('random')
+			expect(
+				createWGSLReduce({ workgroup: 256, width: 32, operation: 'sum', element: 'f32' }).name,
+			).toBe('reduceSumF32256Width32')
 			expect(createWGSLArgReduce({ workgroup: 128, operation: 'max', element: 'f32' }).name).toBe(
 				'argReduceMaxF32128',
 			)
@@ -442,8 +522,14 @@ await new GuideCommand({
 				'scanExclusiveU32256',
 			)
 			expect(createWGSLBroadcast({ workgroup: 64, element: 'f32' }).name).toBe('broadcastF3264')
-			expect(createWGSLBitonic({ workgroup: 128, order: 'ascending', element: 'u32' }).name).toBe(
-				'bitonicAscendingU32128',
+			expect(createWGSLSort({ workgroup: 128, order: 'ascending', element: 'u32' }).name).toBe(
+				'sortAscendingU32128',
+			)
+			expect(createWGSLPairSort({ workgroup: 128, order: 'descending', element: 'f32' }).name).toBe(
+				'pairSortDescendingF32128',
+			)
+			expect(createWGSLMonoidReduce({ workgroup: 64, monoid: 'exp' }).name).toBe(
+				'monoidReduceExp64',
 			)
 			expect(createWGSLTranspose({ tile: 32, element: 'f32' }).workgroup).toBe(256)
 			expect(isWGSLIdentifier('reduceSum')).toBe(true)

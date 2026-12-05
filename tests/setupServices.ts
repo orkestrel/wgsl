@@ -54,8 +54,11 @@ import {
 /** Names the page URL each `service:dawn` probe loads; a fulfilled route serves it, so it is a secure context with no server. */
 export const DAWN_PAGE_URL = 'https://dawn.test/'
 
-/** Lists the Chromium arguments a `service:dawn` launch passes, so headless Chromium exposes a WebGPU adapter. */
-export const DAWN_ARGUMENTS: readonly string[] = Object.freeze(['--enable-unsafe-webgpu'])
+/** Lists the Chromium arguments a `service:dawn` launch passes, so headless Chromium exposes the hardware WebGPU adapter when available. */
+export const DAWN_ARGUMENTS: readonly string[] = Object.freeze([
+	'--enable-unsafe-webgpu',
+	'--force_high_performance_gpu',
+])
 
 /** Names the page global that holds the `@src/core` bundle `buildDawnCore` returns. */
 export const DAWN_CORE = 'WGSLCore'
@@ -132,6 +135,8 @@ export interface DawnAdapter {
 	readonly architecture: string
 	/** Lists the adapter's features, sorted. */
 	readonly features: readonly string[]
+	/** Lists the WGSL language features `navigator.gpu.wgslLanguageFeatures` reports, sorted. */
+	readonly languages: readonly string[]
 	/** Reports the `subgroups` feature and the subgroup sizes `GPUAdapterInfo` reports. */
 	readonly subgroups: {
 		readonly supported: boolean
@@ -332,12 +337,19 @@ export async function createDawnHost(
 		await page.goto(DAWN_PAGE_URL)
 		const adapter = await page.evaluate(async () => {
 			if (!('gpu' in navigator)) return undefined
-			const found = await navigator.gpu.requestAdapter()
+			const found =
+				(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+				(await navigator.gpu.requestAdapter())
 			if (found === null) return undefined
+			const languages =
+				'wgslLanguageFeatures' in navigator.gpu
+					? [...navigator.gpu.wgslLanguageFeatures].toSorted()
+					: []
 			return {
 				vendor: found.info.vendor,
 				architecture: found.info.architecture,
 				features: [...found.features].toSorted(),
+				languages,
 				subgroups: {
 					supported: found.features.has('subgroups'),
 					minimum: found.info.subgroupMinSize,
@@ -419,7 +431,9 @@ export async function createDawnDevice(
 	features: readonly GPUFeatureName[] = [],
 ): Promise<JSHandle<GPUDevice>> {
 	return page.evaluateHandle(async (required) => {
-		const adapter = await navigator.gpu.requestAdapter()
+		const adapter =
+			(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+			(await navigator.gpu.requestAdapter())
 		if (adapter === null) throw new Error('navigator.gpu.requestAdapter() resolved null.')
 		return adapter.requestDevice({ requiredFeatures: [...required] })
 	}, features)
@@ -629,7 +643,9 @@ export async function readDawnRoute(page: Page): Promise<DawnRouteResult> {
 			const bufferUsage: Record<string, number> = Reflect.get(globalThis, 'GPUBufferUsage')
 			const mapMode: Record<string, number> = Reflect.get(globalThis, 'GPUMapMode')
 			const shaderStage: Record<string, number> = Reflect.get(globalThis, 'GPUShaderStage')
-			const adapter = await navigator.gpu.requestAdapter()
+			const adapter =
+				(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+				(await navigator.gpu.requestAdapter())
 			if (adapter === null) throw new Error('navigator.gpu.requestAdapter() resolved null.')
 			const device = await adapter.requestDevice()
 			const shape = wgsl.createWGSLStruct(input.struct.name, input.struct.fields)
@@ -640,7 +656,7 @@ export async function readDawnRoute(page: Page): Promise<DawnRouteResult> {
 				uniform: { name: input.uniform, struct: shape },
 				uses: [wgsl.createWGSLFragment(input.fragment)],
 			})
-			const code = wgsl.renderWGSLProgram(program, { f16: false, subgroups: false })
+			const code = wgsl.renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
 			const [first, second] = input.values
 			device.pushErrorScope('validation')
 			const uniform = device.createBuffer({
@@ -757,11 +773,13 @@ export function createDawnEntryProgram() {
 	const lane = createWGSLFragment({
 		name: 'lane',
 		source: 'fn lane(invocation: Invocation, dispatch: Dispatch) -> u32 {\n\treturn 0u;\n}',
-		variant: {
-			extension: 'subgroups',
-			source:
-				'fn lane(invocation: Invocation, dispatch: Dispatch) -> u32 {\n\treturn (dispatch.subgroup_size << 16u) | invocation.subgroup_invocation_id;\n}',
-		},
+		variants: [
+			{
+				extensions: ['subgroups'],
+				source:
+					'fn lane(invocation: Invocation, dispatch: Dispatch) -> u32 {\n\treturn (dispatch.subgroup_size << 16u) | invocation.subgroup_invocation_id;\n}',
+			},
+		],
 	})
 	return createWGSLProgram({
 		name: 'entry',
@@ -1085,10 +1103,10 @@ export function describeDawnVerdict(label: string, result: Pick<DawnPlanResult, 
  * `f16` stays off in both, because no probe fragment carries an `f16` variant.
  */
 export const DAWN_ENTRY_EXTENSIONS: Readonly<
-	Record<'plain' | 'subgroups', Readonly<Record<WGSLCore.WGSLExtension, boolean>>>
+	Record<'plain' | 'subgroups', WGSLCore.WGSLRenderOptions>
 > = Object.freeze({
-	plain: Object.freeze({ f16: false, subgroups: false }),
-	subgroups: Object.freeze({ f16: false, subgroups: true }),
+	plain: Object.freeze({ extensions: Object.freeze({ f16: false, subgroups: false }) }),
+	subgroups: Object.freeze({ extensions: Object.freeze({ f16: false, subgroups: true }) }),
 })
 
 /** Declares one buffer a Dawn run creates: its byte size and the `u32` words written at its start. */
@@ -1150,6 +1168,7 @@ export interface DawnBatch {
 export interface DawnRun {
 	readonly program: WGSLCore.WGSLProgram
 	readonly options?: WGSLCore.WGSLSessionOptions
+	readonly prepare?: WGSLCore.WGSLPrepareOptions
 	readonly buffers: readonly DawnSeed[]
 	readonly slots: Readonly<Record<string, DawnSlot>>
 	readonly alias?: Readonly<Record<string, DawnSlot>>
@@ -1410,7 +1429,7 @@ export async function executeDawnProgram(
 	const session = core.createWGSLSession(device, run.options)
 	const buffers = createDawnBuffers(core, device, run.buffers)
 	const outcome = await session
-		.prepare(run.program)
+		.prepare(run.program, run.prepare)
 		.then((statement) =>
 			executeDawnBatches(
 				session,
@@ -1565,13 +1584,21 @@ export async function evaluateDawnProgram(
 ): Promise<DawnRunResult> {
 	return page.evaluate(
 		async ({ names, required, text }) => {
-			const adapter = await navigator.gpu.requestAdapter()
+			const adapter =
+				(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+				(await navigator.gpu.requestAdapter())
 			if (adapter === null) throw new Error('navigator.gpu.requestAdapter() resolved null.')
 			const device = await adapter.requestDevice({ requiredFeatures: [...required] })
 			const core: typeof WGSLCore = Reflect.get(globalThis, names.core)
 			const count: typeof createDawnCounter = Reflect.get(globalThis, names.count)
 			const scenario: typeof executeDawnProgram = Reflect.get(globalThis, names.scenario)
-			const input: DawnRun = JSON.parse(text)
+			const parsed: DawnRun = JSON.parse(text)
+			const languages =
+				'wgslLanguageFeatures' in navigator.gpu ? [...navigator.gpu.wgslLanguageFeatures] : []
+			const input: DawnRun =
+				parsed.options?.languages === undefined
+					? { ...parsed, options: { ...parsed.options, languages } }
+					: parsed
 			const log: string[] = []
 			const result = await scenario(core, count(device, log, ''), input, log)
 			device.destroy()
@@ -1599,7 +1626,9 @@ export async function evaluateDawnProgram(
 export async function evaluateDawnFaults(page: Page, run: DawnRun): Promise<DawnFaults> {
 	return page.evaluate(
 		async ({ names, text }) => {
-			const adapter = await navigator.gpu.requestAdapter()
+			const adapter =
+				(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+				(await navigator.gpu.requestAdapter())
 			if (adapter === null) throw new Error('navigator.gpu.requestAdapter() resolved null.')
 			const device = await adapter.requestDevice()
 			const core: typeof WGSLCore = Reflect.get(globalThis, names.core)
@@ -2004,7 +2033,7 @@ export const DAWN_ONLINE_RUN: DawnRun = createDawnProbeRun(
 	false,
 )
 
-/** Holds the `WGSL_ROW` run over `WGSL_ROW_WORDS`; its read holds each word's row total. */
+/** Holds the partitioned width-32 reduction run over `WGSL_ROW_WORDS`; its read holds each word's row total. */
 export const DAWN_ROW_RUN: DawnRun = createDawnProbeRun(
 	WGSL_ROW_PROGRAM,
 	WGSL_ROW_WORDS,
