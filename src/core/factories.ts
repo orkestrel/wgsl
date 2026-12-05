@@ -373,26 +373,23 @@ export function createWGSLReduce(input: WGSLReduceInput): WGSLFragment {
 				? ''
 				: WGSL_REDUCE_IDENTITIES[operation].f32
 			: WGSL_REDUCE_IDENTITIES[operation][element]
-	const combineTree =
+	const [opPrefix, opInfix, opSuffix] =
 		operation === 'sum'
-			? 'left + right'
+			? ['', ' + ', '']
 			: operation === 'max'
-				? 'max(left, right)'
+				? ['max(', ', ', ')']
 				: operation === 'min'
-					? 'min(left, right)'
+					? ['min(', ', ', ')']
 					: operation === 'and'
-						? 'left & right'
-						: 'left | right'
-	const combineAccumulator =
-		operation === 'sum'
-			? 'acc + next'
-			: operation === 'max'
-				? 'max(acc, next)'
-				: operation === 'min'
-					? 'min(acc, next)'
-					: operation === 'and'
-						? 'acc & next'
-						: 'acc | next'
+						? ['', ' & ', '']
+						: ['', ' | ', '']
+	const combineTree = `${opPrefix}left${opInfix}right${opSuffix}`
+	const pair01 = `${opPrefix}a0${opInfix}a1${opSuffix}`
+	const pair23 = `${opPrefix}a2${opInfix}a3${opSuffix}`
+	const mergeTree =
+		opPrefix === ''
+			? `(${pair01})${opInfix}(${pair23})`
+			: `${opPrefix}${pair01}${opInfix}${pair23}${opSuffix}`
 	const subgroupFunction =
 		operation === 'sum'
 			? 'subgroupAdd'
@@ -435,12 +432,17 @@ export function createWGSLReduce(input: WGSLReduceInput): WGSLFragment {
 		`\t${stem}Shared[local] = select(${identity}, partial, invocation.subgroup_invocation_id == 0u);`,
 		'\tworkgroupBarrier();',
 		'\tif (local == 0u) {',
-		`\t\tvar acc: ${element} = ${identity};`,
-		`\t\tfor (var i = 0u; i < ${workgroup}u; i += 1u) {`,
-		`\t\t\tlet next = ${stem}Shared[i];`,
-		`\t\t\tacc = ${combineAccumulator};`,
+		`\t\tvar a0: ${element} = ${identity};`,
+		`\t\tvar a1: ${element} = ${identity};`,
+		`\t\tvar a2: ${element} = ${identity};`,
+		`\t\tvar a3: ${element} = ${identity};`,
+		`\t\tfor (var i = 0u; i < ${workgroup}u; i += 4u) {`,
+		`\t\t\ta0 = ${opPrefix}a0${opInfix}${stem}Shared[i]${opSuffix};`,
+		`\t\t\ta1 = ${opPrefix}a1${opInfix}${stem}Shared[i + 1u]${opSuffix};`,
+		`\t\t\ta2 = ${opPrefix}a2${opInfix}${stem}Shared[i + 2u]${opSuffix};`,
+		`\t\t\ta3 = ${opPrefix}a3${opInfix}${stem}Shared[i + 3u]${opSuffix};`,
 		'\t\t}',
-		`\t\t${stem}Shared[0u] = acc;`,
+		`\t\t${stem}Shared[0u] = ${mergeTree};`,
 		'\t}',
 		'\tworkgroupBarrier();',
 		`\tlet total = ${stem}Shared[0u];`,

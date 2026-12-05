@@ -532,11 +532,11 @@ export interface WGSLSlice {
 }
 
 /**
- * Records dispatches, copies, clears, and reads into one submission.
+ * Records dispatches, copies, clears, and reads into one or more submissions.
  *
  * @remarks
- * Each `copy`, `clear`, and `read` ends the open compute pass, and the next `encode` begins a new
- * one, so the commands run in the order the batch recorded them.
+ * Each `copy`, `clear`, `read`, and `flush` ends the open compute pass, and the next `encode` begins
+ * a new one, so the commands run in the order the batch recorded them.
  *
  * @example
  * ```ts
@@ -595,6 +595,18 @@ export interface WGSLBatchInterface {
 	 * @param size - The byte count to zero
 	 */
 	clear(buffer: GPUBuffer, offset?: number, size?: number): void
+	/**
+	 * Submits the commands recorded since the batch opened or since the previous flush, outside any
+	 * open compute pass, and continues on a fresh encoder.
+	 *
+	 * @remarks
+	 * Uploads and clears the uniform slab beside the encoder submission so a long batch can flush at
+	 * chunk boundaries while settling once at `execute`. When nothing was recorded since the batch
+	 * opened or since the previous `flush`, it returns without submitting. Thrown when the batch is
+	 * `submitted` or `aborted`, with code `VALIDATION`; when the session is destroyed, with code
+	 * `DESTROYED`; and when the session has failed, with the failure's own code.
+	 */
+	flush(): void
 	/** Hands the recorded commands to the device queue. */
 	submit(): void
 	/** Submits the batch and resolves when the device finishes it. */
@@ -833,7 +845,7 @@ export interface WGSLTraceStatement {
 export interface WGSLTraceRecord {
 	/** Names the mode the record was taken in. */
 	readonly mode: Exclude<WGSLTraceMode, 'off'>
-	/** Counts the slab flushes that split the submission. */
+	/** Counts slab flushes and explicit `flush` calls that split the submission. */
 	readonly flushes: number
 	/** Counts the dispatches. */
 	readonly dispatches: number

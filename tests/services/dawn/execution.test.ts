@@ -1,3 +1,4 @@
+import type * as WGSLCore from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
 	createWGSLArgReduce,
@@ -60,6 +61,7 @@ import {
 	DAWN_BFLOAT_RUN,
 	DAWN_BROKEN_RUN,
 	DAWN_BYTES_RUN,
+	DAWN_CORE,
 	DAWN_DIVERGENT_RUN,
 	DAWN_FAULT_RUN,
 	DAWN_FLOAT_RUN,
@@ -1682,6 +1684,162 @@ describe('Dawn execution', () => {
 				const summed = batchTrace.passes.reduce((total, pass) => total + (pass.duration ?? 0), 0)
 				expect(statement.duration).toBe(mode === 'pass' ? undefined : summed)
 			}
+		})
+
+		it('executes batch.flush and double-buffered pipelined reads cleanly on real Dawn', async () => {
+			const { page } = await DAWN_SUITE.host
+			const result = await page.evaluate(async (coreName) => {
+				const gpuAdapter = await navigator.gpu.requestAdapter()
+				if (gpuAdapter === null) throw new Error('missing GPU adapter')
+				const device = await gpuAdapter.requestDevice()
+				const core: typeof WGSLCore = Reflect.get(globalThis, coreName)
+				const session = core.createWGSLSession(device)
+				const uniformStruct = core.createWGSLStruct('Shape', { slot: 'u32', val: 'u32' })
+				const prog = core.createWGSLProgram({
+					name: 'dawnFlushPipelined',
+					entry: {
+						name: 'main',
+						size: [1, 1, 1],
+						source: '\tdst[shape.slot] = dst[shape.slot] + shape.val;',
+					},
+					slots: { dst: { access: 'read_write', element: 'u32' } },
+					uniform: { name: 'shape', struct: uniformStruct },
+				})
+				device.pushErrorScope('validation')
+				const stmt = await session.prepare(prog)
+				const buf = device.createBuffer({
+					size: 32,
+					usage: core.WGSL_USAGE.storage | core.WGSL_USAGE.source | core.WGSL_USAGE.destination,
+				})
+				const bind = stmt.bind({ dst: { buffer: buf } })
+				const b0 = session.batch()
+				b0.encode(bind, { slot: 0, val: 10 }, [1, 1, 1])
+				b0.flush()
+				b0.encode(bind, { slot: 0, val: 1 }, [1, 1, 1])
+				const r0 = b0.read(buf, 0, 4)
+				b0.submit()
+				const b1 = session.batch()
+				b1.encode(bind, { slot: 1, val: 22 }, [1, 1, 1])
+				const r1 = b1.read(buf, 4, 4)
+				b1.submit()
+				const [ab0, ab1] = await Promise.all([r0, r1])
+				await Promise.all([b0.execute(), b1.execute()])
+				await session.destroy()
+				const err = await device.popErrorScope()
+				buf.destroy()
+				device.destroy()
+				return {
+					err: err?.message,
+					out0: [...new Uint32Array(ab0)],
+					out1: [...new Uint32Array(ab1)],
+				}
+			}, DAWN_CORE)
+			expect(result.err).toBeUndefined()
+			expect(result.out0).toStrictEqual([11])
+			expect(result.out1).toStrictEqual([22])
+		})
+
+		it('runs Dispatch.subgroup_size uniform branch cleanly on real Dawn', async ({ skip }) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const result = await page.evaluate(async (coreName) => {
+				const gpuAdapter = await navigator.gpu.requestAdapter()
+				if (gpuAdapter === null) throw new Error('missing GPU adapter')
+				const device = await gpuAdapter.requestDevice({ requiredFeatures: ['subgroups'] })
+				const core: typeof WGSLCore = Reflect.get(globalThis, coreName)
+				const session = core.createWGSLSession(device)
+				const uniformStruct = core.createWGSLStruct('Shape', { count: 'u32' })
+				const uniformSubgroup = core.createWGSLFragment({
+					name: 'sumRowUniform',
+					source: [
+						'var<workgroup> rowScratch: array<f32, 64>;',
+						'',
+						'fn sumRowUniform(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32 {',
+						'\tlet local = invocation.local_invocation_index;',
+						'\trowScratch[local] = value;',
+						'\tworkgroupBarrier();',
+						'\tif ((local & 31u) == 0u) {',
+						'\t\tvar acc = 0.0;',
+						'\t\tfor (var i = 0u; i < 32u; i += 1u) { acc = acc + rowScratch[local + i]; }',
+						'\t\trowScratch[local] = acc;',
+						'\t}',
+						'\tworkgroupBarrier();',
+						'\treturn rowScratch[local - (local & 31u)];',
+						'}',
+					].join('\n'),
+					variant: {
+						extension: 'subgroups',
+						source: [
+							'var<workgroup> rowScratch: array<f32, 64>;',
+							'',
+							'fn sumRowUniform(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32 {',
+							'\tlet local = invocation.local_invocation_index;',
+							'\tif (dispatch.subgroup_size == 32u) {',
+							'\t\treturn subgroupAdd(value);',
+							'\t}',
+							'\trowScratch[local] = value;',
+							'\tworkgroupBarrier();',
+							'\tif ((local & 31u) == 0u) {',
+							'\t\tvar acc = 0.0;',
+							'\t\tfor (var i = 0u; i < 32u; i += 1u) { acc = acc + rowScratch[local + i]; }',
+							'\t\trowScratch[local] = acc;',
+							'\t}',
+							'\tworkgroupBarrier();',
+							'\treturn rowScratch[local - (local & 31u)];',
+							'}',
+						].join('\n'),
+					},
+					workgroup: 64,
+				})
+				const prog = core.createWGSLProgram({
+					name: 'dawnSubgroupFlush',
+					entry: {
+						name: 'main',
+						size: [64, 1, 1],
+						source: [
+							'\tlet local = invocation.local_invocation_index;',
+							'\tlet row = sumRowUniform(invocation, dispatch, f32(local + 1u));',
+							'\tif (local == 0u || local == 32u) {',
+							'\t\tdst[shape.count + local / 32u] = row;',
+							'\t}',
+						].join('\n'),
+					},
+					slots: { dst: { access: 'read_write', element: 'f32' } },
+					uniform: { name: 'shape', struct: uniformStruct },
+					uses: [uniformSubgroup],
+				})
+				device.pushErrorScope('validation')
+				const stmt = await session.prepare(prog)
+				const buf = device.createBuffer({
+					size: 64,
+					usage: core.WGSL_USAGE.storage | core.WGSL_USAGE.source | core.WGSL_USAGE.destination,
+				})
+				const bind = stmt.bind({ dst: { buffer: buf } })
+				const b0 = session.batch()
+				b0.encode(bind, { count: 0 }, [1, 1, 1])
+				b0.flush()
+				b0.encode(bind, { count: 2 }, [1, 1, 1])
+				const r0 = b0.read(buf, 0, 16)
+				b0.submit()
+				const b1 = session.batch()
+				b1.encode(bind, { count: 4 }, [1, 1, 1])
+				const r1 = b1.read(buf, 16, 8)
+				b1.submit()
+				const [ab0, ab1] = await Promise.all([r0, r1])
+				await Promise.all([b0.execute(), b1.execute()])
+				await session.destroy()
+				const err = await device.popErrorScope()
+				buf.destroy()
+				device.destroy()
+				return {
+					err: err?.message,
+					out0: [...new Float32Array(ab0)],
+					out1: [...new Float32Array(ab1)],
+				}
+			}, DAWN_CORE)
+			expect(result.err).toBeUndefined()
+			expect(result.out0).toStrictEqual([528, 1552, 528, 1552])
+			expect(result.out1).toStrictEqual([528, 1552])
 		})
 	})
 })

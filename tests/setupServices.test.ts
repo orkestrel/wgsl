@@ -124,7 +124,9 @@ describe('createDawnEntryProgram', () => {
 		expect(code).toContain('\t@builtin(local_invocation_index) local_invocation_index: u32,')
 		expect(code).toContain('\t@builtin(workgroup_id) workgroup_id: vec3u,')
 		expect(code).toContain('\t@builtin(num_workgroups) num_workgroups: vec3u,')
-		expect(code).toContain('fn lane(invocation: Invocation) -> u32 {\n\treturn 0u;\n}')
+		expect(code).toContain(
+			'fn lane(invocation: Invocation, dispatch: Dispatch) -> u32 {\n\treturn 0u;\n}',
+		)
 		expect(code).not.toContain('enable subgroups;')
 		expect(code).not.toContain('subgroup_size')
 	})
@@ -134,7 +136,7 @@ describe('createDawnEntryProgram', () => {
 		expect(code.startsWith('enable subgroups;\n')).toBe(true)
 		expect(code).toContain('\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,')
 		expect(code).toContain('\t@builtin(subgroup_size) subgroup_size: u32,')
-		expect(code).toContain('(invocation.subgroup_size << 16u) | invocation.subgroup_invocation_id')
+		expect(code).toContain('(dispatch.subgroup_size << 16u) | invocation.subgroup_invocation_id')
 		expect(code).toContain('fn place(invocation: Invocation, dispatch: Dispatch) -> u32 {')
 	})
 })

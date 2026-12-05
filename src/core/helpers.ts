@@ -114,22 +114,22 @@ export function collectWGSLSections(
 	const enabled = Object.keys(WGSL_EXTENSIONS).filter((name) =>
 		variants.some((variant) => variant?.extension === name),
 	)
-	const subgroups = enabled.includes('subgroups')
-		? [
-				'\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,',
-				'\t@builtin(subgroup_size) subgroup_size: u32,',
-			]
+	const subgroupsEnabled = enabled.includes('subgroups')
+	const dispatchSubgroup = subgroupsEnabled ? ['\t@builtin(subgroup_size) subgroup_size: u32,'] : []
+	const invocationSubgroup = subgroupsEnabled
+		? ['\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,']
 		: []
 	const dispatch = [
 		'struct Dispatch {',
 		'\t@builtin(workgroup_id) workgroup_id: vec3u,',
 		'\t@builtin(num_workgroups) num_workgroups: vec3u,',
+		...dispatchSubgroup,
 		'}',
 	]
 	const invocation = [
 		'struct Invocation {',
 		'\t@builtin(local_invocation_index) local_invocation_index: u32,',
-		...subgroups,
+		...invocationSubgroup,
 		'}',
 	]
 	const bindings = [
@@ -177,9 +177,10 @@ export function collectWGSLSections(
  * @remarks
  * The text holds, in order: an `enable` directive for each extension a linked fragment's active
  * variant names, in `WGSL_EXTENSIONS` order; the uniform struct declaration; the `Dispatch` struct,
- * which carries the workgroup-uniform builtins `workgroup_id` and `num_workgroups`; the
- * `Invocation` struct, which carries the per-lane builtin `local_invocation_index`, plus
- * `subgroup_invocation_id` and `subgroup_size` when `enable subgroups;` is emitted; one
+ * which carries the workgroup-uniform builtins `workgroup_id` and `num_workgroups`, plus
+ * `subgroup_size` when `enable subgroups;` is emitted; the `Invocation` struct, which carries the
+ * per-lane builtin `local_invocation_index`, plus `subgroup_invocation_id` when `enable subgroups;`
+ * is emitted; one
  * `@group(0) @binding(N)` storage line per slot in declaration order and the `@group(1) @binding(0)`
  * uniform line; each linked fragment's active body, unchanged; and the entry function
  * `fn <entry>(invocation: Invocation, dispatch: Dispatch)`. The split lets a helper that takes only
@@ -209,8 +210,9 @@ export function renderWGSLProgram(
  *
  * @remarks
  * The text holds the sections `collectWGSLSections` gives a program that links only `[fragment]`,
- * keeping the `enable` directives, the `Dispatch` struct, the `Invocation` struct, with its
- * `subgroup_*` members when `enable subgroups;` is emitted, and each linked fragment's active body
+ * keeping the `enable` directives, the `Dispatch` struct, with its `subgroup_size` member when
+ * `enable subgroups;` is emitted, the `Invocation` struct, with its `subgroup_invocation_id` member
+ * when `enable subgroups;` is emitted, and each linked fragment's active body
  * that is not empty, in dependency order. It leaves out the uniform struct, the binding lines, and
  * the entry function, so the text holds no `@group`, `@binding`, or `@compute` attribute. Thrown with
  * code `VALIDATION` when the linker finds two distinct fragments of one name or a cycle.

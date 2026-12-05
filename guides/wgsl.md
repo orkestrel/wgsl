@@ -47,58 +47,58 @@ Every table uses `Name | Kind | Signature | Summary`, in that order.
 
 The declarations every factory and class conforms to, from [`types.ts`](../src/core/types.ts).
 
-| Name                     | Kind      | Signature                                                                                     | Summary                                                                                                                                        |
-| ------------------------ | --------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `WGSLErrorCode`          | type      | `(typeof WGSL_ERROR_CODES)[number]`                                                           | Names the condition a `WGSLError` reports.                                                                                                     |
-| `WGSLErrorOptions`       | interface | `{ code, context?, cause? }`                                                                  | Configures one WGSL failure's condition, optional context, and optional cause.                                                                 |
-| `WGSLScalar`             | type      | `(typeof WGSL_SCALARS)[number]`                                                               | Names a scalar type a uniform struct member holds.                                                                                             |
-| `WGSLAccess`             | type      | `(typeof WGSL_ACCESSES)[number]`                                                              | Names the access mode of a storage slot.                                                                                                       |
-| `WGSLExtension`          | type      | `keyof typeof WGSL_EXTENSIONS`                                                                | Names a WGSL extension a fragment variant can enable.                                                                                          |
-| `WGSLSectionRole`        | type      | `(typeof WGSL_SECTION_ROLES)[number]`                                                         | Names the role of one rendered program section.                                                                                                |
-| `WGSLSection`            | interface | `{ role, name, source, line, end }`                                                           | Locates one section of a rendered program: its role, its producer, its text, and its line range.                                               |
-| `WGSLGrid`               | type      | `readonly [x: number, y: number, z: number]`                                                  | Holds a count on each of the x, y, and z axes: a workgroup size or a dispatch's workgroup counts.                                              |
-| `WGSLFieldMap`           | type      | `Readonly<Record<string, WGSLScalar>>`                                                        | Maps each uniform struct field name to its scalar type, in declaration order.                                                                  |
-| `WGSLValueMap`           | type      | `{ readonly [K in keyof F]: number; }`                                                        | Maps each field of a uniform struct to the number one dispatch writes for it.                                                                  |
-| `WGSLMember`             | interface | `{ name, element, word }`                                                                     | Describes one uniform struct member: its name, its scalar type, and its offset in 32-bit words.                                                |
-| `WGSLStruct`             | interface | `{ name, fields, size, offsets, members, source }`                                            | Describes a uniform struct: its fields, its byte layout, and its rendered WGSL declaration.                                                    |
-| `WGSLVariant`            | interface | `{ extension, source }`                                                                       | Describes a fragment body that replaces the default body when its extension is active.                                                         |
-| `WGSLFragment`           | interface | `{ name, source, uses, variant?, workgroup? }`                                                | Describes a named piece of author-written WGSL text and the fragments it uses.                                                                 |
-| `WGSLFragmentInput`      | interface | `{ name, source, uses?, variant?, workgroup? }`                                               | Carries the input `createWGSLFragment` builds a fragment from.                                                                                 |
-| `WGSLSlot`               | interface | `{ access, element }`                                                                         | Declares one storage slot of a program: its access mode and its array element type.                                                            |
-| `WGSLSlotMap`            | type      | `Readonly<Record<string, WGSLSlot>>`                                                          | Maps each storage slot name of a program to its declaration, in binding order.                                                                 |
-| `WGSLEntry`              | interface | `{ name, size, source }`                                                                      | Declares a program's compute entry point: its function name, its workgroup size, and its body.                                                 |
-| `WGSLUniform`            | interface | `{ name, struct }`                                                                            | Declares a program's uniform: the variable name its text reads and the struct it holds.                                                        |
-| `WGSLProgram`            | interface | `{ name, entry, slots, uniform, fragments }`                                                  | Describes one compute program: its entry point, its slots, its uniform, and its linked fragments.                                              |
-| `WGSLProgramInput`       | interface | `{ name, entry, slots, uniform, uses? }`                                                      | Carries the input `createWGSLProgram` builds a program from.                                                                                   |
-| `WGSLSessionStatus`      | type      | `'open' \| 'failed' \| 'destroyed'`                                                           | Names the lifecycle status of a session.                                                                                                       |
-| `WGSLBatchStatus`        | type      | `'open' \| 'submitted' \| 'aborted'`                                                          | Names the lifecycle status of a batch.                                                                                                         |
-| `WGSLSessionOptions`     | interface | `{ extensions?, uniform?, trace? }`                                                           | Configures a session's extensions, uniform slab, and batch tracer.                                                                             |
-| `WGSLSessionInterface`   | interface | `{ device, extensions, status, trace, prepare(), batch(), destroy() }`                        | Prepares programs on a borrowed device and opens batches of dispatches.                                                                        |
-| `WGSLBinding`            | interface | `{ statement, group }`                                                                        | Holds a statement's storage bind group for one set of slot buffers.                                                                            |
-| `WGSLBindingNode`        | interface | `{ next, binding }`                                                                           | Holds one level of a statement's bind cache: the next level for each slot's buffer, offset, and size, and the binding a complete path reaches. |
-| `WGSLStatementInterface` | interface | `{ program, pipeline, uniform, bind(), execute() }`                                           | Runs one prepared program on its session's device.                                                                                             |
-| `WGSLStatementOptions`   | interface | `{ program, pipeline, layout, uniform }`                                                      | Configures a statement: its program, its compute pipeline, its storage bind-group layout, and its uniform bind group.                          |
-| `WGSLSlice`              | interface | `{ buffer, offset? }`                                                                         | Locates a byte range's start inside a buffer.                                                                                                  |
-| `WGSLBatchInterface`     | interface | `{ submitted, trace, encode(), read(), copy(), clear(), submit(), execute(), abort() }`       | Records dispatches, copies, clears, and reads into one submission.                                                                             |
-| `WGSLRead`               | type      | `readonly [ staging: GPUBuffer, size: number, result: PromiseWithResolvers<ArrayBuffer> ]`    | Holds one read a batch recorded: the staging buffer its copy lands in, its byte count, and the caller's promise.                               |
-| `WGSLBatchOptions`       | interface | `{ slab, check, lease, restore, release, fail, track, trace, queries, timestamps, record }`   | Configures a batch: the session's slab and the session hooks the batch reports its lifecycle to.                                               |
-| `WGSLSlabOptions`        | interface | `{ buffer, capacity }`                                                                        | Configures a uniform slab: the uniform buffer it uploads to and its byte capacity.                                                             |
-| `WGSLSlabInterface`      | interface | `{ capacity, used, write(), upload(), clear() }`                                              | Packs each dispatch's uniform values at aligned offsets and uploads them in one write.                                                         |
-| `WGSLTraceMode`          | type      | `(typeof WGSL_TRACE_MODES)[number]`                                                           | Names how much a session's tracer records.                                                                                                     |
-| `WGSLTraceOptions`       | interface | `{ mode?, capacity? }`                                                                        | Configures a session's tracer.                                                                                                                 |
-| `WGSLTraceCause`         | type      | `'copy' \| 'clear' \| 'read' \| 'flush' \| 'statement' \| 'submit'`                           | Names what ended a compute pass.                                                                                                               |
-| `WGSLTracePass`          | interface | `{ index, dispatches, switches, cause, duration? }`                                           | Records one compute pass of a submission: its dispatches, its pipeline switches, what ended it, and its GPU time.                              |
-| `WGSLTraceStatement`     | interface | `{ name, dispatches, switches, duration? }`                                                   | Totals the dispatches of one program inside a submission.                                                                                      |
-| `WGSLTraceRecord`        | interface | `{ mode, flushes, dispatches, copies, clears, bytes, switches, dropped, passes, statements }` | Holds the trace of one settled traced batch.                                                                                                   |
-| `WGSLReduceOperation`    | type      | `(typeof WGSL_REDUCE_OPERATIONS)[number]`                                                     | Names the combining operation of a reduction.                                                                                                  |
-| `WGSLReduceInput`        | interface | `{ name?, workgroup, operation, element, reordered? }`                                        | Carries the input `createWGSLReduce` builds a reduction fragment from.                                                                         |
-| `WGSLArgReduceOperation` | type      | `(typeof WGSL_ARG_REDUCE_OPERATIONS)[number]`                                                 | Names the selecting operation of an arg-reduction.                                                                                             |
-| `WGSLArgReduceInput`     | interface | `{ name?, workgroup, operation, element }`                                                    | Carries the input `createWGSLArgReduce` builds an index-of-extreme fragment from.                                                              |
-| `WGSLScanInput`          | interface | `{ name?, workgroup, element, exclusive? }`                                                   | Carries the input `createWGSLScan` builds a prefix-sum fragment from.                                                                          |
-| `WGSLBroadcastInput`     | interface | `{ name?, workgroup, element }`                                                               | Carries the input `createWGSLBroadcast` builds a workgroup-broadcast fragment from.                                                            |
-| `WGSLBitonicOrder`       | type      | `(typeof WGSL_BITONIC_ORDERS)[number]`                                                        | Names the sort direction of a bitonic sort.                                                                                                    |
-| `WGSLBitonicInput`       | interface | `{ name?, workgroup, order, element }`                                                        | Carries the input `createWGSLBitonic` builds a workgroup sort fragment from.                                                                   |
-| `WGSLTransposeInput`     | interface | `{ name?, tile, element }`                                                                    | Carries the input `createWGSLTranspose` builds a tiled transpose fragment from.                                                                |
+| Name                     | Kind      | Signature                                                                                        | Summary                                                                                                                                        |
+| ------------------------ | --------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WGSLErrorCode`          | type      | `(typeof WGSL_ERROR_CODES)[number]`                                                              | Names the condition a `WGSLError` reports.                                                                                                     |
+| `WGSLErrorOptions`       | interface | `{ code, context?, cause? }`                                                                     | Configures one WGSL failure's condition, optional context, and optional cause.                                                                 |
+| `WGSLScalar`             | type      | `(typeof WGSL_SCALARS)[number]`                                                                  | Names a scalar type a uniform struct member holds.                                                                                             |
+| `WGSLAccess`             | type      | `(typeof WGSL_ACCESSES)[number]`                                                                 | Names the access mode of a storage slot.                                                                                                       |
+| `WGSLExtension`          | type      | `keyof typeof WGSL_EXTENSIONS`                                                                   | Names a WGSL extension a fragment variant can enable.                                                                                          |
+| `WGSLSectionRole`        | type      | `(typeof WGSL_SECTION_ROLES)[number]`                                                            | Names the role of one rendered program section.                                                                                                |
+| `WGSLSection`            | interface | `{ role, name, source, line, end }`                                                              | Locates one section of a rendered program: its role, its producer, its text, and its line range.                                               |
+| `WGSLGrid`               | type      | `readonly [x: number, y: number, z: number]`                                                     | Holds a count on each of the x, y, and z axes: a workgroup size or a dispatch's workgroup counts.                                              |
+| `WGSLFieldMap`           | type      | `Readonly<Record<string, WGSLScalar>>`                                                           | Maps each uniform struct field name to its scalar type, in declaration order.                                                                  |
+| `WGSLValueMap`           | type      | `{ readonly [K in keyof F]: number; }`                                                           | Maps each field of a uniform struct to the number one dispatch writes for it.                                                                  |
+| `WGSLMember`             | interface | `{ name, element, word }`                                                                        | Describes one uniform struct member: its name, its scalar type, and its offset in 32-bit words.                                                |
+| `WGSLStruct`             | interface | `{ name, fields, size, offsets, members, source }`                                               | Describes a uniform struct: its fields, its byte layout, and its rendered WGSL declaration.                                                    |
+| `WGSLVariant`            | interface | `{ extension, source }`                                                                          | Describes a fragment body that replaces the default body when its extension is active.                                                         |
+| `WGSLFragment`           | interface | `{ name, source, uses, variant?, workgroup? }`                                                   | Describes a named piece of author-written WGSL text and the fragments it uses.                                                                 |
+| `WGSLFragmentInput`      | interface | `{ name, source, uses?, variant?, workgroup? }`                                                  | Carries the input `createWGSLFragment` builds a fragment from.                                                                                 |
+| `WGSLSlot`               | interface | `{ access, element }`                                                                            | Declares one storage slot of a program: its access mode and its array element type.                                                            |
+| `WGSLSlotMap`            | type      | `Readonly<Record<string, WGSLSlot>>`                                                             | Maps each storage slot name of a program to its declaration, in binding order.                                                                 |
+| `WGSLEntry`              | interface | `{ name, size, source }`                                                                         | Declares a program's compute entry point: its function name, its workgroup size, and its body.                                                 |
+| `WGSLUniform`            | interface | `{ name, struct }`                                                                               | Declares a program's uniform: the variable name its text reads and the struct it holds.                                                        |
+| `WGSLProgram`            | interface | `{ name, entry, slots, uniform, fragments }`                                                     | Describes one compute program: its entry point, its slots, its uniform, and its linked fragments.                                              |
+| `WGSLProgramInput`       | interface | `{ name, entry, slots, uniform, uses? }`                                                         | Carries the input `createWGSLProgram` builds a program from.                                                                                   |
+| `WGSLSessionStatus`      | type      | `'open' \| 'failed' \| 'destroyed'`                                                              | Names the lifecycle status of a session.                                                                                                       |
+| `WGSLBatchStatus`        | type      | `'open' \| 'submitted' \| 'aborted'`                                                             | Names the lifecycle status of a batch.                                                                                                         |
+| `WGSLSessionOptions`     | interface | `{ extensions?, uniform?, trace? }`                                                              | Configures a session's extensions, uniform slab, and batch tracer.                                                                             |
+| `WGSLSessionInterface`   | interface | `{ device, extensions, status, trace, prepare(), batch(), destroy() }`                           | Prepares programs on a borrowed device and opens batches of dispatches.                                                                        |
+| `WGSLBinding`            | interface | `{ statement, group }`                                                                           | Holds a statement's storage bind group for one set of slot buffers.                                                                            |
+| `WGSLBindingNode`        | interface | `{ next, binding }`                                                                              | Holds one level of a statement's bind cache: the next level for each slot's buffer, offset, and size, and the binding a complete path reaches. |
+| `WGSLStatementInterface` | interface | `{ program, pipeline, uniform, bind(), execute() }`                                              | Runs one prepared program on its session's device.                                                                                             |
+| `WGSLStatementOptions`   | interface | `{ program, pipeline, layout, uniform }`                                                         | Configures a statement: its program, its compute pipeline, its storage bind-group layout, and its uniform bind group.                          |
+| `WGSLSlice`              | interface | `{ buffer, offset? }`                                                                            | Locates a byte range's start inside a buffer.                                                                                                  |
+| `WGSLBatchInterface`     | interface | `{ submitted, trace, encode(), read(), copy(), clear(), flush(), submit(), execute(), abort() }` | Records dispatches, copies, clears, and reads into one or more submissions.                                                                    |
+| `WGSLRead`               | type      | `readonly [ staging: GPUBuffer, size: number, result: PromiseWithResolvers<ArrayBuffer> ]`       | Holds one read a batch recorded: the staging buffer its copy lands in, its byte count, and the caller's promise.                               |
+| `WGSLBatchOptions`       | interface | `{ slab, check, lease, restore, release, fail, track, trace, queries, timestamps, record }`      | Configures a batch: the session's slab and the session hooks the batch reports its lifecycle to.                                               |
+| `WGSLSlabOptions`        | interface | `{ buffer, capacity }`                                                                           | Configures a uniform slab: the uniform buffer it uploads to and its byte capacity.                                                             |
+| `WGSLSlabInterface`      | interface | `{ capacity, used, write(), upload(), clear() }`                                                 | Packs each dispatch's uniform values at aligned offsets and uploads them in one write.                                                         |
+| `WGSLTraceMode`          | type      | `(typeof WGSL_TRACE_MODES)[number]`                                                              | Names how much a session's tracer records.                                                                                                     |
+| `WGSLTraceOptions`       | interface | `{ mode?, capacity? }`                                                                           | Configures a session's tracer.                                                                                                                 |
+| `WGSLTraceCause`         | type      | `'copy' \| 'clear' \| 'read' \| 'flush' \| 'statement' \| 'submit'`                              | Names what ended a compute pass.                                                                                                               |
+| `WGSLTracePass`          | interface | `{ index, dispatches, switches, cause, duration? }`                                              | Records one compute pass of a submission: its dispatches, its pipeline switches, what ended it, and its GPU time.                              |
+| `WGSLTraceStatement`     | interface | `{ name, dispatches, switches, duration? }`                                                      | Totals the dispatches of one program inside a submission.                                                                                      |
+| `WGSLTraceRecord`        | interface | `{ mode, flushes, dispatches, copies, clears, bytes, switches, dropped, passes, statements }`    | Holds the trace of one settled traced batch.                                                                                                   |
+| `WGSLReduceOperation`    | type      | `(typeof WGSL_REDUCE_OPERATIONS)[number]`                                                        | Names the combining operation of a reduction.                                                                                                  |
+| `WGSLReduceInput`        | interface | `{ name?, workgroup, operation, element, reordered? }`                                           | Carries the input `createWGSLReduce` builds a reduction fragment from.                                                                         |
+| `WGSLArgReduceOperation` | type      | `(typeof WGSL_ARG_REDUCE_OPERATIONS)[number]`                                                    | Names the selecting operation of an arg-reduction.                                                                                             |
+| `WGSLArgReduceInput`     | interface | `{ name?, workgroup, operation, element }`                                                       | Carries the input `createWGSLArgReduce` builds an index-of-extreme fragment from.                                                              |
+| `WGSLScanInput`          | interface | `{ name?, workgroup, element, exclusive? }`                                                      | Carries the input `createWGSLScan` builds a prefix-sum fragment from.                                                                          |
+| `WGSLBroadcastInput`     | interface | `{ name?, workgroup, element }`                                                                  | Carries the input `createWGSLBroadcast` builds a workgroup-broadcast fragment from.                                                            |
+| `WGSLBitonicOrder`       | type      | `(typeof WGSL_BITONIC_ORDERS)[number]`                                                           | Names the sort direction of a bitonic sort.                                                                                                    |
+| `WGSLBitonicInput`       | interface | `{ name?, workgroup, order, element }`                                                           | Carries the input `createWGSLBitonic` builds a workgroup sort fragment from.                                                                   |
+| `WGSLTransposeInput`     | interface | `{ name?, tile, element }`                                                                       | Carries the input `createWGSLTranspose` builds a tiled transpose fragment from.                                                                |
 
 ### Constants
 
@@ -247,15 +247,16 @@ The public methods of each behavioral interface, one table per interface.
 
 #### `WGSLBatchInterface`
 
-| Method    | Returns                | Summary                                                                                                  |
-| --------- | ---------------------- | -------------------------------------------------------------------------------------------------------- |
-| `encode`  | `void`                 | Records one dispatch of a bound statement.                                                               |
-| `read`    | `Promise<ArrayBuffer>` | Records a copy of a buffer range and resolves to its bytes after submission.                             |
-| `copy`    | `void`                 | Records a buffer-to-buffer copy of `size` bytes from `source` to `destination` outside any compute pass. |
-| `clear`   | `void`                 | Records a zero fill of a range of `buffer` outside any compute pass.                                     |
-| `submit`  | `void`                 | Hands the recorded commands to the device queue.                                                         |
-| `execute` | `Promise<void>`        | Submits the batch and resolves when the device finishes it.                                              |
-| `abort`   | `void`                 | Discards the unsubmitted commands and rejects pending reads.                                             |
+| Method    | Returns                | Summary                                                                                                                                            |
+| --------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `encode`  | `void`                 | Records one dispatch of a bound statement.                                                                                                         |
+| `read`    | `Promise<ArrayBuffer>` | Records a copy of a buffer range and resolves to its bytes after submission.                                                                       |
+| `copy`    | `void`                 | Records a buffer-to-buffer copy of `size` bytes from `source` to `destination` outside any compute pass.                                           |
+| `clear`   | `void`                 | Records a zero fill of a range of `buffer` outside any compute pass.                                                                               |
+| `flush`   | `void`                 | Submits the commands recorded since the batch opened or since the previous flush, outside any open compute pass, and continues on a fresh encoder. |
+| `submit`  | `void`                 | Hands the recorded commands to the device queue.                                                                                                   |
+| `execute` | `Promise<void>`        | Submits the batch and resolves when the device finishes it.                                                                                        |
+| `abort`   | `void`                 | Discards the unsubmitted commands and rejects pending reads.                                                                                       |
 
 ## Layout
 
@@ -317,13 +318,13 @@ The session, its statements, and its batches add these codes:
   `role`, `local`, and `fragment` out. The session caches the rejection for that text and stays
   `open`.
 - `VALIDATION` for a second `batch()` while one is open, a call other than `abort` or `execute` on
-  a submitted or aborted batch, `copy` and `clear` included, a `read_write` slot that shares its `GPUBuffer` with another slot
+  a submitted or aborted batch, `copy`, `clear`, and `flush` included, a `read_write` slot that shares its `GPUBuffer` with another slot
   even over disjoint ranges, and a device error on a submitted batch, which moves the session to
   `failed`.
 - `LIMIT` for a workgroup size or a slot count past the device's limits, a range past
   `maxStorageBufferBindingSize`, and a grid axis past `maxComputeWorkgroupsPerDimension`.
 - `HOST` for a lost device, which moves the session to `failed`.
-- `DESTROYED` for `prepare`, `batch`, `encode`, `read`, `copy`, `clear`, or `submit` after
+- `DESTROYED` for `prepare`, `batch`, `encode`, `read`, `copy`, `clear`, `flush`, or `submit` after
   `destroy`. A buffer destroyed outside the session reaches the device, which reports it as a
   `VALIDATION` failure on the submitted batch.
 - `ABORT` for an aborted signal and for each pending read of an aborted batch.
@@ -421,9 +422,9 @@ fn main(invocation: Invocation, dispatch: Dispatch) {
 ### Replace a body under an extension
 
 A variant replaces the fragment's body when `renderWGSLProgram` reads its extension as active, and
-keeps its signature. An active `subgroups` variant emits `enable subgroups;` first and adds
-`subgroup_invocation_id` and `subgroup_size` to the `Invocation` struct and leaves the `Dispatch`
-struct unchanged. When `f16` and
+keeps its signature. An active `subgroups` variant emits `enable subgroups;` first, adds
+`subgroup_invocation_id` to the per-lane `Invocation` struct, and adds the workgroup-uniform
+`subgroup_size` builtin to the `Dispatch` struct. When `f16` and
 `subgroups` are both active, `enable f16;` comes first.
 
 ```ts
@@ -535,7 +536,9 @@ await bytes
 
 ### Submit or abort a batch
 
-`submit` hands the commands to the queue and returns at once, and `execute` also waits for the
+`flush` hands commands recorded so far to the queue while keeping the batch open on a fresh encoder
+so chunked workloads settle once. `submit` hands the remaining commands to the queue, maps pending
+`read` staging buffers in parallel with drain, and returns at once, and `execute` waits for the
 device. `abort` discards the commands a batch has not submitted and rejects its pending reads with
 `ABORT`. A session holds one open batch at a time.
 
@@ -544,6 +547,8 @@ import { createWGSLSession } from '@orkestrel/wgsl'
 
 const session = createWGSLSession(device)
 const first = session.batch()
+first.encode(binding, { rows: 64 }, [1, 1, 1])
+first.flush()
 first.encode(binding, { rows: 64 }, [1, 1, 1])
 first.submit()
 const second = session.batch()
@@ -559,7 +564,8 @@ await pending.catch((error) => error.code) // 'ABORT'
 `peakPartials(invocation: Invocation, value: f32)` over `peakShared`, and `WGSL_HALF` declares
 `widenHalf(bits: u32)`. A program lists a fragment in `uses` and calls its function by name with the
 entry's `invocation` or `dispatch` parameter, or with a plain value. `WGSL_SUM` and `WGSL_PEAK` need
-a 64-invocation workgroup and carry a `subgroups` variant.
+a 64-invocation workgroup and carry a `subgroups` variant that folds subgroup partials with four
+accumulators in strides of 4.
 
 ```ts
 import { createWGSLProgram, createWGSLStruct, WGSL_HALF, WGSL_SUM } from '@orkestrel/wgsl'

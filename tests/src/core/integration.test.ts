@@ -61,7 +61,7 @@ describe('session matrix', () => {
 		it('carries no structural finding or witnessed conflict', () => {
 			const findings = scanMatrix(MATRIX)
 			expect(findings).toStrictEqual([])
-			expect(MATRIX.rows).toHaveLength(51)
+			expect(MATRIX.rows).toHaveLength(55)
 		})
 
 		it('rules every state, event, device, and handle cell once, reachable from open, with destroyed terminal', () => {

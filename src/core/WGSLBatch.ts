@@ -36,13 +36,14 @@ import { WGSLError, isWGSLError } from './errors.js'
  * previous one. Each dispatch writes its uniform values to the session's slab and binds them through
  * the 5-argument `setBindGroup(1, group, offsets, 0, 1)` overload. When the slab is full, the batch
  * ends its pass, uploads the slab, submits, clears the slab, and opens a fresh encoder. The pass
- * ends before each `read`, `copy`, and `clear`, which record `copyBufferToBuffer` and `clearBuffer`
- * on the encoder; the next `encode` begins a new pass and sets its pipeline and groups again. Every
+ * ends before each `read`, `copy`, `clear`, and `flush`, which record `copyBufferToBuffer` and `clearBuffer`
+ * on the encoder or submit earlier commands; the next `encode` begins a new pass and sets its pipeline and groups again. Every
  * upload and submit sits between a synchronous push and pop of a `validation` and an `out-of-memory`
  * error scope; a device error on a submitted command buffer moves the session to `failed` with code
- * `VALIDATION`. `read` resolves after the submission to a caller-owned copy of the bytes. Each
- * `read`, `copy`, and `clear` checks the session, the batch, its buffers' usages, and its offsets,
- * sizes, and ranges before it records anything, so a refused call leaves the open pass in place.
+ * `VALIDATION`. `read` maps its staging buffer alongside submission settlement and resolves after the
+ * submission to a caller-owned copy of the bytes. Each `read`, `copy`, and `clear` checks the session,
+ * the batch, its buffers' usages, and its offsets, sizes, and ranges before it records anything, so a
+ * refused call leaves the open pass in place.
  * Thrown with code `VALIDATION` when a call other than `abort` or `execute` arrives after `submit`
  * or `abort`; with code `ARGUMENT` for a malformed grid, a malformed `read`, `copy`, or `clear`
  * range, a buffer without the usage the call needs, or a `copy` between one buffer and itself; with
@@ -80,8 +81,10 @@ export class WGSLBatch implements WGSLBatchInterface {
 	#pipeline: GPUComputePipeline | undefined
 	#group: GPUBindGroup | undefined
 	#binding: unknown
+	#struct: WGSLStruct | undefined
 	#uniform: GPUBindGroup | undefined
 	#status: WGSLBatchStatus = 'open'
+	#recorded = false
 	#index: number | undefined
 	#dispatched = 0
 	#switched = 0
@@ -137,36 +140,36 @@ export class WGSLBatch implements WGSLBatchInterface {
 		const x = grid[0]
 		const y = grid[1]
 		const z = grid[2]
-		if (
-			typeof x !== 'number' ||
-			typeof y !== 'number' ||
-			typeof z !== 'number' ||
-			x < 1 ||
-			y < 1 ||
-			z < 1 ||
-			((x | 0) !== x && !Number.isSafeInteger(x)) ||
-			((y | 0) !== y && !Number.isSafeInteger(y)) ||
-			((z | 0) !== z && !Number.isSafeInteger(z))
-		) {
-			this.#refuseGrid(grid)
-		}
 		const limit = this.#limit
-		if (x > limit || y > limit || z > limit) {
-			throw new WGSLError(
-				`The grid [${x}, ${y}, ${z}] passes the device's ${limit} workgroups per axis; compute the grid with computeWGSLGrid or split the dispatch.`,
-				{ code: 'LIMIT', context: { grid: [x, y, z], limit } },
-			)
+		if (
+			(x | 0) !== x ||
+			x < 1 ||
+			x > limit ||
+			(y | 0) !== y ||
+			y < 1 ||
+			y > limit ||
+			(z | 0) !== z ||
+			z < 1 ||
+			z > limit
+		) {
+			this.#checkGrid(grid, x, y, z)
 		}
+		const cached = this.#binding === binding && this.#struct !== undefined
+		const struct = cached ? this.#struct : binding.statement.program.uniform.struct
+		const written = struct === undefined ? undefined : this.#slab.write(struct, values)
+		if (written !== undefined && cached) {
+			const pass = this.#pass
+			const uniform = this.#uniform
+			if (pass !== undefined && uniform !== undefined) {
+				this.#offsets[0] = written
+				pass.setBindGroup(1, uniform, this.#offsets, 0, 1)
+				pass.dispatchWorkgroups(x, y, z)
+				return
+			}
+		}
+		const target = struct ?? binding.statement.program.uniform.struct
+		const offset = written === undefined ? this.#flushWrite(target, values) : written
 		const { statement } = binding
-		const struct = statement.program.uniform.struct
-		const written = this.#slab.write(struct, values)
-		const offset = written === undefined ? this.#flushWrite(struct, values) : written
-		if (this.#binding === binding && this.#pass !== undefined && this.#uniform !== undefined) {
-			this.#offsets[0] = offset
-			this.#pass.setBindGroup(1, this.#uniform, this.#offsets, 0, 1)
-			this.#pass.dispatchWorkgroups(x, y, z)
-			return
-		}
 		const pass = this.#pass ?? this.#open()
 		const previous = this.#pipeline
 		if (previous !== statement.pipeline) {
@@ -181,10 +184,14 @@ export class WGSLBatch implements WGSLBatchInterface {
 		this.#offsets[0] = offset
 		pass.setBindGroup(1, statement.uniform, this.#offsets, 0, 1)
 		pass.dispatchWorkgroups(x, y, z)
+		this.#recorded = true
 		// A traced batch never caches the binding, so every traced dispatch reaches this count and the fast path above stays untouched.
-		if (this.#mode === 'off') this.#binding = binding
-		else
+		if (this.#mode === 'off') {
+			this.#binding = binding
+			this.#struct = target
+		} else {
 			this.#note(statement.program.name, previous !== undefined && previous !== statement.pipeline)
+		}
 	}
 
 	read(buffer: GPUBuffer, offset: number, size: number): Promise<ArrayBuffer> {
@@ -197,6 +204,7 @@ export class WGSLBatch implements WGSLBatchInterface {
 		if (this.#mode !== 'off') this.#bytes += size
 		const staging = this.#options.lease(size)
 		this.#encoder.copyBufferToBuffer(buffer, offset, staging, 0, size)
+		this.#recorded = true
 		const result = Promise.withResolvers<ArrayBuffer>()
 		// Marks the rejection handled, so an aborted read nobody awaits raises no unhandled rejection; an awaiting caller still receives it.
 		result.promise.catch(() => undefined)
@@ -223,6 +231,7 @@ export class WGSLBatch implements WGSLBatchInterface {
 			this.#bytes += size
 		}
 		this.#encoder.copyBufferToBuffer(from, start, to, at, size)
+		this.#recorded = true
 	}
 
 	clear(buffer: GPUBuffer, offset?: number, size?: number): void {
@@ -239,13 +248,27 @@ export class WGSLBatch implements WGSLBatchInterface {
 			this.#bytes += length
 		}
 		this.#encoder.clearBuffer(buffer, start, length)
+		this.#recorded = true
+	}
+
+	flush(): void {
+		this.#check()
+		if (!this.#recorded) return
+		this.#close('flush')
+		if (this.#mode !== 'off') this.#flushes += 1
+		this.#commit()
+		this.#recorded = false
+		this.#encoder = this.#device.createCommandEncoder()
 	}
 
 	submit(): void {
 		this.#check()
 		this.#close('submit')
 		this.#resolve()
-		this.#commit()
+		if (this.#submissions.length === 0 || this.#recorded || this.#stamps !== undefined) {
+			this.#commit()
+		}
+		this.#recorded = false
 		this.#status = 'submitted'
 		this.#options.release(this)
 		this.#result.resolve(this.#finish())
@@ -345,6 +368,30 @@ export class WGSLBatch implements WGSLBatchInterface {
 		return [buffer, offset]
 	}
 
+	// Checks grid coordinates when the fast 32-bit integer check misses, throwing ARGUMENT or LIMIT.
+	#checkGrid(grid: unknown, x: unknown, y: unknown, z: unknown): void {
+		if (
+			typeof x !== 'number' ||
+			typeof y !== 'number' ||
+			typeof z !== 'number' ||
+			x < 1 ||
+			y < 1 ||
+			z < 1 ||
+			((x | 0) !== x && !Number.isSafeInteger(x)) ||
+			((y | 0) !== y && !Number.isSafeInteger(y)) ||
+			((z | 0) !== z && !Number.isSafeInteger(z))
+		) {
+			this.#refuseGrid(grid)
+		}
+		const limit = this.#limit
+		if (x > limit || y > limit || z > limit) {
+			throw new WGSLError(
+				`The grid [${x}, ${y}, ${z}] passes the device's ${limit} workgroups per axis; compute the grid with computeWGSLGrid or split the dispatch.`,
+				{ code: 'LIMIT', context: { grid: [x, y, z], limit } },
+			)
+		}
+	}
+
 	// Throws an ARGUMENT error for a malformed dispatch grid.
 	#refuseGrid(grid: unknown): never {
 		throw new WGSLError(
@@ -361,7 +408,7 @@ export class WGSLBatch implements WGSLBatchInterface {
 				{ code: 'LIMIT', context: { name: struct.name, size: struct.size } },
 			)
 		}
-		this.#flush()
+		this.flush()
 		const retry = this.#slab.write(struct, values)
 		if (retry === undefined) {
 			throw new WGSLError(
@@ -410,6 +457,7 @@ export class WGSLBatch implements WGSLBatchInterface {
 		this.#pipeline = undefined
 		this.#group = undefined
 		this.#binding = undefined
+		this.#struct = undefined
 		this.#uniform = undefined
 		const index = this.#index
 		if (index === undefined || this.#passes === undefined) return
@@ -430,14 +478,6 @@ export class WGSLBatch implements WGSLBatchInterface {
 		if (this.#mode !== 'statement') return
 		if (this.#index !== undefined && this.#names !== undefined) this.#names[this.#index] = name
 		this.#close('statement')
-	}
-
-	// Submits the commands recorded so far and continues on a fresh encoder.
-	#flush(): void {
-		this.#close('flush')
-		if (this.#mode !== 'off') this.#flushes += 1
-		this.#commit()
-		this.#encoder = this.#device.createCommandEncoder()
 	}
 
 	// Resolves the recorded passes' timestamps and copies them to a leased staging buffer before the final commit.
@@ -527,25 +567,38 @@ export class WGSLBatch implements WGSLBatchInterface {
 		}
 	}
 
-	// Settles a submitted batch: on success maps every read and records its trace, and on failure rejects the reads and records none.
+	// Settles a submitted batch: maps every read and timestamp readback alongside the submission
+	// drain, and only resolves or rejects reads and records traces once drain completes.
 	async #finish(): Promise<WGSLError | undefined> {
-		const failure = await this.#drain()
-		if (failure === undefined) {
-			const [durations] = await Promise.all([
-				this.#time(),
-				Promise.all(this.#reads.map((read) => this.#map(read))),
-			])
-			const lost = this.#sessionFailure()
-			if (lost !== undefined) return lost
-			this.#settle(durations)
+		if (this.#reads.length === 0 && this.#stamps === undefined) {
+			const failure = await this.#drain()
+			if (failure !== undefined) return failure
+			if (this.#mode !== 'off') this.#settle(undefined)
 			return undefined
 		}
-		for (const [staging, , result] of this.#reads) {
-			result.reject(failure)
-			this.#options.restore(staging)
-		}
+		const drain = this.#drain()
+		const mapped =
+			this.#reads.length === 0 ? undefined : Promise.all(this.#reads.map((read) => this.#map(read)))
+		const timed = this.#stamps === undefined ? undefined : this.#time()
+		const [failure, results, durations] = await Promise.all([drain, mapped, timed])
+		for (const [staging] of this.#reads) this.#options.restore(staging)
 		if (this.#stamps !== undefined) this.#options.restore(this.#stamps)
-		return failure
+		const terminal = failure ?? this.#sessionFailure()
+		if (terminal !== undefined) {
+			for (const [, , result] of this.#reads) result.reject(terminal)
+			return terminal
+		}
+		if (results !== undefined) {
+			for (const [index, [, , result]] of this.#reads.entries()) {
+				const outcome = results[index]
+				if (outcome === undefined) continue
+				const [bytes, error] = outcome
+				if (bytes !== undefined) result.resolve(bytes)
+				else if (error !== undefined) result.reject(error)
+			}
+		}
+		this.#settle(durations)
+		return undefined
 	}
 
 	// Maps the timestamp staging buffer and returns each recorded pass's GPU time in nanoseconds, or undefined without timestamps.
@@ -565,10 +618,9 @@ export class WGSLBatch implements WGSLBatchInterface {
 			staging.unmap()
 			return durations
 		} catch {
+			if (staging.mapState === 'mapped') staging.unmap()
 			// A device that cannot map the timestamps still yields the structural counts.
 			return undefined
-		} finally {
-			this.#options.restore(staging)
 		}
 	}
 
@@ -623,21 +675,25 @@ export class WGSLBatch implements WGSLBatchInterface {
 		return failure ?? error
 	}
 
-	// Maps one staging buffer, resolves its read to a copy of the bytes, and returns the buffer to the pool.
-	async #map(read: WGSLRead): Promise<void> {
-		const [staging, size, result] = read
+	// Maps one staging buffer to a caller-owned copy of its bytes and unmaps it before settlement.
+	async #map(
+		read: WGSLRead,
+	): Promise<readonly [bytes: ArrayBuffer | undefined, error: WGSLError | undefined]> {
+		const [staging, size] = read
 		try {
 			await staging.mapAsync(WGSL_MAP.read, 0, size)
-			result.resolve(staging.getMappedRange(0, size).slice(0))
+			const bytes = staging.getMappedRange(0, size).slice(0)
 			staging.unmap()
+			return [bytes, undefined]
 		} catch (cause) {
-			const error = new WGSLError(`The device could not map a read: ${errorToMessage(cause)}`, {
-				code: 'HOST',
-				cause,
-			})
-			result.reject(error)
-		} finally {
-			this.#options.restore(staging)
+			if (staging.mapState === 'mapped') staging.unmap()
+			return [
+				undefined,
+				new WGSLError(`The device could not map a read: ${errorToMessage(cause)}`, {
+					code: 'HOST',
+					cause,
+				}),
+			]
 		}
 	}
 

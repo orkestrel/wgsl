@@ -237,9 +237,9 @@ export const WGSL_PLACE: WGSLFragment = Object.freeze({
  * reads only `local_invocation_index` and, in the variant, `subgroup_invocation_id`. The default
  * body reduces in a tree of halving strides. The
  * `subgroups` variant stores each subgroup's `subgroupAdd` partial at its first invocation's index
- * and `0.0` elsewhere, and invocation 0 adds the 64 entries in index order between 2 barriers; the
- * variant is `reordered`, so its rounding order differs from the default body's. It reads no
- * binding and no uniform member.
+ * and `0.0` elsewhere, and invocation 0 folds the 64 entries with four accumulators in strides of 4
+ * between 2 barriers; the variant is `reordered`, so its rounding order differs from the default
+ * body's. It reads no binding and no uniform member.
  *
  * @example
  * ```ts
@@ -278,11 +278,17 @@ export const WGSL_SUM: WGSLFragment = Object.freeze({
 			'\tsumShared[local] = select(0.0, partial, invocation.subgroup_invocation_id == 0u);',
 			'\tworkgroupBarrier();',
 			'\tif (local == 0u) {',
-			'\t\tvar acc = 0.0;',
-			'\t\tfor (var i = 0u; i < 64u; i += 1u) {',
-			'\t\t\tacc = acc + sumShared[i];',
+			'\t\tvar a0 = 0.0;',
+			'\t\tvar a1 = 0.0;',
+			'\t\tvar a2 = 0.0;',
+			'\t\tvar a3 = 0.0;',
+			'\t\tfor (var i = 0u; i < 64u; i += 4u) {',
+			'\t\t\ta0 = a0 + sumShared[i];',
+			'\t\t\ta1 = a1 + sumShared[i + 1u];',
+			'\t\t\ta2 = a2 + sumShared[i + 2u];',
+			'\t\t\ta3 = a3 + sumShared[i + 3u];',
 			'\t\t}',
-			'\t\tsumShared[0] = acc;',
+			'\t\tsumShared[0] = (a0 + a1) + (a2 + a3);',
 			'\t}',
 			'\tworkgroupBarrier();',
 			'\tlet total = sumShared[0];',
@@ -305,8 +311,9 @@ export const WGSL_SUM: WGSLFragment = Object.freeze({
  * default body reduces with `max` in a tree of halving strides. The `subgroups` variant is
  * `reordered`: it stores each subgroup's `subgroupMax` partial at its first invocation's index and
  * the lowest finite `f32` (`-3.4028234663852886e38`) elsewhere, and invocation 0 folds the 64 entries
- * with `max` between 2 barriers (matching `@orkestrel/infer`, so it returns `-3.4028234663852886e38`
- * rather than `-Infinity` when every input is `-Infinity`). It reads no binding and no uniform member.
+ * with `max` across four accumulators in strides of 4 between 2 barriers (matching `@orkestrel/infer`,
+ * so it returns `-3.4028234663852886e38` rather than `-Infinity` when every input is `-Infinity`). It
+ * reads no binding and no uniform member.
  *
  * @example
  * ```ts
@@ -345,11 +352,17 @@ export const WGSL_PEAK: WGSLFragment = Object.freeze({
 			'\tpeakShared[local] = select(-3.4028234663852886e38, partial, invocation.subgroup_invocation_id == 0u);',
 			'\tworkgroupBarrier();',
 			'\tif (local == 0u) {',
-			'\t\tvar acc = -3.4028234663852886e38;',
-			'\t\tfor (var i = 0u; i < 64u; i += 1u) {',
-			'\t\t\tacc = max(acc, peakShared[i]);',
+			'\t\tvar a0 = -3.4028234663852886e38;',
+			'\t\tvar a1 = -3.4028234663852886e38;',
+			'\t\tvar a2 = -3.4028234663852886e38;',
+			'\t\tvar a3 = -3.4028234663852886e38;',
+			'\t\tfor (var i = 0u; i < 64u; i += 4u) {',
+			'\t\t\ta0 = max(a0, peakShared[i]);',
+			'\t\t\ta1 = max(a1, peakShared[i + 1u]);',
+			'\t\t\ta2 = max(a2, peakShared[i + 2u]);',
+			'\t\t\ta3 = max(a3, peakShared[i + 3u]);',
 			'\t\t}',
-			'\t\tpeakShared[0] = acc;',
+			'\t\tpeakShared[0] = max(max(a0, a1), max(a2, a3));',
 			'\t}',
 			'\tworkgroupBarrier();',
 			'\tlet largest = peakShared[0];',
@@ -652,7 +665,8 @@ export const WGSL_MATH: WGSLFragment = Object.freeze({
  * a later barrier. The default body reduces `0u`/`1u` words with `|` or `&` in a tree of halving
  * strides. The `subgroups` variant stores each subgroup's `subgroupAny` or `subgroupAll` at its first
  * invocation's index and the identity elsewhere, `0u` for any and `1u` for all, and invocation 0
- * folds the 64 entries; it makes no subgroup size assumption and its result is `exact`.
+ * folds the 64 entries with four accumulators in strides of 4; it makes no subgroup size assumption
+ * and its result is `exact`.
  *
  * @example
  * ```ts
@@ -706,11 +720,17 @@ export const WGSL_JOIN: WGSLFragment = Object.freeze({
 			'\tjoinShared[local] = select(0u, select(0u, 1u, partial), invocation.subgroup_invocation_id == 0u);',
 			'\tworkgroupBarrier();',
 			'\tif (local == 0u) {',
-			'\t\tvar acc = 0u;',
-			'\t\tfor (var i = 0u; i < 64u; i += 1u) {',
-			'\t\t\tacc = acc | joinShared[i];',
+			'\t\tvar a0 = 0u;',
+			'\t\tvar a1 = 0u;',
+			'\t\tvar a2 = 0u;',
+			'\t\tvar a3 = 0u;',
+			'\t\tfor (var i = 0u; i < 64u; i += 4u) {',
+			'\t\t\ta0 = a0 | joinShared[i];',
+			'\t\t\ta1 = a1 | joinShared[i + 1u];',
+			'\t\t\ta2 = a2 | joinShared[i + 2u];',
+			'\t\t\ta3 = a3 | joinShared[i + 3u];',
 			'\t\t}',
-			'\t\tjoinShared[0u] = acc;',
+			'\t\tjoinShared[0u] = (a0 | a1) | (a2 | a3);',
 			'\t}',
 			'\tworkgroupBarrier();',
 			'\tlet result = workgroupUniformLoad(&joinShared[0u]) != 0u;',
@@ -724,11 +744,17 @@ export const WGSL_JOIN: WGSLFragment = Object.freeze({
 			'\tjoinShared[local] = select(1u, select(0u, 1u, partial), invocation.subgroup_invocation_id == 0u);',
 			'\tworkgroupBarrier();',
 			'\tif (local == 0u) {',
-			'\t\tvar acc = 1u;',
-			'\t\tfor (var i = 0u; i < 64u; i += 1u) {',
-			'\t\t\tacc = acc & joinShared[i];',
+			'\t\tvar a0 = 1u;',
+			'\t\tvar a1 = 1u;',
+			'\t\tvar a2 = 1u;',
+			'\t\tvar a3 = 1u;',
+			'\t\tfor (var i = 0u; i < 64u; i += 4u) {',
+			'\t\t\ta0 = a0 & joinShared[i];',
+			'\t\t\ta1 = a1 & joinShared[i + 1u];',
+			'\t\t\ta2 = a2 & joinShared[i + 2u];',
+			'\t\t\ta3 = a3 & joinShared[i + 3u];',
 			'\t\t}',
-			'\t\tjoinShared[0u] = acc;',
+			'\t\tjoinShared[0u] = (a0 & a1) & (a2 & a3);',
 			'\t}',
 			'\tworkgroupBarrier();',
 			'\tlet result = workgroupUniformLoad(&joinShared[0u]) != 0u;',

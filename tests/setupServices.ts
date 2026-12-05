@@ -741,7 +741,7 @@ export async function readDawnRoute(page: Page): Promise<DawnRouteResult> {
  * Creates the probe (a) program: a two-axis place read through `num_workgroups`, and a `lane` fragment whose `subgroups` variant packs `subgroup_size` and `subgroup_invocation_id`.
  *
  * @remarks
- * Both fragments take the `Invocation` struct by value, and `place` also takes the `Dispatch` struct. The entry's workgroup size is `[4, 1, 1]`,
+ * Both fragments take the `Dispatch` struct by value, and `place` also takes the `Invocation` struct. The entry's workgroup size is `[4, 1, 1]`,
  * so a `[2, 2, 1]` grid covers the places 0 to 15 once each; place `i` writes `i + 1` to
  * `destination`, and its `lane` word to `lanes`: `0` by default, and `subgroup_size << 16 |
  * subgroup_invocation_id` under the variant.
@@ -756,11 +756,11 @@ export function createDawnEntryProgram() {
 	})
 	const lane = createWGSLFragment({
 		name: 'lane',
-		source: 'fn lane(invocation: Invocation) -> u32 {\n\treturn 0u;\n}',
+		source: 'fn lane(invocation: Invocation, dispatch: Dispatch) -> u32 {\n\treturn 0u;\n}',
 		variant: {
 			extension: 'subgroups',
 			source:
-				'fn lane(invocation: Invocation) -> u32 {\n\treturn (invocation.subgroup_size << 16u) | invocation.subgroup_invocation_id;\n}',
+				'fn lane(invocation: Invocation, dispatch: Dispatch) -> u32 {\n\treturn (dispatch.subgroup_size << 16u) | invocation.subgroup_invocation_id;\n}',
 		},
 	})
 	return createWGSLProgram({
@@ -769,7 +769,7 @@ export function createDawnEntryProgram() {
 			name: 'main',
 			size: [4, 1, 1],
 			source:
-				'\tlet index = place(invocation, dispatch);\n\tif (index < shape.count) {\n\t\tdestination[index] = index + 1u;\n\t\tlanes[index] = lane(invocation);\n\t}',
+				'\tlet index = place(invocation, dispatch);\n\tif (index < shape.count) {\n\t\tdestination[index] = index + 1u;\n\t\tlanes[index] = lane(invocation, dispatch);\n\t}',
 		},
 		slots: {
 			destination: { access: 'read_write', element: 'u32' },

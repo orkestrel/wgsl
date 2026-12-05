@@ -465,6 +465,7 @@ describe('Tier 2 compute canon factories', () => {
 		expect(reordered.workgroup).toBe(256)
 		expect(reordered.variant?.extension).toBe('subgroups')
 		expect(reordered.variant?.source).toContain('subgroupAnd(value)')
+		expect(reordered.variant?.source).toContain('i += 4u')
 		expect(reordered.source).toContain('var<workgroup> sumFastShared: array<u32, 256>;')
 	})
 

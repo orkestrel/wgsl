@@ -1832,6 +1832,7 @@ export const WGSL_BATCH_CALLS = Object.freeze([
 	'read',
 	'copy',
 	'clear',
+	'flush',
 	'submit',
 	'execute',
 	'abort',
@@ -2073,6 +2074,8 @@ export class WGSLSessionFixture {
 				return this.#last.copy({ buffer: this.#buffer }, { buffer: this.#spare }, 16)
 			case 'clear':
 				return this.#last.clear(this.#buffer)
+			case 'flush':
+				return this.#last.flush()
 			case 'submit':
 				return this.#last.submit()
 			case 'execute':

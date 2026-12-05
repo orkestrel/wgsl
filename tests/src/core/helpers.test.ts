@@ -134,6 +134,13 @@ const DISPATCH_TEXT = [
 	'\t@builtin(num_workgroups) num_workgroups: vec3u,',
 	'}',
 ].join('\n')
+const SUBGROUP_DISPATCH_TEXT = [
+	'struct Dispatch {',
+	'\t@builtin(workgroup_id) workgroup_id: vec3u,',
+	'\t@builtin(num_workgroups) num_workgroups: vec3u,',
+	'\t@builtin(subgroup_size) subgroup_size: u32,',
+	'}',
+].join('\n')
 const INVOCATION_TEXT = [
 	'struct Invocation {',
 	'\t@builtin(local_invocation_index) local_invocation_index: u32,',
@@ -143,7 +150,6 @@ const SUBGROUP_INVOCATION_TEXT = [
 	'struct Invocation {',
 	'\t@builtin(local_invocation_index) local_invocation_index: u32,',
 	'\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,',
-	'\t@builtin(subgroup_size) subgroup_size: u32,',
 	'}',
 ].join('\n')
 
@@ -326,19 +332,19 @@ describe('renderWGSLProgram', () => {
 		expect(text).toContain('\t@builtin(subgroup_size) subgroup_size: u32,')
 	})
 
-	it('keeps the subgroup builtins in Invocation and only the uniform workgroup builtins in Dispatch', () => {
+	it('keeps subgroup_size on uniform Dispatch and subgroup_invocation_id on per-lane Invocation', () => {
 		const text = renderWGSLProgram(VARIANTS, { f16: false, subgroups: true })
 		expect(text).toContain(
 			[
 				'struct Dispatch {',
 				'\t@builtin(workgroup_id) workgroup_id: vec3u,',
 				'\t@builtin(num_workgroups) num_workgroups: vec3u,',
+				'\t@builtin(subgroup_size) subgroup_size: u32,',
 				'}',
 				'',
 				'struct Invocation {',
 				'\t@builtin(local_invocation_index) local_invocation_index: u32,',
 				'\t@builtin(subgroup_invocation_id) subgroup_invocation_id: u32,',
-				'\t@builtin(subgroup_size) subgroup_size: u32,',
 				'}',
 			].join('\n'),
 		)
@@ -453,13 +459,14 @@ describe('collectWGSLSections', () => {
 		).toStrictEqual([
 			['enable', 'enable', 1, 2],
 			['struct', 'Shape', 4, 7],
-			['dispatch', 'Dispatch', 9, 12],
-			['invocation', 'Invocation', 14, 18],
+			['dispatch', 'Dispatch', 9, 13],
+			['invocation', 'Invocation', 15, 18],
 			['bindings', 'bindings', 20, 22],
 			['fragment', 'half', 24, 24],
 			['fragment', 'total', 26, 26],
 			['entry', 'main', 28, 34],
 		])
+		expect(sections[2]?.source).toBe(SUBGROUP_DISPATCH_TEXT)
 		expect(sections[3]?.source).toBe(SUBGROUP_INVOCATION_TEXT)
 	})
 
@@ -543,7 +550,7 @@ describe('renderWGSLFragment', () => {
 		expect(renderWGSLFragment(WGSL_JOIN, { f16: false, subgroups: true })).toBe(
 			`${[
 				'enable subgroups;',
-				DISPATCH_TEXT,
+				SUBGROUP_DISPATCH_TEXT,
 				SUBGROUP_INVOCATION_TEXT,
 				requireValue(WGSL_JOIN.variant).source,
 			].join('\n\n')}\n`,
