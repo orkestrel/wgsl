@@ -1,4 +1,16 @@
-import type { WGSL_ACCESSES, WGSL_ERROR_CODES, WGSL_EXTENSIONS, WGSL_SCALARS } from './constants.js'
+import type {
+	WGSL_ACCESSES,
+	WGSL_ARG_REDUCE_OPERATIONS,
+	WGSL_BITONIC_ORDERS,
+	WGSL_ERROR_CODES,
+	WGSL_EXTENSIONS,
+	WGSL_REDUCE_OPERATIONS,
+	WGSL_SCALARS,
+	WGSL_SECTION_ROLES,
+	WGSL_TILE_SIZES,
+	WGSL_TRACE_MODES,
+	WGSL_WORKGROUPS,
+} from './constants.js'
 import type { WGSLError } from './errors.js'
 
 /**
@@ -57,6 +69,46 @@ export type WGSLAccess = (typeof WGSL_ACCESSES)[number]
  * ```
  */
 export type WGSLExtension = keyof typeof WGSL_EXTENSIONS
+
+/**
+ * Names the role of one rendered program section.
+ *
+ * @example
+ * ```ts
+ * const role: WGSLSectionRole = 'fragment'
+ * ```
+ */
+export type WGSLSectionRole = (typeof WGSL_SECTION_ROLES)[number]
+
+/**
+ * Locates one section of a rendered program: its role, its producer, its text, and its line range.
+ *
+ * @remarks
+ * `collectWGSLSections` returns the sections in render order. Joining their `source` values with
+ * `\n\n` and ending the text with `\n` equals `renderWGSLProgram` for the same program and
+ * extensions, and `line` and `end` index that rendered text.
+ *
+ * @example
+ * ```ts
+ * const section: WGSLSection = { role: 'fragment', name: 'sumPartials', source: 'fn sumPartials() {}', line: 12, end: 12 }
+ * ```
+ */
+export interface WGSLSection {
+	/** Names which rendered section this record holds. */
+	readonly role: WGSLSectionRole
+	/**
+	 * Names what produced the section, by role: `'enable'` for the extension directives, the struct's
+	 * name for `struct`, `'Dispatch'` for `dispatch`, `'Invocation'` for `invocation`, `'bindings'`
+	 * for `bindings`, the fragment's `name` for `fragment`, and the entry's `name` for `entry`.
+	 */
+	readonly name: string
+	/** Holds the exact section WGSL text, without separator line feeds. */
+	readonly source: string
+	/** Holds the 1-based start line of this section in `renderWGSLProgram` output. */
+	readonly line: number
+	/** Holds the 1-based inclusive end line of this section in `renderWGSLProgram` output. */
+	readonly end: number
+}
 
 /**
  * Holds a count on each of the x, y, and z axes: a workgroup size or a dispatch's workgroup counts.
@@ -165,6 +217,8 @@ export interface WGSLFragment {
 	readonly uses: readonly WGSLFragment[]
 	/** Holds the body that replaces `source` when its extension is active. */
 	readonly variant?: WGSLVariant
+	/** Holds the exact workgroup invocation count (`x * y * z`) the fragment's shared memory requires, if any. */
+	readonly workgroup?: number
 }
 
 /**
@@ -184,6 +238,8 @@ export interface WGSLFragmentInput {
 	readonly uses?: readonly WGSLFragment[]
 	/** Holds the body that replaces `source` when its extension is active. */
 	readonly variant?: WGSLVariant
+	/** Holds the exact workgroup invocation count (`x * y * z`) the fragment's shared memory requires, if any. */
+	readonly workgroup?: number
 }
 
 /**
@@ -317,14 +373,16 @@ export type WGSLSessionStatus = 'open' | 'failed' | 'destroyed'
 export type WGSLBatchStatus = 'open' | 'submitted' | 'aborted'
 
 /**
- * Configures a session's extensions and its uniform slab.
+ * Configures a session's extensions, uniform slab, and batch tracer.
  *
  * @remarks
  * `extensions` switches an extension the device supports off; it never switches one on.
- * `uniform.size` sets the slab's byte capacity. Default: `WGSL_UNIFORM_SIZE`. The session
+ * `uniform.size` sets the slab's byte capacity. Default: `WGSL_UNIFORM_SIZE`. `trace` enables
+ * per-batch recording under `'pass'` or `'statement'` mode and sets pass capacity. The session
  * constructor reads these options through `resolveOptions` and throws with code `ARGUMENT` for an
  * unknown key at any level, an `extensions` value that is not a boolean, a `uniform.size` that is
- * `null` or not a positive safe multiple of 4, and an `options` value that is not a record.
+ * `null` or not a positive safe multiple of 4, a `trace.mode` outside `WGSL_TRACE_MODES`, a
+ * `trace.capacity` outside integers 1 to 2048, and an `options` value that is not a record.
  *
  * @example
  * ```ts
@@ -336,6 +394,8 @@ export interface WGSLSessionOptions {
 	readonly extensions?: Partial<Readonly<Record<WGSLExtension, boolean>>>
 	/** Configures the uniform slab. */
 	readonly uniform?: { readonly size?: number }
+	/** Configures the session's tracer. */
+	readonly trace?: WGSLTraceOptions
 }
 
 /**
@@ -353,6 +413,11 @@ export interface WGSLSessionInterface {
 	readonly extensions: Readonly<Record<WGSLExtension, boolean>>
 	/** Reports the session's lifecycle status. */
 	readonly status: WGSLSessionStatus
+	/**
+	 * Holds the trace of the last settled traced batch, or `undefined` when tracing is `'off'` or no
+	 * traced batch has settled.
+	 */
+	readonly trace: WGSLTraceRecord | undefined
 	/** Prepares a program as a statement on the session's device. */
 	prepare<S extends WGSLSlotMap, F extends WGSLFieldMap>(
 		program: WGSLProgram<S, F>,
@@ -481,6 +546,11 @@ export interface WGSLSlice {
 export interface WGSLBatchInterface {
 	/** Reports whether the batch has been submitted. */
 	readonly submitted: boolean
+	/**
+	 * Holds the trace of the batch after it settles, or `undefined` before settlement, when aborted
+	 * before submission, on fault, or when tracing is `'off'`.
+	 */
+	readonly trace: WGSLTraceRecord | undefined
 	/** Records one dispatch of a bound statement. */
 	encode<S extends WGSLSlotMap, F extends WGSLFieldMap>(
 		binding: WGSLBinding<S, F>,
@@ -555,11 +625,26 @@ export type WGSLRead = readonly [
  * at least `size` bytes and `restore` takes it back. `release` frees the session's open-batch slot
  * when the batch is submitted or aborted. `fail` records a submitted batch's device failure as the
  * session's terminal failure. `track` registers a settling promise that `destroy` waits for; the
- * promise never rejects.
+ * promise never rejects. `trace` sets the tracer's mode and pass capacity. `queries` and
+ * `timestamps` are the session's timestamp query set and the buffer it resolves into, both
+ * `undefined` when tracing is `'off'` or the device lacks `'timestamp-query'`. `record` receives a
+ * traced batch's record when the batch settles.
  *
  * @example
  * ```ts
- * const batch = new WGSLBatch(device, { slab, check, lease, restore, release, fail, track })
+ * const batch = new WGSLBatch(device, {
+ * 	slab,
+ * 	check,
+ * 	lease,
+ * 	restore,
+ * 	release,
+ * 	fail,
+ * 	track,
+ * 	trace: { mode: 'off', capacity: 512 },
+ * 	queries: undefined,
+ * 	timestamps: undefined,
+ * 	record,
+ * })
  * ```
  */
 export interface WGSLBatchOptions {
@@ -577,6 +662,14 @@ export interface WGSLBatchOptions {
 	readonly fail: (error: WGSLError) => void
 	/** Registers a promise that settles when the batch's device work and reads finish. */
 	readonly track: (work: Promise<unknown>) => void
+	/** Holds the tracer's mode and the most passes one batch records. */
+	readonly trace: Required<WGSLTraceOptions>
+	/** Holds the session's timestamp query set, or `undefined` when the batch records no GPU time. */
+	readonly queries: GPUQuerySet | undefined
+	/** Holds the buffer the query set resolves into, or `undefined` when the batch records no GPU time. */
+	readonly timestamps: GPUBuffer | undefined
+	/** Receives a traced batch's record when the batch settles. */
+	readonly record: (record: WGSLTraceRecord) => void
 }
 
 /**
@@ -617,4 +710,300 @@ export interface WGSLSlabInterface {
 	upload(): void
 	/** Empties the slab for the next batch. */
 	clear(): void
+}
+
+/**
+ * Names how much a session's tracer records.
+ *
+ * @remarks
+ * `'off'` records nothing and costs the default path nothing. `'pass'` records one record per compute
+ * pass. `'statement'` records one compute pass per dispatch and totals them by program name.
+ *
+ * @example
+ * ```ts
+ * const mode: WGSLTraceMode = 'pass'
+ * ```
+ */
+export type WGSLTraceMode = (typeof WGSL_TRACE_MODES)[number]
+
+/**
+ * Configures a session's tracer.
+ *
+ * @remarks
+ * `mode` defaults to `'off'`. `capacity` defaults to `512` and is bounded by `2048` (each compute
+ * pass uses two entries of WebGPU's 4096-entry timestamp query set); any pass past `capacity`
+ * increments `WGSLTraceRecord.dropped`.
+ *
+ * @example
+ * ```ts
+ * const options: WGSLTraceOptions = { mode: 'pass', capacity: 256 }
+ * ```
+ */
+export interface WGSLTraceOptions {
+	/** Names how much the tracer records. Default: `'off'`. */
+	readonly mode?: WGSLTraceMode
+	/** Holds the most passes one submission records (1 to 2048). Default: `512`. */
+	readonly capacity?: number
+}
+
+/**
+ * Names what ended a compute pass.
+ *
+ * @example
+ * ```ts
+ * const cause: WGSLTraceCause = 'flush'
+ * ```
+ */
+export type WGSLTraceCause = 'copy' | 'clear' | 'read' | 'flush' | 'statement' | 'submit'
+
+/**
+ * Records one compute pass of a submission: its dispatches, its pipeline switches, what ended it, and its GPU time.
+ *
+ * @remarks
+ * `index` counts the submission's passes from `0`. `duration` is in nanoseconds and is `undefined`
+ * when the device lacks `'timestamp-query'` or when timestamp readback fails.
+ *
+ * @example
+ * ```ts
+ * const pass: WGSLTracePass = { index: 0, dispatches: 12, switches: 3, cause: 'read', duration: 48_000 }
+ * ```
+ */
+export interface WGSLTracePass {
+	/** Holds the pass's position in the submission, from `0`. */
+	readonly index: number
+	/** Counts the dispatches the pass holds. */
+	readonly dispatches: number
+	/** Counts the pipeline switches inside the pass. */
+	readonly switches: number
+	/** Names what ended the pass. */
+	readonly cause: WGSLTraceCause
+	/** Holds the pass's GPU time in nanoseconds, or `undefined` when the device lacks `'timestamp-query'` or readback fails. */
+	readonly duration?: number
+}
+
+/**
+ * Totals the dispatches of one program inside a submission.
+ *
+ * @remarks
+ * `name` is the program's name. `duration` is in nanoseconds and is `undefined` when `mode` is
+ * `'pass'`, when the device lacks `'timestamp-query'`, when timestamp readback fails, or when every
+ * pass for that program exceeded `capacity`; when `dropped > 0`, it sums only the passes recorded
+ * within `capacity`.
+ *
+ * @example
+ * ```ts
+ * const statement: WGSLTraceStatement = { name: 'sumPartials', dispatches: 40, switches: 0, duration: 910_000 }
+ * ```
+ */
+export interface WGSLTraceStatement {
+	/** Names the program. */
+	readonly name: string
+	/** Counts the program's dispatches. */
+	readonly dispatches: number
+	/** Counts the times the program's pipeline replaced another inside a pass. */
+	readonly switches: number
+	/** Holds the program's GPU time in nanoseconds for recorded `'statement'` passes, or `undefined` otherwise. */
+	readonly duration?: number
+}
+
+/**
+ * Holds the trace of one settled traced batch.
+ *
+ * @remarks
+ * `passes` lists the recorded compute passes in recording order and `statements` totals the
+ * dispatches by program name. `dropped` counts the passes past the tracer's `capacity`. `bytes`
+ * counts the bytes the batch's copies, clears, and reads moved.
+ *
+ * @example
+ * ```ts
+ * const record: WGSLTraceRecord = {
+ * 	mode: 'pass',
+ * 	flushes: 0,
+ * 	dispatches: 12,
+ * 	copies: 0,
+ * 	clears: 0,
+ * 	bytes: 0,
+ * 	switches: 3,
+ * 	dropped: 0,
+ * 	passes: [],
+ * 	statements: [],
+ * }
+ * ```
+ */
+export interface WGSLTraceRecord {
+	/** Names the mode the record was taken in. */
+	readonly mode: Exclude<WGSLTraceMode, 'off'>
+	/** Counts the slab flushes that split the submission. */
+	readonly flushes: number
+	/** Counts the dispatches. */
+	readonly dispatches: number
+	/** Counts the buffer-to-buffer copies. */
+	readonly copies: number
+	/** Counts the buffer clears. */
+	readonly clears: number
+	/** Counts the bytes copied, cleared, and read. */
+	readonly bytes: number
+	/** Counts the pipeline switches across all passes. */
+	readonly switches: number
+	/** Counts the passes past the tracer's capacity. */
+	readonly dropped: number
+	/** Lists the recorded compute passes in recording order. */
+	readonly passes: readonly WGSLTracePass[]
+	/** Totals the dispatches by program name. */
+	readonly statements: readonly WGSLTraceStatement[]
+}
+
+/**
+ * Names the combining operation of a reduction.
+ *
+ * @example
+ * ```ts
+ * const operation: WGSLReduceOperation = 'sum'
+ * ```
+ */
+export type WGSLReduceOperation = (typeof WGSL_REDUCE_OPERATIONS)[number]
+
+/**
+ * Carries the input `createWGSLReduce` builds a reduction fragment from.
+ *
+ * @remarks
+ * `'and'` and `'or'` take `'u32'` or `'i32'` only; `createWGSLReduce` refuses an `f32` with them
+ * under code `ARGUMENT`. When `reordered` is `false` (the default), the reduction keeps a fixed
+ * binary tree combine order across workgroup shared memory; when `true`, a `subgroups` variant is
+ * attached that combines subgroup lanes before the workgroup fold. Inactive or neutral lanes use
+ * `WGSL_REDUCE_IDENTITIES` (`±3.4028234663852886e38` for `f32` `max`/`min`).
+ *
+ * @example
+ * ```ts
+ * const input: WGSLReduceInput = { workgroup: 256, operation: 'max', element: 'f32' }
+ * ```
+ */
+export interface WGSLReduceInput {
+	/** Names the fragment. Default: a name built from `operation`, `element`, and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the reduction needs. */
+	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	/** Names the combining operation. */
+	readonly operation: WGSLReduceOperation
+	/** Names the element type reduced. */
+	readonly element: WGSLScalar
+	/** Permits tree or subgroup reordering during reduction. Default: `false`. */
+	readonly reordered?: boolean
+}
+
+/**
+ * Names the selecting operation of an arg-reduction.
+ *
+ * @example
+ * ```ts
+ * const operation: WGSLArgReduceOperation = 'max'
+ * ```
+ */
+export type WGSLArgReduceOperation = (typeof WGSL_ARG_REDUCE_OPERATIONS)[number]
+
+/**
+ * Carries the input `createWGSLArgReduce` builds an index-of-extreme fragment from.
+ *
+ * @remarks
+ * A tie resolves to the lowest index.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLArgReduceInput = { workgroup: 128, operation: 'max', element: 'f32' }
+ * ```
+ */
+export interface WGSLArgReduceInput {
+	/** Names the fragment. Default: a name built from `operation`, `element`, and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the reduction needs. */
+	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	/** Names whether the largest or the smallest value wins. */
+	readonly operation: WGSLArgReduceOperation
+	/** Names the element type compared. */
+	readonly element: WGSLScalar
+}
+
+/**
+ * Carries the input `createWGSLScan` builds a prefix-sum fragment from.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLScanInput = { workgroup: 256, element: 'u32', exclusive: true }
+ * ```
+ */
+export interface WGSLScanInput {
+	/** Names the fragment. Default: a name built from `exclusive`, `element`, and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the scan needs. */
+	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	/** Names the element type scanned. */
+	readonly element: WGSLScalar
+	/** Omits each index's own input from its prefix sum. Default: `false`. */
+	readonly exclusive?: boolean
+}
+
+/**
+ * Carries the input `createWGSLBroadcast` builds a workgroup-broadcast fragment from.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLBroadcastInput = { workgroup: 64, element: 'f32' }
+ * ```
+ */
+export interface WGSLBroadcastInput {
+	/** Names the fragment. Default: a name built from `element` and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the broadcast needs. */
+	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	/** Names the element type broadcast. */
+	readonly element: WGSLScalar
+}
+
+/**
+ * Names the sort direction of a bitonic sort.
+ *
+ * @example
+ * ```ts
+ * const order: WGSLBitonicOrder = 'ascending'
+ * ```
+ */
+export type WGSLBitonicOrder = (typeof WGSL_BITONIC_ORDERS)[number]
+
+/**
+ * Carries the input `createWGSLBitonic` builds a workgroup sort fragment from.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLBitonicInput = { workgroup: 128, order: 'ascending', element: 'u32' }
+ * ```
+ */
+export interface WGSLBitonicInput {
+	/** Names the fragment. Default: a name built from `order`, `element`, and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count, which is also the sorted length. */
+	readonly workgroup: (typeof WGSL_WORKGROUPS)[number]
+	/** Names the sort direction. */
+	readonly order: WGSLBitonicOrder
+	/** Names the element type sorted. */
+	readonly element: WGSLScalar
+}
+
+/**
+ * Carries the input `createWGSLTranspose` builds a tiled transpose fragment from.
+ *
+ * @remarks
+ * The returned fragment's `workgroup` guard holds the invocation count its tile needs (256 for both `16` and `32` tiles).
+ *
+ * @example
+ * ```ts
+ * const input: WGSLTransposeInput = { tile: 16, element: 'f32' }
+ * ```
+ */
+export interface WGSLTransposeInput {
+	/** Names the fragment. Default: a name built from `element` and `tile`. */
+	readonly name?: string
+	/** Holds the tile's side length in elements. */
+	readonly tile: (typeof WGSL_TILE_SIZES)[number]
+	/** Names the element type transposed. */
+	readonly element: WGSLScalar
 }

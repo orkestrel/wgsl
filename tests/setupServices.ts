@@ -15,21 +15,40 @@ import {
 	computeWGSLWords,
 	WGSL_ADD_PROGRAM,
 	WGSL_BARRIER_PROGRAM,
+	WGSL_BFLOAT_PROGRAM,
+	WGSL_BFLOAT_WORDS,
 	WGSL_BROKEN_PROGRAM,
+	WGSL_BYTES_PROGRAM,
+	WGSL_BYTES_WORDS,
 	WGSL_COMPOSED_PROGRAM,
 	WGSL_COPY_PROGRAM,
 	WGSL_DIAMOND_HALVES,
 	WGSL_DIAMOND_PROGRAM,
 	WGSL_DIVERGENT_PROGRAM,
+	WGSL_FLOAT_PROGRAM,
+	WGSL_FLOAT_WORDS,
+	WGSL_GATED_PROGRAM,
 	WGSL_HALF_CASES,
 	WGSL_HALF_PROGRAM,
+	WGSL_JOIN_CASES,
+	WGSL_JOIN_PROGRAM,
+	WGSL_JOIN_SEED,
+	WGSL_MATH_PROGRAM,
+	WGSL_MATH_VALUES,
+	WGSL_MEGA_PROGRAM,
+	WGSL_ONLINE_PROGRAM,
 	WGSL_PEAK_PROGRAM,
 	WGSL_PEAK_VALUES,
 	WGSL_PLACE_PROGRAM,
 	WGSL_POINTER_PROGRAM,
+	WGSL_ROW_PROGRAM,
+	WGSL_ROW_WORDS,
 	WGSL_SLICE_PROGRAM,
+	WGSL_SPLIT_PROGRAM,
 	WGSL_SUM_PROGRAM,
 	WGSL_SUM_VALUES,
+	WGSL_SUM_WORDS,
+	WGSL_WIDE_PROGRAM,
 } from './setup.js'
 
 /** Names the page URL each `service:dawn` probe loads; a fulfilled route serves it, so it is a secure context with no server. */
@@ -921,8 +940,13 @@ export function createDawnMergePlan(): DawnPlan {
 	])
 }
 
-// Holds `DAWN_COPY_CODE` over a 16-byte uniform at a static offset and two storage ranges.
-function createDawnCopyPlan(submissions: readonly DawnSubmission[]): DawnPlan {
+/**
+ * Holds `DAWN_COPY_CODE` over a 16-byte uniform at a static offset and two storage ranges.
+ *
+ * @param submissions - Command submissions encoding copy dispatches
+ * @returns The Dawn execution plan covering both storage targets
+ */
+export function createDawnCopyPlan(submissions: readonly DawnSubmission[]): DawnPlan {
 	return {
 		code: DAWN_COPY_CODE,
 		layouts: [
@@ -947,8 +971,13 @@ function createDawnCopyPlan(submissions: readonly DawnSubmission[]): DawnPlan {
 	}
 }
 
-// Dispatches the copy into storage group `target` with the uniform group at its static offset.
-function createDawnCopyDispatch(target: number): DawnDispatch {
+/**
+ * Dispatches the copy into storage group `target` with the uniform group at its static offset.
+ *
+ * @param target - Storage bind group index (`0` or `1`)
+ * @returns Dispatch descriptor targeting that storage group
+ */
+export function createDawnCopyDispatch(target: number): DawnDispatch {
 	return {
 		bound: [
 			{ group: target, start: 0, length: 0 },
@@ -990,8 +1019,14 @@ export function createDawnSplitPlan(): DawnPlan {
 	)
 }
 
-// Binds `DAWN_ALIAS_CODE`'s `read` slot to the first buffer and its `read_write` slot to the last.
-function createDawnPairPlan(buffers: readonly DawnBuffer[], count: number): DawnPlan {
+/**
+ * Binds `DAWN_ALIAS_CODE`'s `read` slot to the first buffer and its `read_write` slot to the last.
+ *
+ * @param buffers - Buffer descriptors backing the alias or split plan
+ * @param count - Total buffer count (`1` for aliased, `2` for split)
+ * @returns Dawn plan wiring both slots and reading back the target word
+ */
+export function createDawnPairPlan(buffers: readonly DawnBuffer[], count: number): DawnPlan {
 	const last = count - 1
 	return {
 		code: DAWN_ALIAS_CODE,
@@ -1128,17 +1163,20 @@ export interface DawnFailure {
 	readonly context: Readonly<Record<string, unknown>> | undefined
 }
 
-/** Holds one batch's reads, the device calls it made, and whether every read resolved to its own `ArrayBuffer`. */
+/** Holds one batch's reads, the device calls it made, whether every read resolved to its own `ArrayBuffer`, and its trace when enabled. */
 export interface DawnBatchResult {
 	readonly reads: ReadonlyArray<readonly number[]>
 	readonly calls: readonly string[]
 	readonly distinct: boolean
+	readonly trace?: WGSLCore.WGSLTraceRecord
 }
 
-/** Holds a run's caught failure, its batch results, and the first validation error outside the session's own scopes. */
+/** Holds a run's caught failure, its batch results, the session trace when enabled, whether `'timestamp-query'` was active, and the first validation error outside the session's own scopes. */
 export interface DawnRunResult {
 	readonly failure: DawnFailure | undefined
 	readonly batches: readonly DawnBatchResult[]
+	readonly trace?: WGSLCore.WGSLTraceRecord
+	readonly timestamps: boolean
 	readonly error: string | undefined
 }
 
@@ -1347,6 +1385,7 @@ export async function executeDawnBatches(
 			reads: ranges.map((range) => [...new Uint32Array(range)]),
 			calls: log.slice(mark),
 			distinct: new Set(ranges).size === ranges.length,
+			...(batch.trace === undefined ? {} : { trace: batch.trace }),
 		})
 	}
 	return results
@@ -1388,7 +1427,12 @@ export async function executeDawnProgram(
 	await session.destroy()
 	const error = await device.popErrorScope()
 	for (const buffer of buffers) buffer.destroy()
-	return { ...outcome, error: error?.message }
+	return {
+		...outcome,
+		...(session.trace === undefined ? {} : { trace: session.trace }),
+		timestamps: device.features.has('timestamp-query'),
+		error: error?.message,
+	}
 }
 
 /**
@@ -1577,17 +1621,17 @@ export async function evaluateDawnFaults(page: Page, run: DawnRun): Promise<Dawn
 /**
  * Creates a run that dispatches a single-slot primitive program once over 64 seeded words and reads them back.
  *
- * @param program - The program, whose one slot is `values`
+ * @param program - The program, whose one slot is `values` and whose uniform is `scratch`
  * @param words - The words the slot starts with
  * @param grid - The dispatch's workgroup counts
- * @param count - The `shape.count` value
+ * @param length - The `scratch.length` value
  * @returns The run; its one read is the slot's first `words.length` words, at least 6
  */
 export function createDawnPrimitiveRun(
 	program: WGSLCore.WGSLProgram,
 	words: readonly number[],
 	grid: WGSLCore.WGSLGrid,
-	count: number,
+	length: number,
 ): DawnRun {
 	return {
 		program,
@@ -1595,8 +1639,41 @@ export function createDawnPrimitiveRun(
 		slots: { values: { buffer: 0, offset: 0, size: 256 } },
 		batches: [
 			{
-				steps: [{ values: { count }, grid }],
+				steps: [{ values: { length }, grid }],
 				reads: [{ buffer: 0, offset: 0, count: Math.max(6, words.length) }],
+			},
+		],
+	}
+}
+
+/**
+ * Creates a run that dispatches a single-slot probe program once over a seeded values slot of `size` bytes and reads the whole slot back.
+ *
+ * @param program - The program, whose one slot is `values` and whose uniform is `scratch`
+ * @param words - The words the slot starts with
+ * @param grid - The dispatch's workgroup counts
+ * @param length - The `scratch.length` value
+ * @param size - The slot's byte size, a multiple of 4
+ * @param subgroups - If `true`, leaves `subgroups` on; if `false`, switches it off
+ * @returns The run; its one read is every word of the slot
+ */
+export function createDawnProbeRun(
+	program: WGSLCore.WGSLProgram,
+	words: readonly number[],
+	grid: WGSLCore.WGSLGrid,
+	length: number,
+	size: number,
+	subgroups: boolean,
+): DawnRun {
+	return {
+		program,
+		options: { extensions: { subgroups } },
+		buffers: [{ size, words }],
+		slots: { values: { buffer: 0, offset: 0, size } },
+		batches: [
+			{
+				steps: [{ values: { length }, grid }],
+				reads: [{ buffer: 0, offset: 0, count: size / 4 }],
 			},
 		],
 	}
@@ -1605,10 +1682,10 @@ export function createDawnPrimitiveRun(
 /** Holds the `WGSL_PLACE` run: a `[3, 2, 1]` grid of one-invocation workgroups writes places 0 to 5 as 1 to 6. */
 export const DAWN_PLACE_RUN: DawnRun = createDawnPrimitiveRun(WGSL_PLACE_PROGRAM, [], [3, 2, 1], 6)
 
-/** Holds the `WGSL_SUM` run over `WGSL_SUM_VALUES`. */
+/** Holds the `WGSL_SUM` run over the order-sensitive `WGSL_SUM_WORDS`. */
 export const DAWN_SUM_RUN: DawnRun = createDawnPrimitiveRun(
 	WGSL_SUM_PROGRAM,
-	computeWGSLWords(WGSL_SUM_VALUES),
+	WGSL_SUM_WORDS,
 	[1, 1, 1],
 	64,
 )
@@ -1875,4 +1952,112 @@ export const DAWN_FAULT_RUN: DawnRun = {
 		destination: { buffer: 0, offset: 256, size: 16 },
 	},
 	batches: [{ steps: [{ values: { count: 1 }, grid: [1, 1, 1] }], reads: [] }],
+}
+
+/** Holds the `WGSL_BYTES` run over `WGSL_BYTES_WORDS`; its read holds the 9 regions `WGSL_BYTES_PROGRAM` writes. */
+export const DAWN_BYTES_RUN: DawnRun = createDawnProbeRun(
+	WGSL_BYTES_PROGRAM,
+	WGSL_BYTES_WORDS,
+	[1, 1, 1],
+	WGSL_BYTES_WORDS.length,
+	1024,
+	false,
+)
+
+/** Holds the `WGSL_BFLOAT` run over `WGSL_BFLOAT_WORDS`; its read holds the 3 regions `WGSL_BFLOAT_PROGRAM` writes. */
+export const DAWN_BFLOAT_RUN: DawnRun = createDawnProbeRun(
+	WGSL_BFLOAT_PROGRAM,
+	WGSL_BFLOAT_WORDS,
+	[1, 1, 1],
+	WGSL_BFLOAT_WORDS.length,
+	1024,
+	false,
+)
+
+/** Holds the `WGSL_FLOAT` run over `WGSL_FLOAT_WORDS`; its read holds the 4 regions `WGSL_FLOAT_PROGRAM` writes. */
+export const DAWN_FLOAT_RUN: DawnRun = createDawnProbeRun(
+	WGSL_FLOAT_PROGRAM,
+	WGSL_FLOAT_WORDS,
+	[1, 1, 1],
+	WGSL_FLOAT_WORDS.length,
+	1024,
+	false,
+)
+
+/** Holds the `WGSL_MATH` run over `WGSL_MATH_VALUES`; its read holds the 5 regions `WGSL_MATH_PROGRAM` writes. */
+export const DAWN_MATH_RUN: DawnRun = createDawnProbeRun(
+	WGSL_MATH_PROGRAM,
+	computeWGSLWords(WGSL_MATH_VALUES),
+	[1, 1, 1],
+	WGSL_MATH_VALUES.length,
+	1024,
+	false,
+)
+
+/** Holds the `OnlineExp` run: words 0 to 2 hold `2`, `2`, and `3`, and words 4 to 15 receive the 6 states. */
+export const DAWN_ONLINE_RUN: DawnRun = createDawnProbeRun(
+	WGSL_ONLINE_PROGRAM,
+	computeWGSLWords([2, 2, 3]),
+	[1, 1, 1],
+	0,
+	256,
+	false,
+)
+
+/** Holds the `WGSL_ROW` run over `WGSL_ROW_WORDS`; its read holds each word's row total. */
+export const DAWN_ROW_RUN: DawnRun = createDawnProbeRun(
+	WGSL_ROW_PROGRAM,
+	WGSL_ROW_WORDS,
+	[1, 1, 1],
+	256,
+	1024,
+	false,
+)
+
+/**
+ * Creates the join run: one workgroup per `WGSL_JOIN_CASES` row, its flags first, then zeroed votes, then marks seeded with `WGSL_JOIN_SEED`.
+ *
+ * @param subgroups - If `true`, leaves `subgroups` on; if `false`, switches it off
+ * @returns The run; its one read is every word of the 2048-byte slot
+ */
+export function createDawnJoinRun(subgroups: boolean): DawnRun {
+	const count = WGSL_JOIN_CASES.length
+	return createDawnProbeRun(
+		WGSL_JOIN_PROGRAM,
+		[
+			...WGSL_JOIN_CASES.flat(),
+			...Array.from({ length: count * 2 }, () => 0),
+			...Array.from({ length: count }, () => WGSL_JOIN_SEED),
+		],
+		[count, 1, 1],
+		count,
+		2048,
+		subgroups,
+	)
+}
+
+/** Holds the split run: `WGSL_SPLIT_PROGRAM`, which the compiler refuses inside its `splitBarrier` fragment. */
+export const DAWN_SPLIT_RUN: DawnRun = createDawnPrimitiveRun(WGSL_SPLIT_PROGRAM, [], [1, 1, 1], 64)
+
+/** Holds the gated run: `WGSL_GATED_PROGRAM`, which the compiler refuses inside its entry. */
+export const DAWN_GATED_RUN: DawnRun = createDawnPrimitiveRun(WGSL_GATED_PROGRAM, [], [1, 1, 1], 64)
+
+/**
+ * Creates the 64-invocation mega-link run: `WGSL_MEGA_PROGRAM` over one workgroup, which writes 64 to each of its 64 words.
+ *
+ * @param subgroups - If `true`, leaves `subgroups` on; if `false`, switches it off
+ * @returns The run; its one read is the 64 words
+ */
+export function createDawnMegaRun(subgroups: boolean): DawnRun {
+	return createDawnProbeRun(WGSL_MEGA_PROGRAM, [], [1, 1, 1], 64, 256, subgroups)
+}
+
+/**
+ * Creates the 256-invocation mega-link run: `WGSL_WIDE_PROGRAM` over one workgroup, which writes 32 to each of its 256 words.
+ *
+ * @param subgroups - If `true`, leaves `subgroups` on; if `false`, switches it off
+ * @returns The run; its one read is the 256 words
+ */
+export function createDawnWideRun(subgroups: boolean): DawnRun {
+	return createDawnProbeRun(WGSL_WIDE_PROGRAM, [], [1, 1, 1], 256, 1024, subgroups)
 }

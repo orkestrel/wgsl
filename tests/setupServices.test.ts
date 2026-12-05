@@ -2,7 +2,17 @@ import { requireValue } from '@orkestrel/test'
 import * as core from '@src/core'
 import { createContext, runInContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
-import { WGSL_BROKEN_MARKER, WGSL_STORAGE_USAGE, WGSLCounter } from './setup.js'
+import {
+	WGSL_BFLOAT_WORDS,
+	WGSL_BROKEN_MARKER,
+	WGSL_BYTES_WORDS,
+	WGSL_FLOAT_WORDS,
+	WGSL_JOIN_CASES,
+	WGSL_JOIN_SEED,
+	WGSL_MATH_VALUES,
+	WGSL_STORAGE_USAGE,
+	WGSLCounter,
+} from './setup.js'
 import {
 	buildDawnBindings,
 	createDawnAddRun,
@@ -10,22 +20,34 @@ import {
 	createDawnComposedRun,
 	createDawnCounter,
 	createDawnDiamondRun,
+	createDawnJoinRun,
+	createDawnMegaRun,
 	createDawnPrimitiveRun,
+	createDawnProbeRun,
+	createDawnWideRun,
 	createDawnWriteRun,
 	DAWN_BARRIER_RUN,
+	DAWN_BFLOAT_RUN,
 	DAWN_BROKEN_RUN,
+	DAWN_BYTES_RUN,
 	DAWN_DIVERGENT_RUN,
 	DAWN_FAULT_RUN,
+	DAWN_FLOAT_RUN,
 	DAWN_FLUSH_RUN,
+	DAWN_GATED_RUN,
 	DAWN_HALF_RUN,
 	DAWN_LONG_RUN,
+	DAWN_MATH_RUN,
+	DAWN_ONLINE_RUN,
 	DAWN_PAGE_FUNCTIONS,
 	DAWN_PEAK_RUN,
 	DAWN_PLACE_RUN,
 	DAWN_POINTER_RUN,
 	DAWN_POOL_RUN,
 	DAWN_REWRITE_RUN,
+	DAWN_ROW_RUN,
 	DAWN_SLICE_RUN,
+	DAWN_SPLIT_RUN,
 	DAWN_STEADY_RUN,
 	DAWN_SUM_RUN,
 	DAWN_WRITE_RUN,
@@ -39,10 +61,16 @@ import {
 	renderDawnScenarios,
 	buildDawnCore,
 	createDawnAliasPlan,
+	createDawnCopyDispatch,
+	createDawnCopyPlan,
+	createDawnEntryPlan,
 	createDawnEntryProgram,
 	createDawnMergePlan,
 	createDawnOffsetPlan,
+	createDawnPairPlan,
 	createDawnReusePlan,
+	DAWN_INVALID_CODE,
+	DAWN_VALID_CODE,
 	createDawnRouteProgram,
 	createDawnSplitPlan,
 	DAWN_CORE,
@@ -413,7 +441,14 @@ describe('executeDawnProgram', () => {
 		expect(result.failure).toStrictEqual({
 			code: 'COMPILE',
 			message: expect.stringContaining('line 17, column 6'),
-			context: { name: 'broken', line: 17, column: 6, message: 'refused' },
+			context: {
+				name: 'broken',
+				line: 17,
+				column: 6,
+				message: 'refused',
+				role: 'entry',
+				local: 1,
+			},
 		})
 		expect(result.batches).toStrictEqual([])
 	})
@@ -433,6 +468,18 @@ describe('executeDawnProgram', () => {
 		['divergent', DAWN_DIVERGENT_RUN],
 		['pointer', DAWN_POINTER_RUN],
 		['slice', DAWN_SLICE_RUN],
+		['bytes', DAWN_BYTES_RUN],
+		['bfloat', DAWN_BFLOAT_RUN],
+		['float', DAWN_FLOAT_RUN],
+		['math', DAWN_MATH_RUN],
+		['online', DAWN_ONLINE_RUN],
+		['row', DAWN_ROW_RUN],
+		['join', createDawnJoinRun(false)],
+		['subgroup join', createDawnJoinRun(true)],
+		['split', DAWN_SPLIT_RUN],
+		['gated', DAWN_GATED_RUN],
+		['mega', createDawnMegaRun(false)],
+		['wide', createDawnWideRun(false)],
 	] as const)('executes the %s run on a fake device without a failure', async ([, run]) => {
 		const result = await executeDawnProgram(core, new WGSLCounter().device, run, [])
 		expect(result.failure).toBeUndefined()
@@ -481,6 +528,53 @@ describe('createDawnPrimitiveRun', () => {
 		expect(run.buffers).toStrictEqual([{ size: 256, words: [1, 2] }])
 		expect(run.slots).toStrictEqual({ values: { buffer: 0, offset: 0, size: 256 } })
 		expect(requireValue(run.batches[0]).reads).toStrictEqual([{ buffer: 0, offset: 0, count: 6 }])
+	})
+})
+
+describe('createDawnProbeRun', () => {
+	it('seeds one values slot of the given size, sets the subgroups option, and reads every word', () => {
+		const run = createDawnProbeRun(DAWN_PLACE_RUN.program, [1, 2], [2, 1, 1], 2, 512, true)
+		const batch = requireValue(run.batches[0])
+		expect(run.options).toStrictEqual({ extensions: { subgroups: true } })
+		expect(run.buffers).toStrictEqual([{ size: 512, words: [1, 2] }])
+		expect(run.slots).toStrictEqual({ values: { buffer: 0, offset: 0, size: 512 } })
+		expect(batch.steps).toStrictEqual([{ values: { length: 2 }, grid: [2, 1, 1] }])
+		expect(batch.reads).toStrictEqual([{ buffer: 0, offset: 0, count: 128 }])
+	})
+
+	it('sizes each probe run to hold every region its program writes', () => {
+		const runs = [
+			[DAWN_BYTES_RUN, WGSL_BYTES_WORDS.length * 9],
+			[DAWN_BFLOAT_RUN, WGSL_BFLOAT_WORDS.length * 3],
+			[DAWN_FLOAT_RUN, WGSL_FLOAT_WORDS.length * 4],
+			[DAWN_MATH_RUN, WGSL_MATH_VALUES.length * 5],
+			[DAWN_ONLINE_RUN, 16],
+			[DAWN_ROW_RUN, 256],
+		] as const
+		expect(
+			runs.filter(([run, words]) => requireValue(run.buffers[0]).size < words * 4),
+		).toStrictEqual([])
+		expect(DAWN_ROW_RUN.program.entry.size).toStrictEqual([256, 1, 1])
+		expect(createDawnWideRun(false).program.entry.size).toStrictEqual([256, 1, 1])
+		expect(createDawnMegaRun(true).program.entry.size).toStrictEqual([64, 1, 1])
+		expect(createDawnMegaRun(true).options).toStrictEqual({ extensions: { subgroups: true } })
+	})
+})
+
+describe('createDawnJoinRun', () => {
+	it('seeds each case its flags, zeroed votes, and seeded marks over one workgroup per case', () => {
+		const run = createDawnJoinRun(false)
+		const count = WGSL_JOIN_CASES.length
+		const [seed] = run.buffers
+		const batch = requireValue(run.batches[0])
+		expect(requireValue(seed).words).toStrictEqual([
+			...WGSL_JOIN_CASES.flat(),
+			...Array.from({ length: count * 2 }, () => 0),
+			...Array.from({ length: count }, () => WGSL_JOIN_SEED),
+		])
+		expect(requireValue(seed).size).toBe(2048)
+		expect(batch.steps).toStrictEqual([{ values: { length: count }, grid: [count, 1, 1] }])
+		expect(createDawnJoinRun(true).options).toStrictEqual({ extensions: { subgroups: true } })
 	})
 })
 
@@ -567,6 +661,42 @@ describe('renderDawnScenarios', () => {
 	})
 })
 
+describe('createDawnCopyDispatch', () => {
+	it('targets the given storage group beside the static uniform group', () => {
+		expect(createDawnCopyDispatch(1)).toStrictEqual({
+			bound: [
+				{ group: 1, start: 0, length: 0 },
+				{ group: 2, start: 0, length: 0 },
+			],
+			grid: [1, 1, 1],
+		})
+	})
+})
+
+describe('createDawnCopyPlan', () => {
+	it('binds two storage regions, one uniform group, and two trailing word reads', () => {
+		const plan = createDawnCopyPlan([{ writes: [], dispatches: [createDawnCopyDispatch(0)] }])
+		expect(plan.groups).toHaveLength(3)
+		expect(plan.reads).toHaveLength(2)
+		expect(plan.submissions).toHaveLength(1)
+	})
+})
+
+describe('createDawnPairPlan', () => {
+	it('binds one buffer when count is 1 and distinct buffers when count exceeds 1', () => {
+		const single = createDawnPairPlan([{ size: 512, usage: WGSL_STORAGE_USAGE }], 1)
+		const split = createDawnPairPlan(
+			[
+				{ size: 512, usage: WGSL_STORAGE_USAGE },
+				{ size: 512, usage: WGSL_STORAGE_USAGE },
+			],
+			2,
+		)
+		expect(single.groups[0]?.entries.map((entry) => entry.buffer)).toStrictEqual([0, 0])
+		expect(split.groups[0]?.entries.map((entry) => entry.buffer)).toStrictEqual([0, 1])
+	})
+})
+
 describe('buildDawnCore', () => {
 	it(
 		'defines the core global in a context that holds no Node global',
@@ -584,4 +714,16 @@ describe('buildDawnCore', () => {
 			expect(runInContext(`${DAWN_CORE}.WGSL_USAGE.uniform`, context)).toBe(64)
 		},
 	)
+})
+
+describe('DAWN_VALID_CODE, DAWN_INVALID_CODE, and createDawnEntryPlan', () => {
+	it('declares valid and invalid smoke shaders and builds the probe (a) entry plan', () => {
+		expect(DAWN_VALID_CODE).toContain('@compute @workgroup_size(1, 1, 1)')
+		expect(DAWN_INVALID_CODE).toContain('let value: u32 = 1.5;')
+		const plan = createDawnEntryPlan(DAWN_VALID_CODE)
+		expect(plan.code).toBe(DAWN_VALID_CODE)
+		expect(plan.buffers).toHaveLength(3)
+		expect(plan.groups).toHaveLength(2)
+		expect(plan.submissions[0]?.dispatches[0]?.grid).toStrictEqual([2, 2, 1])
+	})
 })

@@ -15,9 +15,11 @@ import {
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
 import { readMatrix } from '@orkestrel/test/server'
+import { WGSL_TRACE_MODES } from '@src/core'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
 	collectWGSLSessionCases,
+	collectWGSLTraceCases,
 	createWGSLSessionFixture,
 	WGSL_SESSION_ARRANGEMENTS,
 	WGSL_SESSION_DEVICES,
@@ -26,9 +28,16 @@ import {
 	WGSL_SESSION_HANDLES,
 	WGSL_SESSION_STATES,
 	WGSL_SESSION_STATUSES,
+	WGSL_TRACE_BATCHES,
+	WGSL_TRACE_FEATURES,
+	WGSL_TRACE_OUTCOMES,
+	WGSL_TRACE_PRIORS,
+	WGSL_TRACE_SESSIONS,
 } from '../../setup.js'
 
 const MATRIX = readMatrix(new URL('../../fixtures/matrices/', import.meta.url), 'session')
+const TRACE_MATRIX = readMatrix(new URL('../../fixtures/matrices/', import.meta.url), 'trace')
+const TRACE_OBSERVED = Promise.withResolvers<readonly MatrixCase[]>()
 const TRANSITIONS: MatrixTransitionOptions = Object.freeze({
 	states: WGSL_SESSION_STATES,
 	events: WGSL_SESSION_EVENTS,
@@ -171,5 +180,43 @@ describe('session matrix', () => {
 			)
 			expect(scanMatrixSpoken(ungrounded, SPOKEN).map(({ id }) => id)).toStrictEqual(['session-3'])
 		})
+	})
+})
+
+describe('trace matrix', () => {
+	beforeAll(async () => {
+		TRACE_OBSERVED.resolve(filterMatrixDistinct(await collectWGSLTraceCases()))
+	})
+
+	it('carries no structural finding or witnessed conflict', () => {
+		expect(scanMatrix(TRACE_MATRIX)).toStrictEqual([])
+		expect(TRACE_MATRIX.rows).toHaveLength(27)
+	})
+
+	it('lists every mode, feature, session state, batch state, and prior cell the condition axes declare', () => {
+		const findings = [
+			...scanMatrixUnlisted(TRACE_MATRIX, 'mode', WGSL_TRACE_MODES),
+			...scanMatrixUnlisted(TRACE_MATRIX, 'features', WGSL_TRACE_FEATURES),
+			...scanMatrixUnlisted(TRACE_MATRIX, 'session', WGSL_TRACE_SESSIONS),
+			...scanMatrixUnlisted(TRACE_MATRIX, 'batch', WGSL_TRACE_BATCHES),
+			...scanMatrixUnlisted(TRACE_MATRIX, 'prior', WGSL_TRACE_PRIORS),
+		]
+		expect(findings).toStrictEqual([])
+	})
+
+	it('matches every observed trace cell and leaves no silent subject or dead row', async () => {
+		const cases = await TRACE_OBSERVED.promise
+		const subjects = cases.map(({ subject }) => subject)
+		expect(scanMatrixCases(TRACE_MATRIX, cases, 'ruled')).toStrictEqual([])
+		expect(scanMatrixCases(TRACE_MATRIX, cases, 'today')).toStrictEqual([])
+		expect(scanMatrixSilent(TRACE_MATRIX, subjects, 'batchTrace')).toStrictEqual([])
+		expect(scanMatrixSilent(TRACE_MATRIX, subjects, 'sessionTrace')).toStrictEqual([])
+		expect(scanMatrixIdle(TRACE_MATRIX, subjects)).toStrictEqual([])
+		expect(
+			[...new Set(cases.map(({ observed }) => observed['batchTrace']))].toSorted(),
+		).toStrictEqual([...WGSL_TRACE_OUTCOMES].toSorted())
+		expect(
+			[...new Set(cases.map(({ observed }) => observed['sessionTrace']))].toSorted(),
+		).toStrictEqual([...WGSL_TRACE_OUTCOMES].toSorted())
 	})
 })

@@ -4,9 +4,10 @@ The architectural boundaries for `@orkestrel/wgsl`, set by the deep-round brief 
 
 ## Real WGSL, TypeScript declarations
 
-- **Every statement is WGSL text an author wrote.** TypeScript declares shapes and links fragments; it never writes a statement.
-  - The package generates exactly four kinds of text: the uniform `struct` declaration, the `@group`/`@binding` lines, the `enable` directives, and the `@compute @workgroup_size(...)` attribute with the entry input structs.
-  - Function bodies, helper functions, and entry bodies arrive as WGSL strings and reach Dawn unchanged.
+- **Every statement is WGSL text an author wrote.** TypeScript declares shapes, links fragments, and fills closed-set template slots in the package's own general-purpose primitive factories; it never synthesizes statements from an AST or translates JavaScript/TypeScript logic.
+  - At link time, the package generates exactly four structural pieces: the uniform `struct` declaration, the `@group`/`@binding` lines, the `enable` directives, and the `@compute @workgroup_size(...)` attribute with the entry input structs.
+  - Built-in parameterized primitive factories (`createWGSL*` in `factories.ts`) may interpolate only closed-set tokens — scalar type (`WGSLScalar`), combining or selecting operator and identity literal, fixed workgroup or tile dimension (`64 | 128 | 256`, `16 | 32`), and a validated WGSL identifier stem — into an author-written WGSL template literal. They never transform caller source text, parse WGSL, or build an AST, and every emitted fragment body is compiled and verified by Dawn.
+  - Caller-supplied function bodies, helper functions, and entry bodies arrive as WGSL strings and reach Dawn unchanged.
 - **Dawn is the only WGSL parser.** Tint's compiler and `GPUShaderModule.getCompilationInfo()` validate syntax, types, and uniformity. The package reads their messages and maps them to `WGSLError` code `COMPILE`.
 
 ## Zero transpilers, parsers, patches, and generated code

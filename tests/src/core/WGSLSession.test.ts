@@ -1,5 +1,9 @@
 import {
+	collectWGSLSections,
+	createWGSLFragment,
+	createWGSLProgram,
 	createWGSLSession,
+	isWGSLError,
 	WGSL_HALF,
 	WGSL_PEAK,
 	WGSL_PLACE,
@@ -13,6 +17,7 @@ import {
 	WGSL_BROKEN_MARKER,
 	WGSL_BROKEN_PROGRAM,
 	WGSL_COPY_PROGRAM,
+	WGSL_COUNT_SHAPE,
 	WGSL_FILL_PROGRAM,
 	WGSL_HALF_PROGRAM,
 	WGSL_PEAK_PROGRAM,
@@ -22,6 +27,29 @@ import {
 	WGSLCounter,
 } from '../../setup.js'
 
+const MARKED_FRAGMENT = createWGSLFragment({
+	name: 'marked',
+	source: ['fn marked(value: u32) -> u32 {', '\treturn value + 1u;', '}'].join('\n'),
+})
+const MARKED_PROGRAM = createWGSLProgram({
+	name: 'marking',
+	entry: {
+		name: 'main',
+		size: [1, 1, 1],
+		source: ['\tlet value = marked(shape.count);', '\tdestination[0] = value;'].join('\n'),
+	},
+	slots: { destination: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uses: [MARKED_FRAGMENT],
+})
+const MARKED_SECTIONS = collectWGSLSections(MARKED_PROGRAM, { f16: false, subgroups: false })
+const MARKED_FRAGMENT_LINE = requireValue(
+	MARKED_SECTIONS.find((section) => section.role === 'fragment'),
+).line
+const MARKED_ENTRY_LINE = requireValue(
+	MARKED_SECTIONS.find((section) => section.role === 'entry'),
+).line
+const MARKED_LAST_LINE = requireValue(MARKED_SECTIONS.at(-1)).end
 const BROKEN_MESSAGE = Object.freeze({
 	type: 'error',
 	lineNum: 17,
@@ -161,6 +189,67 @@ describe('WGSLSession', () => {
 		expect(session.status).toBe('open')
 		await expect(session.prepare(WGSL_FILL_PROGRAM)).resolves.toHaveProperty('pipeline')
 	})
+
+	it('renders the marked program with its fragment at line 17 and its entry at line 21', () => {
+		expect(
+			MARKED_SECTIONS.map((section) => [section.role, section.line, section.end]),
+		).toStrictEqual([
+			['struct', 1, 3],
+			['dispatch', 5, 8],
+			['invocation', 10, 12],
+			['bindings', 14, 15],
+			['fragment', 17, 19],
+			['entry', 21, 25],
+		])
+	})
+
+	it.for([
+		{
+			label: 'a fragment line',
+			line: MARKED_FRAGMENT_LINE + 1,
+			located: { role: 'fragment', local: 2, fragment: 'marked' },
+		},
+		{
+			label: 'a fragment first line',
+			line: MARKED_FRAGMENT_LINE,
+			located: { role: 'fragment', local: 1, fragment: 'marked' },
+		},
+		{ label: 'an entry line', line: MARKED_ENTRY_LINE + 2, located: { role: 'entry', local: 3 } },
+		{ label: 'the last line', line: MARKED_LAST_LINE, located: { role: 'entry', local: 5 } },
+		{ label: 'a struct line', line: 1, located: { role: 'struct', local: 1 } },
+		{ label: 'a bindings line', line: 15, located: { role: 'bindings', local: 2 } },
+		{ label: 'line 0', line: 0, located: {} },
+		{ label: 'a blank separator line', line: MARKED_FRAGMENT_LINE - 1, located: {} },
+		{ label: 'a line past the text', line: MARKED_LAST_LINE + 1, located: {} },
+	])(
+		'`prepare` attributes a COMPILE error on $label to its section, keeping the name, line, column, and message',
+		async ({ line, located }) => {
+			const counter = new WGSLCounter()
+			counter.shader('fn marked(', {
+				messages: [
+					{ type: 'error', lineNum: line, linePos: 4, length: 1, offset: 0, message: 'refused' },
+				],
+			})
+			const session = createWGSLSession(counter.device)
+			const error = await session.prepare(MARKED_PROGRAM).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			)
+			expect(error).toMatchObject({ name: 'WGSLError', code: 'COMPILE' })
+			expect(isWGSLError(error) ? error.context : undefined).toStrictEqual({
+				name: 'marking',
+				line,
+				column: 4,
+				message: 'refused',
+				...located,
+			})
+			const within = `line ${line}, column 4 in the fragment`
+			expect(isWGSLError(error) && error.message.includes(within)).toBe(
+				Object.hasOwn(located, 'fragment'),
+			)
+			expect(session.status).toBe('open')
+		},
+	)
 
 	it('`prepare` attributes a device error to its own module when two prepares run concurrently', async () => {
 		const counter = new WGSLCounter()
@@ -362,5 +451,104 @@ describe('WGSLSession', () => {
 		expect(() => session.batch()).toThrow(expect.objectContaining({ code: 'DESTROYED' }))
 		await expect(session.prepare(WGSL_FILL_PROGRAM)).rejects.toMatchObject({ code: 'DESTROYED' })
 		expect(session.status).toBe('destroyed')
+	})
+
+	it.for([
+		{ label: 'a non-record trace group', options: { trace: 'pass' } },
+		{ label: 'an unknown key inside trace', options: { trace: { mode: 'pass', extra: 1 } } },
+		{ label: 'an unknown trace mode', options: { trace: { mode: 'full' } } },
+		{ label: 'a non-number trace capacity', options: { trace: { capacity: '16' } } },
+		{ label: 'a zero trace capacity', options: { trace: { capacity: 0 } } },
+		{ label: 'a negative trace capacity', options: { trace: { capacity: -4 } } },
+		{ label: 'a fractional trace capacity', options: { trace: { capacity: 4.5 } } },
+		{ label: 'a trace capacity above 2048', options: { trace: { capacity: 2049 } } },
+	])('refuses $label with ARGUMENT', ({ options }) => {
+		const counter = new WGSLCounter({ features: ['timestamp-query'] })
+		expect(() => Reflect.construct(WGSLSession, [counter.device, options])).toThrow(
+			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+		)
+		expect(counter.queries).toHaveLength(0)
+	})
+
+	it('creates and destroys one timestamp query set and resolve buffer only when traced on a timestamp device', async () => {
+		const offCounter = new WGSLCounter({ features: ['timestamp-query'] })
+		const offSession = createWGSLSession(offCounter.device, { trace: { mode: 'off', capacity: 8 } })
+		expect(offCounter.queries).toHaveLength(0)
+		expect(offCounter.buffers.filter((buffer) => buffer.label === 'wgsl trace')).toHaveLength(0)
+		await offSession.destroy()
+
+		const plainCounter = new WGSLCounter()
+		const plainSession = createWGSLSession(plainCounter.device, {
+			trace: { mode: 'pass', capacity: 8 },
+		})
+		expect(plainCounter.queries).toHaveLength(0)
+		expect(plainCounter.buffers.filter((buffer) => buffer.label === 'wgsl trace')).toHaveLength(0)
+		await plainSession.destroy()
+
+		const timedCounter = new WGSLCounter({ features: ['timestamp-query'] })
+		const timedSession = createWGSLSession(timedCounter.device, {
+			trace: { mode: 'pass', capacity: 8 },
+		})
+		expect(timedCounter.queries).toHaveLength(1)
+		expect(timedCounter.queries[0]?.count).toBe(16)
+		const resolveBuffers = timedCounter.buffers.filter((buffer) => buffer.label === 'wgsl trace')
+		expect(resolveBuffers).toHaveLength(1)
+		expect(resolveBuffers[0]?.size).toBe(128)
+		expect(resolveBuffers[0]?.usage).toBe(WGSL_USAGE.query | WGSL_USAGE.source)
+		await timedSession.destroy()
+		expect(timedCounter.count('query.destroy')).toBe(1)
+		expect(resolveBuffers[0]?.destroyed).toBe(true)
+	})
+
+	it('updates session.trace to the last settled traced batch and keeps it past destroy', async () => {
+		const counter = new WGSLCounter({ features: ['timestamp-query'] })
+		const session = createWGSLSession(counter.device, { trace: { mode: 'pass' } })
+		const statement = await session.prepare(WGSL_FILL_PROGRAM)
+		const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const binding = statement.bind({ destination: { buffer } })
+		expect(session.trace).toBeUndefined()
+
+		const first = session.batch()
+		first.encode(binding, { count: 1 }, [1, 1, 1])
+		await first.execute()
+		const firstTrace = requireValue(session.trace, 'first session trace')
+		expect(first.trace).toBe(firstTrace)
+		expect(firstTrace.dispatches).toBe(1)
+
+		const second = session.batch()
+		second.encode(binding, { count: 1 }, [1, 1, 1])
+		second.encode(binding, { count: 2 }, [1, 1, 1])
+		await second.execute()
+		const secondTrace = requireValue(session.trace, 'second session trace')
+		expect(second.trace).toBe(secondTrace)
+		expect(secondTrace.dispatches).toBe(2)
+
+		await session.destroy()
+		expect(session.trace).toBe(secondTrace)
+	})
+
+	it('`destroy` destroys all leased staging buffers above the pool cap after submitted reads finish', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device, { trace: { mode: 'pass' } })
+		const statement = await session.prepare(WGSL_FILL_PROGRAM)
+		const owned = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const binding = statement.bind({ destination: { buffer: owned } })
+		const batch = session.batch()
+		batch.encode(binding, { count: 1 }, [1, 1, 1])
+		const first = batch.read(owned, 0, 16)
+		const second = batch.read(owned, 16, 16)
+		const third = batch.read(owned, 32, 16)
+		counter.hold()
+		batch.submit()
+		const ending = session.destroy()
+		await waitForDelay()
+		counter.release()
+		await ending
+		const staging = counter.buffers.filter((buffer) => buffer.label === 'wgsl staging')
+		expect(staging).toHaveLength(3)
+		expect(staging.every((buffer) => buffer.destroyed)).toBe(true)
+		expect((await first).byteLength).toBe(16)
+		expect((await second).byteLength).toBe(16)
+		expect((await third).byteLength).toBe(16)
 	})
 })

@@ -5,6 +5,8 @@ import type {
 	WGSLProgram,
 	WGSLSessionInterface,
 	WGSLSessionStatus,
+	WGSLTraceMode,
+	WGSLTraceRecord,
 } from '@src/core'
 import type { MatrixCase, MatrixSubject, RecorderInterface } from '@orkestrel/test'
 import {
@@ -13,10 +15,17 @@ import {
 	createWGSLSession,
 	createWGSLStruct,
 	isWGSLError,
+	WGSL_BFLOAT,
+	WGSL_BYTES,
+	WGSL_FLOAT,
 	WGSL_HALF,
+	WGSL_JOIN,
+	WGSL_MATH,
 	WGSL_PEAK,
 	WGSL_PLACE,
+	WGSL_ROW,
 	WGSL_SUM,
+	WGSL_TRACE_MODES,
 	WGSL_USAGE,
 } from '@src/core'
 import {
@@ -394,6 +403,8 @@ export type WGSLMethod =
 	| 'createComputePipeline'
 	| 'createComputePipelineAsync'
 	| 'createCommandEncoder'
+	| 'createQuerySet'
+	| 'query.destroy'
 	| 'pushErrorScope'
 	| 'popErrorScope'
 	| 'destroy'
@@ -401,6 +412,7 @@ export type WGSLMethod =
 	| 'queue.writeBuffer'
 	| 'queue.onSubmittedWorkDone'
 	| 'encoder.beginComputePass'
+	| 'encoder.resolveQuerySet'
 	| 'encoder.copyBufferToBuffer'
 	| 'encoder.clearBuffer'
 	| 'encoder.finish'
@@ -561,10 +573,12 @@ export class WGSLCounter {
 	readonly copies = createRecorder<WGSLCopyCall>()
 	readonly clears = createRecorder<WGSLClearCall>()
 	readonly dispatches = createRecorder<WGSLDispatchCall>()
+	readonly passes = createRecorder<readonly [descriptor: GPUComputePassDescriptor | undefined]>()
 	readonly shaders = createRecorder<readonly [code: string]>()
 	readonly device: GPUDevice
 	readonly #lost = Promise.withResolvers<GPUDeviceLostInfo>()
 	readonly #buffers: WGSLCounterBuffer[] = []
+	readonly #queries: GPUQuerySet[] = []
 	readonly #scopes: WGSLScope[] = []
 	readonly #rules = new Map<string, WGSLShaderRule>()
 	readonly #waiting = new Set<PromiseWithResolvers<void>>()
@@ -584,6 +598,11 @@ export class WGSLCounter {
 	/** Lists every buffer the device created, in creation order. */
 	get buffers(): readonly WGSLCounterBuffer[] {
 		return [...this.#buffers]
+	}
+
+	/** Lists every timestamp query set the device created, in creation order. */
+	get queries(): readonly GPUQuerySet[] {
+		return [...this.#queries]
 	}
 
 	/** Counts the recorded calls of one method. */
@@ -638,6 +657,7 @@ export class WGSLCounter {
 		this.copies.clear()
 		this.clears.clear()
 		this.dispatches.clear()
+		this.passes.clear()
 		this.shaders.clear()
 	}
 
@@ -672,9 +692,7 @@ export class WGSLCounter {
 			createComputePipeline: (descriptor) => this.#pipeline(descriptor.label),
 			createComputePipelineAsync: (descriptor) => this.#compile(descriptor.label),
 			createPipelineLayout: (descriptor) => this.#object('createPipelineLayout', descriptor.label),
-			createQuerySet: () => {
-				throw new Error(WGSL_RECORDER_UNUSED)
-			},
+			createQuerySet: (descriptor) => this.#query(descriptor),
 			createRenderBundleEncoder: () => {
 				throw new Error(WGSL_RECORDER_UNUSED)
 			},
@@ -753,7 +771,7 @@ export class WGSLCounter {
 		this.calls.handler('createCommandEncoder')
 		return {
 			label: '',
-			beginComputePass: () => this.#pass(),
+			beginComputePass: (descriptor) => this.#pass(descriptor),
 			beginRenderPass: () => {
 				throw new Error(WGSL_RECORDER_UNUSED)
 			},
@@ -770,16 +788,64 @@ export class WGSLCounter {
 			copyTextureToBuffer: () => undefined,
 			copyTextureToTexture: () => undefined,
 			finish: () => this.#finish(),
-			resolveQuerySet: () => undefined,
+			resolveQuerySet: (
+				querySet: GPUQuerySet,
+				firstQuery: number,
+				queryCount: number,
+				destination: GPUBuffer,
+				destinationOffset: number,
+			) => this.#resolve(querySet, firstQuery, queryCount, destination, destinationOffset),
 			insertDebugMarker: () => undefined,
 			popDebugGroup: () => undefined,
 			pushDebugGroup: () => undefined,
 		}
 	}
 
+	// Builds an inert GPUQuerySet whose destroy hook records the call.
+	#buildQuery(descriptor: GPUQuerySetDescriptor): GPUQuerySet {
+		return {
+			label: descriptor.label ?? '',
+			type: descriptor.type,
+			count: descriptor.count,
+			destroy: () => this.calls.handler('query.destroy'),
+		}
+	}
+
+	// Records a query set creation.
+	#query(descriptor: GPUQuerySetDescriptor): GPUQuerySet {
+		this.calls.handler('createQuerySet')
+		const set = this.#buildQuery(descriptor)
+		this.#queries.push(set)
+		return set
+	}
+
+	// Records deterministic timestamps when resolving a query set into a counter buffer.
+	#resolve(
+		_querySet: GPUQuerySet,
+		firstQuery: number,
+		queryCount: number,
+		destination: GPUBuffer,
+		destinationOffset: number,
+	): void {
+		this.calls.handler('encoder.resolveQuerySet')
+		if (!(destination instanceof WGSLCounterBuffer)) return
+		const view = new DataView(
+			destination.bytes.buffer,
+			destination.bytes.byteOffset + destinationOffset,
+			queryCount * 8,
+		)
+		for (let i = 0; i < queryCount; i += 1) {
+			const passIndex = Math.floor((firstQuery + i) / 2)
+			const isEnd = (firstQuery + i) % 2 === 1
+			const value = BigInt(passIndex * 10_000 + (isEnd ? (passIndex + 1) * 1_000 : 0))
+			view.setBigUint64(i * 8, value, true)
+		}
+	}
+
 	// Records a compute pass.
-	#pass(): GPUComputePassEncoder {
+	#pass(descriptor?: GPUComputePassDescriptor): GPUComputePassEncoder {
 		this.calls.handler('encoder.beginComputePass')
+		this.passes.handler(descriptor)
 		return {
 			label: '',
 			dispatchWorkgroups: (x: number, y = 1, z = 1) => this.#dispatch(x, y, z),
@@ -944,6 +1010,15 @@ export function computeWGSLFloats(words: readonly number[]): readonly number[] {
 /** Holds the one-field uniform struct every fixture program reads. */
 export const WGSL_COUNT_SHAPE = createWGSLStruct('Shape', { count: 'u32' })
 
+/**
+ * Holds the one-field uniform struct of every program a Dawn isolation run dispatches.
+ *
+ * @remarks
+ * Its struct and member names differ from `Shape` and `count`, so a shipped fragment that named a
+ * consumer's `shape.count` would fail to compile in its isolation program.
+ */
+export const WGSL_SCRATCH_SHAPE = createWGSLStruct('Scratch', { length: 'u32' })
+
 /** Holds a program that copies `source[i]` to `destination[i]` for `i < shape.count`. */
 export const WGSL_COPY_PROGRAM = createWGSLProgram({
 	name: 'copy',
@@ -1034,13 +1109,13 @@ export const WGSL_PLACE_PROGRAM = createWGSLProgram({
 		size: [1, 1, 1],
 		source: [
 			'\tlet index = readPlace(dispatch);',
-			'\tif (index < shape.count) {',
+			'\tif (index < scratch.length) {',
 			'\t\tvalues[index] = index + 1u;',
 			'\t}',
 		].join('\n'),
 	},
 	slots: { values: { access: 'read_write', element: 'u32' } },
-	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
 	uses: [WGSL_PLACE],
 })
 
@@ -1057,7 +1132,7 @@ export const WGSL_SUM_PROGRAM = createWGSLProgram({
 		].join('\n'),
 	},
 	slots: { values: { access: 'read_write', element: 'f32' } },
-	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
 	uses: [WGSL_SUM],
 })
 
@@ -1074,7 +1149,7 @@ export const WGSL_PEAK_PROGRAM = createWGSLProgram({
 		].join('\n'),
 	},
 	slots: { values: { access: 'read_write', element: 'f32' } },
-	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
 	uses: [WGSL_PEAK],
 })
 
@@ -1086,13 +1161,13 @@ export const WGSL_HALF_PROGRAM = createWGSLProgram({
 		size: [64, 1, 1],
 		source: [
 			'\tlet index = invocation.local_invocation_index;',
-			'\tif (index < shape.count) {',
+			'\tif (index < scratch.length) {',
 			'\t\tvalues[index] = bitcast<u32>(widenHalf(values[index]));',
 			'\t}',
 		].join('\n'),
 	},
 	slots: { values: { access: 'read_write', element: 'u32' } },
-	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
 	uses: [WGSL_HALF],
 })
 
@@ -1147,7 +1222,7 @@ export const WGSL_COMPOSED_PROGRAM = createWGSLProgram({
 })
 
 /**
- * Holds a program whose `WGSL_PLACE` index returns early past `shape.count`, then bounds a barrier loop, so place `i` writes its `i + 1` loop passes.
+ * Holds a program whose `WGSL_PLACE` index returns early past `scratch.length`, then bounds a barrier loop, so place `i` writes its `i + 1` loop passes.
  *
  * @remarks
  * Tint accepts the barriers only when `readPlace(dispatch)` reads uniform values, because both the
@@ -1160,7 +1235,7 @@ export const WGSL_BARRIER_PROGRAM = createWGSLProgram({
 		size: [4, 1, 1],
 		source: [
 			'\tlet placeIndex = readPlace(dispatch);',
-			'\tif (placeIndex >= shape.count) {',
+			'\tif (placeIndex >= scratch.length) {',
 			'\t\treturn;',
 			'\t}',
 			'\tvar passes = 0u;',
@@ -1175,7 +1250,7 @@ export const WGSL_BARRIER_PROGRAM = createWGSLProgram({
 		].join('\n'),
 	},
 	slots: { values: { access: 'read_write', element: 'u32' } },
-	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
 	uses: [WGSL_PLACE],
 })
 
@@ -1187,7 +1262,7 @@ export const WGSL_DIVERGENT_PROGRAM = createWGSLProgram({
 		size: [4, 1, 1],
 		source: [
 			'\tlet local = invocation.local_invocation_index;',
-			'\tif (local >= shape.count) {',
+			'\tif (local >= scratch.length) {',
 			'\t\treturn;',
 			'\t}',
 			'\tworkgroupBarrier();',
@@ -1195,7 +1270,7 @@ export const WGSL_DIVERGENT_PROGRAM = createWGSLProgram({
 		].join('\n'),
 	},
 	slots: { values: { access: 'read_write', element: 'u32' } },
-	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
 })
 
 /** Holds a fragment that declares one `f32` of workgroup storage and no function. */
@@ -1229,7 +1304,7 @@ export const WGSL_POINTER_PROGRAM = createWGSLProgram({
 		].join('\n'),
 	},
 	slots: { values: { access: 'read_write', element: 'f32' } },
-	uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
 	uses: [WGSL_SUM, WGSL_PLACE, WGSL_CELL_FRAGMENT],
 })
 
@@ -1294,6 +1369,433 @@ export const WGSL_PEAK_VALUES: readonly number[] = Object.freeze(
 export const WGSL_DIAMOND_HALVES: readonly number[] = Object.freeze(
 	Array.from({ length: 64 }, (_, index) => [0x0000, 0x3800, 0x3c00, 0x3e00][index % 4] ?? 0),
 )
+
+/**
+ * Computes the `f32` total of values added left to right, every addition rounded to `f32`.
+ *
+ * @param values - The values to add
+ * @returns The total
+ */
+export function computeWGSLSequence(values: readonly number[]): number {
+	return values.reduce((total, value) => Math.fround(total + value), 0)
+}
+
+/**
+ * Holds the 64 `f32` words the sum run reads: `2 ** 24` at index 0, `-(2 ** 24)` at index 32, and `1` elsewhere.
+ *
+ * @remarks
+ * The halving-stride tree cancels the two large values first and totals 62, while a left-to-right
+ * sum loses each `1` beside `2 ** 24` and totals 31, so the result proves the addition order.
+ */
+export const WGSL_SUM_WORDS: readonly number[] = Object.freeze(
+	computeWGSLWords(
+		Array.from({ length: 64 }, (_, index) =>
+			index === 0 ? 2 ** 24 : index === 32 ? -(2 ** 24) : 1,
+		),
+	),
+)
+
+/**
+ * Holds the 256 `f32` words the row run reads: in row `r`, `2 ** (24 + r)` at lane 0, its negation at lane 16, and `r + 1` elsewhere.
+ *
+ * @remarks
+ * Row `r`'s tree cancels the two large values first and totals `30 * (r + 1)`, while a left-to-right
+ * sum loses each `r + 1` beside the large value and totals `15 * (r + 1)`.
+ */
+export const WGSL_ROW_WORDS: readonly number[] = Object.freeze(
+	computeWGSLWords(
+		Array.from({ length: 256 }, (_, index) => {
+			const row = index >> 5
+			const lane = index & 31
+			return lane === 0 ? 2 ** (24 + row) : lane === 16 ? -(2 ** (24 + row)) : row + 1
+		}),
+	),
+)
+
+/** Lists the packed words the bytes run reads: sign edges, mixed bytes, and ordinary patterns. */
+export const WGSL_BYTES_WORDS: readonly number[] = Object.freeze([
+	0x0000_0000, 0xffff_ffff, 0x80ff_7f01, 0x7f80_017f, 0x1234_5678, 0x89ab_cdef, 0x0000_0080,
+	0x0000_007f, 0x8000_0000, 0x7fff_ffff, 0x0102_0304, 0xfefd_fcfb, 0x00ff_00ff, 0xff00_ff00,
+	0xdead_beef, 0x55aa_55aa,
+])
+
+/**
+ * Lists the words the bfloat run reads, each both a bfloat16 in its low half and an `f32` as a whole.
+ *
+ * @remarks
+ * The `f32` rows cover both zeros, ties to even and odd, a value immediately past a tie, the largest `f32`
+ * and the largest value under it that stays finite, both infinities, quiet and signaling NaNs of
+ * each sign, subnormal ties, and the largest negative subnormal. The low halves cover a bfloat16
+ * NaN payload, `-Infinity`, and ordinary patterns.
+ */
+export const WGSL_BFLOAT_WORDS: readonly number[] = Object.freeze([
+	0x0000_0000, 0x8000_0000, 0x3f80_0000, 0x3f80_8000, 0x3f81_8000, 0x3f80_8001, 0x7f7f_ffff,
+	0x7f7f_7fff, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x7f80_0001, 0xffa0_0000, 0x0000_0001,
+	0x0000_8000, 0x0001_8000, 0x807f_ffff, 0x4049_0fdb, 0x0000_7fc1, 0x0000_ff80, 0x0000_3f80,
+	0x0000_8001,
+])
+
+/**
+ * Lists the `f32` words the float run reads.
+ *
+ * @remarks
+ * The rows cover both zeros, the half range's edges at `65504`, `65505`, `65519.99`, and `65520` of
+ * each sign, both infinities, quiet and signaling NaNs of each sign with payloads, the smallest
+ * normal half, half subnormals and their ties, `f32` subnormals, ties to even and odd at `1`, and the
+ * largest `f32`.
+ */
+export const WGSL_FLOAT_WORDS: readonly number[] = Object.freeze([
+	0x0000_0000, 0x8000_0000, 0x3f80_0000, 0x477f_e000, 0x477f_e100, 0x477f_efff, 0x477f_f000,
+	0xc77f_f000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x7f80_0001, 0xffc1_2345, 0x3880_0000,
+	0x3380_0000, 0x3300_0000, 0x3300_0001, 0x33c0_0000, 0x3420_0000, 0x0000_0001, 0x8000_0001,
+	0x3f80_1000, 0x3f80_3000, 0x3f80_1001, 0x7f7f_ffff, 0x387f_c000, 0x387f_f000, 0xc77f_e100,
+])
+
+/**
+ * Lists the values the math run reads.
+ *
+ * @remarks
+ * `1e-8`, `2 ** -30`, and both zeros round `1 + value` to `1`, so `computeLogOnePlus` returns each
+ * unchanged. `1e-7` and `1e-6` need the compensation `value / (sum - 1)`, which differs from `1`.
+ * The values from `-5` down make `log(1 + value)` undefined, so only the sigmoid and the softplus
+ * read them.
+ */
+export const WGSL_MATH_VALUES: readonly number[] = Object.freeze([
+	1e-8,
+	2 ** -30,
+	0,
+	-0,
+	1e-7,
+	1e-6,
+	1e-3,
+	1,
+	-0.5,
+	100,
+	21,
+	20,
+	10,
+	-5,
+	-10,
+	-100,
+])
+
+/** Lists the 6 vote cases the join run reads, one row of 64 flags per workgroup. */
+export const WGSL_JOIN_CASES: ReadonlyArray<readonly number[]> = Object.freeze([
+	Array.from({ length: 64 }, () => 0),
+	Array.from({ length: 64 }, () => 1),
+	Array.from({ length: 64 }, (_, index) => (index === 63 ? 1 : 0)),
+	Array.from({ length: 64 }, (_, index) => (index === 0 ? 0 : 1)),
+	Array.from({ length: 64 }, (_, index) => (index === 0 ? 1 : 0)),
+	Array.from({ length: 64 }, (_, index) => (index % 2 === 0 ? 1 : 0)),
+])
+
+/** Holds the word the join run seeds each early-return mark with, so a skipped write shows. */
+export const WGSL_JOIN_SEED = 7
+
+/**
+ * Holds a single-slot program that writes, for each of the first `scratch.length` words, its `signByte`, its `readWordByte` and `readWordHalf` at its own index, its 4 `unpackSignedBytes` lanes, and their `packSignedBytes` repack.
+ *
+ * @remarks
+ * Word `i` of `n` writes `signByte` at `n + i`, `readWordByte` at `2n + i`, `readWordHalf` at
+ * `3n + i`, the lanes from `4n + 4i`, and the repack at `8n + i`.
+ */
+export const WGSL_BYTES_PROGRAM = createWGSLProgram({
+	name: 'bytes',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet index = invocation.local_invocation_index;',
+			'\tlet count = scratch.length;',
+			'\tif (index < count) {',
+			'\t\tlet word = values[index];',
+			'\t\tlet quad = unpackSignedBytes(word);',
+			'\t\tvalues[count + index] = bitcast<u32>(signByte(word));',
+			'\t\tvalues[count * 2u + index] = readWordByte(word, index);',
+			'\t\tvalues[count * 3u + index] = readWordHalf(word, index);',
+			'\t\tvalues[count * 4u + index * 4u] = bitcast<u32>(quad.x);',
+			'\t\tvalues[count * 4u + index * 4u + 1u] = bitcast<u32>(quad.y);',
+			'\t\tvalues[count * 4u + index * 4u + 2u] = bitcast<u32>(quad.z);',
+			'\t\tvalues[count * 4u + index * 4u + 3u] = bitcast<u32>(quad.w);',
+			'\t\tvalues[count * 8u + index] = packSignedBytes(quad);',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_BYTES],
+})
+
+/**
+ * Holds a single-slot program that writes, for each of the first `scratch.length` words, the `f32` bits `widenBFloat` gives its low half at `n + i` and the bits `narrowBFloat` gives the whole word at `2n + i`.
+ */
+export const WGSL_BFLOAT_PROGRAM = createWGSLProgram({
+	name: 'bfloat',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet index = invocation.local_invocation_index;',
+			'\tlet count = scratch.length;',
+			'\tif (index < count) {',
+			'\t\tlet word = values[index];',
+			'\t\tvalues[count + index] = bitcast<u32>(widenBFloat(word));',
+			'\t\tvalues[count * 2u + index] = narrowBFloat(bitcast<f32>(word));',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_BFLOAT],
+})
+
+/**
+ * Holds a single-slot program that writes, for each of the first `scratch.length` `f32` words, its `narrowHalf` bits at `n + i`, its `clampHalf` bits at `2n + i`, and `isFiniteFloat` in bit 0 and `isNaNFloat` in bit 1 at `3n + i`.
+ */
+export const WGSL_FLOAT_PROGRAM = createWGSLProgram({
+	name: 'float',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet index = invocation.local_invocation_index;',
+			'\tlet count = scratch.length;',
+			'\tif (index < count) {',
+			'\t\tlet value = bitcast<f32>(values[index]);',
+			'\t\tvalues[count + index] = narrowHalf(value);',
+			'\t\tvalues[count * 2u + index] = bitcast<u32>(clampHalf(value));',
+			'\t\tvalues[count * 3u + index] = select(0u, 1u, isFiniteFloat(value)) | (select(0u, 1u, isNaNFloat(value)) << 1u);',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_FLOAT],
+})
+
+/**
+ * Holds a single-slot program that writes, for each of the first `scratch.length` `f32` words, the bits of `computeLogOnePlus` at `n + i`, of a plain `log(1.0 + value)` at `2n + i`, of `computeSigmoid` at `3n + i`, and of `computeSoftplus` at `4n + i`.
+ *
+ * @remarks
+ * The plain logarithm reads the same `log(sum)` the compensated one scales, so their ratio is
+ * `value / (sum - 1.0)` whatever the device's logarithm accuracy, and a ratio of `1` would show the
+ * compiler folded the compensation away.
+ */
+export const WGSL_MATH_PROGRAM = createWGSLProgram({
+	name: 'math',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet index = invocation.local_invocation_index;',
+			'\tlet count = scratch.length;',
+			'\tif (index < count) {',
+			'\t\tlet value = bitcast<f32>(values[index]);',
+			'\t\tvalues[count + index] = bitcast<u32>(computeLogOnePlus(value));',
+			'\t\tvalues[count * 2u + index] = bitcast<u32>(log(1.0 + value));',
+			'\t\tvalues[count * 3u + index] = bitcast<u32>(computeSigmoid(value));',
+			'\t\tvalues[count * 4u + index] = bitcast<u32>(computeSoftplus(value));',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_MATH],
+})
+
+/**
+ * Holds a one-invocation program that folds the `f32` words 0 to 2 through `OnlineExp` and writes each state's `peak` and `mass` bits from word 4.
+ *
+ * @remarks
+ * The 6 states, in order, are `emptyOnlineExp()`, word 0 pushed onto it as `one`, word 1 pushed onto
+ * `one` as `two`, `mergeOnlineExp(empty, three)` and `mergeOnlineExp(three, empty)` for word 2
+ * pushed onto the empty state as `three`, and `mergeOnlineExp(one, two)`.
+ */
+export const WGSL_ONLINE_PROGRAM = createWGSLProgram({
+	name: 'online',
+	entry: {
+		name: 'main',
+		size: [1, 1, 1],
+		source: [
+			'\tlet empty = emptyOnlineExp();',
+			'\tlet one = pushOnlineExp(empty, bitcast<f32>(values[0]));',
+			'\tlet two = pushOnlineExp(one, bitcast<f32>(values[1]));',
+			'\tlet three = pushOnlineExp(empty, bitcast<f32>(values[2]));',
+			'\tlet before = mergeOnlineExp(empty, three);',
+			'\tlet after = mergeOnlineExp(three, empty);',
+			'\tlet both = mergeOnlineExp(one, two);',
+			'\tvalues[4] = bitcast<u32>(empty.peak);',
+			'\tvalues[5] = bitcast<u32>(empty.mass);',
+			'\tvalues[6] = bitcast<u32>(one.peak);',
+			'\tvalues[7] = bitcast<u32>(one.mass);',
+			'\tvalues[8] = bitcast<u32>(two.peak);',
+			'\tvalues[9] = bitcast<u32>(two.mass);',
+			'\tvalues[10] = bitcast<u32>(before.peak);',
+			'\tvalues[11] = bitcast<u32>(before.mass);',
+			'\tvalues[12] = bitcast<u32>(after.peak);',
+			'\tvalues[13] = bitcast<u32>(after.mass);',
+			'\tvalues[14] = bitcast<u32>(both.peak);',
+			'\tvalues[15] = bitcast<u32>(both.mass);',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_MATH],
+})
+
+/**
+ * Holds a single-slot program where workgroup `c` of `scratch.length` votes its 64 flags from word `64c` through `joinAny` and `joinAll`, then returns early when every flag is set and otherwise marks its place past a barrier.
+ *
+ * @remarks
+ * With `n` workgroups, workgroup `c` writes its any and all votes at `64n + 2c` and `64n + 2c + 1`,
+ * and its mark `1` at `66n + c` only when `joinAll` is false. Tint accepts the barrier after the
+ * early return only because `joinAll` returns a uniform value.
+ */
+export const WGSL_JOIN_PROGRAM = createWGSLProgram({
+	name: 'join',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet tile = dispatch.workgroup_id.x;',
+			'\tlet local = invocation.local_invocation_index;',
+			'\tlet flag = values[tile * 64u + local] != 0u;',
+			'\tlet some = joinAny(invocation, flag);',
+			'\tlet every = joinAll(invocation, flag);',
+			'\tlet votes = scratch.length * 64u;',
+			'\tif (local == 0u) {',
+			'\t\tvalues[votes + tile * 2u] = select(0u, 1u, some);',
+			'\t\tvalues[votes + tile * 2u + 1u] = select(0u, 1u, every);',
+			'\t}',
+			'\tif (every) {',
+			'\t\treturn;',
+			'\t}',
+			'\tworkgroupBarrier();',
+			'\tif (local == 0u) {',
+			'\t\tvalues[votes + scratch.length * 2u + tile] = 1u;',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_JOIN],
+})
+
+/** Holds a 256-invocation single-slot program that replaces each `f32` word with the `sumRow` total of its 32-invocation row. */
+export const WGSL_ROW_PROGRAM = createWGSLProgram({
+	name: 'row',
+	entry: {
+		name: 'main',
+		size: [256, 1, 1],
+		source: [
+			'\tlet local = invocation.local_invocation_index;',
+			'\tlet total = sumRow(invocation, bitcast<f32>(values[local]));',
+			'\tvalues[local] = bitcast<u32>(total);',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_ROW],
+})
+
+/** Holds the fragment whose barrier sits under a branch on `local_invocation_index`, which Tint refuses. */
+export const WGSL_SPLIT_FRAGMENT = createWGSLFragment({
+	name: 'splitBarrier',
+	source: [
+		'fn splitBarrier(invocation: Invocation) {',
+		'\tif (invocation.local_invocation_index == 0u) {',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		'}',
+	].join('\n'),
+})
+
+/** Holds a program whose entry calls `WGSL_SPLIT_FRAGMENT`, so the compiler's uniformity error falls inside the fragment. */
+export const WGSL_SPLIT_PROGRAM = createWGSLProgram({
+	name: 'split',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tsplitBarrier(invocation);',
+			'\tvalues[invocation.local_invocation_index] = 1u;',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_SPLIT_FRAGMENT],
+})
+
+/** Holds a program whose entry calls a barrier under a branch on `local_invocation_index`, so the compiler's uniformity error falls inside the entry. */
+export const WGSL_GATED_PROGRAM = createWGSLProgram({
+	name: 'gated',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tif (invocation.local_invocation_index == 0u) {',
+			'\t\tworkgroupBarrier();',
+			'\t}',
+			'\tvalues[invocation.local_invocation_index] = 1u;',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+})
+
+/**
+ * Holds the 64-invocation program that links every shipped fragment a 64-invocation entry admits, and writes `sumPartials` of `1.0`, gated by `joinAll`, to its first `scratch.length` words.
+ */
+export const WGSL_MEGA_PROGRAM = createWGSLProgram({
+	name: 'mega',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet index = readPlace(dispatch) * 64u + invocation.local_invocation_index;',
+			'\tlet total = sumPartials(invocation, widenHalf(0x3c00u));',
+			'\tlet largest = peakPartials(invocation, total);',
+			'\tlet every = joinAll(invocation, isFiniteFloat(largest));',
+			'\tif (every && index < scratch.length) {',
+			'\t\tvalues[index] = u32(largest) + u32(signByte(0u)) + narrowBFloat(0.0) + u32(computeSigmoid(0.0));',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [
+		WGSL_PLACE,
+		WGSL_SUM,
+		WGSL_PEAK,
+		WGSL_HALF,
+		WGSL_BYTES,
+		WGSL_BFLOAT,
+		WGSL_FLOAT,
+		WGSL_MATH,
+		WGSL_JOIN,
+	],
+})
+
+/**
+ * Holds the 256-invocation program that links every shipped fragment a 256-invocation entry admits, and writes each row's `sumRow` of `1.0` to its first `scratch.length` words.
+ */
+export const WGSL_WIDE_PROGRAM = createWGSLProgram({
+	name: 'wide',
+	entry: {
+		name: 'main',
+		size: [256, 1, 1],
+		source: [
+			'\tlet index = readPlace(dispatch) * 256u + invocation.local_invocation_index;',
+			'\tlet total = sumRow(invocation, clampHalf(widenBFloat(0x3f80u)));',
+			'\tif (index < scratch.length) {',
+			'\t\tvalues[index] = u32(total) + narrowHalf(0.0) + readWordByte(0u, 0u) + u32(computeLogOnePlus(0.0));',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+	uses: [WGSL_PLACE, WGSL_HALF, WGSL_BYTES, WGSL_BFLOAT, WGSL_FLOAT, WGSL_MATH, WGSL_ROW],
+})
 
 /**
  * Lists every status `WGSLSessionStatus` declares.
@@ -1643,6 +2145,259 @@ export async function collectWGSLSessionCases(): Promise<readonly MatrixCase[]> 
 		WGSL_SESSION_ARRANGEMENTS.flatMap((arrangement) =>
 			WGSL_SESSION_EVENTS.flatMap((event) =>
 				WGSL_SESSION_DEVICES.map((device) => observeWGSLSessionCase(arrangement, event, device)),
+			),
+		),
+	)
+}
+
+/** Lists the device feature modes tested by the trace matrix. */
+export const WGSL_TRACE_FEATURES = Object.freeze(['plain', 'timestamp'] as const)
+
+/** Lists the session states tested by the trace matrix. */
+export const WGSL_TRACE_SESSIONS = WGSL_SESSION_STATES
+
+/** Lists the batch states tested by the trace matrix. */
+export const WGSL_TRACE_BATCHES = Object.freeze([
+	'open',
+	'pending',
+	'settled',
+	'aborted',
+	'faulted',
+] as const)
+
+/** Lists the prior-batch states tested by the trace matrix. */
+export const WGSL_TRACE_PRIORS = Object.freeze(['absent', 'settled'] as const)
+
+/** Lists the observed outcome categories reported by `classifyWGSLTraceOutcome`. */
+export const WGSL_TRACE_OUTCOMES = Object.freeze(['absent', 'structural', 'timed'] as const)
+
+/**
+ * Classifies an optional trace record into `'absent'`, `'structural'`, or `'timed'` for matrix checks.
+ *
+ * @remarks
+ * Inspects non-empty `passes` for nanosecond `duration` values; an empty `passes` array classifies as `'structural'`.
+ *
+ * @param record - Trace record emitted by a session or batch, or `undefined`
+ * @returns The classified trace outcome label
+ */
+export function classifyWGSLTraceOutcome(
+	record: WGSLTraceRecord | undefined,
+): (typeof WGSL_TRACE_OUTCOMES)[number] {
+	if (record === undefined) return 'absent'
+	return record.passes.some((pass) => pass.duration !== undefined) ? 'timed' : 'structural'
+}
+
+/**
+ * Executes the target batch scenario for one trace matrix cell on a `WGSLCounter`-backed session.
+ *
+ * @param options - Counter, session, bound statement, and target session and batch states
+ * @returns The driven batch handle
+ */
+export async function driveWGSLTraceTarget(options: {
+	readonly counter: WGSLCounter
+	readonly session: WGSLSessionInterface
+	readonly binding: WGSLFillBinding
+	readonly sessionState: (typeof WGSL_TRACE_SESSIONS)[number]
+	readonly batchState: (typeof WGSL_TRACE_BATCHES)[number]
+}): Promise<WGSLBatchInterface> {
+	const { counter, session, binding, sessionState, batchState } = options
+	if (batchState === 'settled' && (sessionState === 'failed' || sessionState === 'destroyed')) {
+		const settledBatch = session.batch()
+		settledBatch.encode(binding, { count: 1 }, [1, 1, 1])
+		await settledBatch.execute()
+		if (sessionState === 'failed') {
+			counter.lose(WGSL_SESSION_LOSS)
+			await waitForDelay()
+		} else {
+			await session.destroy()
+		}
+		return settledBatch
+	}
+	if (batchState === 'open') {
+		const handle = session.batch()
+		handle.encode(binding, { count: 1 }, [1, 1, 1])
+		if (sessionState === 'failed') {
+			counter.lose(WGSL_SESSION_LOSS)
+			await waitForDelay()
+		} else if (sessionState === 'destroyed') {
+			await session.destroy()
+		}
+		return handle
+	}
+	if (batchState === 'pending') {
+		counter.hold()
+		const handle = session.batch()
+		handle.encode(binding, { count: 1 }, [1, 1, 1])
+		handle.submit()
+		if (sessionState === 'failed') {
+			counter.lose(WGSL_SESSION_LOSS)
+			await waitForDelay()
+		}
+		return handle
+	}
+	if (batchState === 'settled') {
+		const handle = session.batch()
+		handle.encode(binding, { count: 1 }, [1, 1, 1])
+		await handle.execute()
+		return handle
+	}
+	if (batchState === 'aborted') {
+		const handle = session.batch()
+		handle.encode(binding, { count: 1 }, [1, 1, 1])
+		handle.abort()
+		if (sessionState === 'failed') {
+			counter.lose(WGSL_SESSION_LOSS)
+			await waitForDelay()
+		} else if (sessionState === 'destroyed') {
+			await session.destroy()
+		}
+		return handle
+	}
+	const handle = session.batch()
+	handle.encode(binding, { count: 1 }, [1, 1, 1])
+	counter.raise('validation', WGSL_SESSION_FAULT)
+	await handle.execute().catch(() => undefined)
+	if (sessionState === 'destroyed') await session.destroy()
+	return handle
+}
+
+/**
+ * Observes one `(mode, features, session, batch, prior)` cell on a real session over `WGSLCounter`.
+ *
+ * @param options - Trace mode, feature set, target states, and prior-batch presence
+ * @returns Recorded matrix case comparing session and batch trace classifications
+ */
+export async function observeWGSLTraceCase(options: {
+	readonly mode: WGSLTraceMode
+	readonly features: (typeof WGSL_TRACE_FEATURES)[number]
+	readonly session: (typeof WGSL_TRACE_SESSIONS)[number]
+	readonly batch: (typeof WGSL_TRACE_BATCHES)[number]
+	readonly prior: (typeof WGSL_TRACE_PRIORS)[number]
+}): Promise<MatrixCase> {
+	const { mode, features, session: sessionState, batch: batchState, prior } = options
+	const counter = new WGSLCounter({
+		features: features === 'timestamp' ? ['timestamp-query'] : [],
+	})
+	const session = createWGSLSession(counter.device, { trace: { mode } })
+	const statement = await session.prepare(WGSL_FILL_PROGRAM)
+	const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+	const binding = statement.bind({ destination: { buffer } })
+	if (prior === 'settled') {
+		const initial = session.batch()
+		initial.encode(binding, { count: 1 }, [1, 1, 1])
+		await initial.execute()
+	}
+	const target = await driveWGSLTraceTarget({
+		counter,
+		session,
+		binding,
+		sessionState,
+		batchState,
+	})
+	const observed = {
+		batchTrace: classifyWGSLTraceOutcome(target.trace),
+		sessionTrace: classifyWGSLTraceOutcome(session.trace),
+	}
+	counter.release()
+	if (session.status !== 'destroyed') await session.destroy()
+	return {
+		label: `${mode}, ${features}, ${sessionState}, batch=${batchState}, prior=${prior}`,
+		subject: { mode, features, session: sessionState, batch: batchState, prior },
+		observed,
+	}
+}
+
+/**
+ * Computes the reference 32-bit unsigned mix of `WGSL_HASH`'s `hashWord`.
+ *
+ * @param value - Input 32-bit unsigned integer
+ * @returns Mixed unsigned 32-bit word
+ */
+export function hashWGSLWordReference(value: number): number {
+	const v = value >>> 0
+	const a = Math.imul(v ^ (v >>> 16), 0x7feb_352d) >>> 0
+	const b = Math.imul(a ^ (a >>> 15), 0x846c_a68b) >>> 0
+	return (b ^ (b >>> 16)) >>> 0
+}
+
+/**
+ * Computes the reference 32-bit unsigned pair hash of `WGSL_HASH`'s `hashPair`.
+ *
+ * @param left - First 32-bit unsigned word
+ * @param right - Second 32-bit unsigned word
+ * @returns Order-sensitive mixed unsigned 32-bit word
+ */
+export function hashWGSLPairReference(left: number, right: number): number {
+	const l = left >>> 0
+	const h = hashWGSLWordReference(right)
+	return hashWGSLWordReference((l ^ ((h + 0x9e37_79b9 + ((l << 6) >>> 0) + (l >>> 2)) >>> 0)) >>> 0)
+}
+
+/**
+ * Computes non-FMA single-precision Welford moments (`count`, `mean`, `square`) matching `WGSL_WELFORD`.
+ *
+ * @param values - Input sample values
+ * @returns `[count, mean, square]` in IEEE-754 single precision
+ */
+export function computeWGSLWelfordReference(
+	values: readonly number[],
+): readonly [count: number, mean: number, square: number] {
+	return values.reduce<readonly [number, number, number]>(
+		([count, mean, square], raw) => {
+			const value = Math.fround(raw)
+			const nextCount = Math.fround(count + 1)
+			const delta = Math.fround(value - mean)
+			const nextMean = Math.fround(mean + Math.fround(delta / nextCount))
+			const after = Math.fround(value - nextMean)
+			const nextSquare = Math.fround(square + Math.fround(delta * after))
+			return [nextCount, nextMean, nextSquare]
+		},
+		[0, 0, 0],
+	)
+}
+
+/**
+ * Observes every reachable `(mode, features, session, batch, prior)` cell for the trace matrix.
+ *
+ * @returns One matrix case per reachable trace configuration
+ */
+export async function collectWGSLTraceCases(): Promise<readonly MatrixCase[]> {
+	const configurations: ReadonlyArray<{
+		readonly session: (typeof WGSL_TRACE_SESSIONS)[number]
+		readonly batch: (typeof WGSL_TRACE_BATCHES)[number]
+		readonly prior: (typeof WGSL_TRACE_PRIORS)[number]
+	}> = [
+		{ session: 'batched', batch: 'open', prior: 'absent' },
+		{ session: 'batched', batch: 'open', prior: 'settled' },
+		{ session: 'open', batch: 'pending', prior: 'absent' },
+		{ session: 'open', batch: 'pending', prior: 'settled' },
+		{ session: 'open', batch: 'settled', prior: 'absent' },
+		{ session: 'open', batch: 'settled', prior: 'settled' },
+		{ session: 'open', batch: 'aborted', prior: 'absent' },
+		{ session: 'open', batch: 'aborted', prior: 'settled' },
+		{ session: 'failed', batch: 'faulted', prior: 'absent' },
+		{ session: 'failed', batch: 'faulted', prior: 'settled' },
+		{ session: 'failed', batch: 'aborted', prior: 'absent' },
+		{ session: 'failed', batch: 'aborted', prior: 'settled' },
+		{ session: 'failed', batch: 'open', prior: 'absent' },
+		{ session: 'failed', batch: 'open', prior: 'settled' },
+		{ session: 'failed', batch: 'pending', prior: 'absent' },
+		{ session: 'failed', batch: 'pending', prior: 'settled' },
+		{ session: 'failed', batch: 'settled', prior: 'absent' },
+		{ session: 'failed', batch: 'settled', prior: 'settled' },
+		{ session: 'destroyed', batch: 'settled', prior: 'absent' },
+		{ session: 'destroyed', batch: 'settled', prior: 'settled' },
+		{ session: 'destroyed', batch: 'faulted', prior: 'absent' },
+		{ session: 'destroyed', batch: 'faulted', prior: 'settled' },
+		{ session: 'destroyed', batch: 'aborted', prior: 'absent' },
+		{ session: 'destroyed', batch: 'aborted', prior: 'settled' },
+		{ session: 'destroyed', batch: 'open', prior: 'absent' },
+		{ session: 'destroyed', batch: 'open', prior: 'settled' },
+	]
+	return Promise.all(
+		WGSL_TRACE_MODES.flatMap((mode) =>
+			WGSL_TRACE_FEATURES.flatMap((features) =>
+				configurations.map((config) => observeWGSLTraceCase({ mode, features, ...config })),
 			),
 		),
 	)

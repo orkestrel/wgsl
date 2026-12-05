@@ -1,16 +1,35 @@
-import { renderWGSLProgram, WGSL_HALF, WGSL_PEAK, WGSL_PLACE, WGSL_SUM } from '@src/core'
+import {
+	createWGSLSession,
+	renderWGSLProgram,
+	WGSL_HALF,
+	WGSL_PEAK,
+	WGSL_PLACE,
+	WGSL_SUM,
+} from '@src/core'
 import { createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
+	classifyWGSLTraceOutcome,
+	collectWGSLTraceCases,
 	computeWGSLFloats,
+	computeWGSLWelfordReference,
 	computeWGSLWords,
 	createWGSLCycle,
 	createWGSLRecorder,
 	createWGSLSessionFixture,
 	createWGSLStubBuffer,
+	driveWGSLTraceTarget,
+	hashWGSLPairReference,
+	hashWGSLWordReference,
 	observeWGSLSessionCase,
+	observeWGSLTraceCase,
 	WGSL_SESSION_ARRANGEMENTS,
 	WGSL_SESSION_GUARDS,
+	WGSL_TRACE_BATCHES,
+	WGSL_TRACE_FEATURES,
+	WGSL_TRACE_OUTCOMES,
+	WGSL_TRACE_PRIORS,
+	WGSL_TRACE_SESSIONS,
 	WGSL_ADAPTER,
 	WGSL_ADD_PROGRAM,
 	WGSL_BROKEN_MARKER,
@@ -484,5 +503,121 @@ describe('observeWGSLSessionCase', () => {
 			subject: { from: 'open', event: 'batch', device: 'sound', last: 'settled' },
 			observed: { to: 'batched', result: 'accepted' },
 		})
+	})
+})
+
+describe('classifyWGSLTraceOutcome', () => {
+	it('classifies undefined, untimed, and timed trace records distinctly', () => {
+		expect(classifyWGSLTraceOutcome(undefined)).toBe('absent')
+		expect(
+			classifyWGSLTraceOutcome({
+				mode: 'pass',
+				flushes: 0,
+				dispatches: 1,
+				copies: 0,
+				clears: 0,
+				bytes: 0,
+				switches: 0,
+				dropped: 0,
+				passes: [{ index: 0, dispatches: 1, switches: 0, cause: 'submit' }],
+				statements: [],
+			}),
+		).toBe('structural')
+		expect(
+			classifyWGSLTraceOutcome({
+				mode: 'pass',
+				flushes: 0,
+				dispatches: 1,
+				copies: 0,
+				clears: 0,
+				bytes: 0,
+				switches: 0,
+				dropped: 0,
+				passes: [{ index: 0, dispatches: 1, switches: 0, cause: 'submit', duration: 1.5 }],
+				statements: [],
+			}),
+		).toBe('timed')
+	})
+})
+
+describe('driveWGSLTraceTarget', () => {
+	it('executes a settled target batch against a WGSLCounter session', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device, { trace: { mode: 'pass' } })
+		const statement = await session.prepare(WGSL_FILL_PROGRAM)
+		const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const handle = await driveWGSLTraceTarget({
+			counter,
+			session,
+			binding: statement.bind({ destination: { buffer } }),
+			sessionState: 'open',
+			batchState: 'settled',
+		})
+		expect(handle.submitted).toBe(true)
+		expect(classifyWGSLTraceOutcome(handle.trace)).toBe('structural')
+		await session.destroy()
+	})
+})
+
+describe('observeWGSLTraceCase', () => {
+	it('records matching trace classifications for a live trace cell', async () => {
+		const observed = await observeWGSLTraceCase({
+			mode: 'pass',
+			features: 'timestamp',
+			session: 'open',
+			batch: 'settled',
+			prior: 'absent',
+		})
+		expect(observed.observed).toStrictEqual({
+			batchTrace: 'timed',
+			sessionTrace: 'timed',
+		})
+
+		const statementCell = await observeWGSLTraceCase({
+			mode: 'statement',
+			features: 'plain',
+			session: 'open',
+			batch: 'settled',
+			prior: 'absent',
+		})
+		expect(statementCell.observed).toStrictEqual({
+			batchTrace: 'structural',
+			sessionTrace: 'structural',
+		})
+
+		const lostPending = await observeWGSLTraceCase({
+			mode: 'pass',
+			features: 'timestamp',
+			session: 'failed',
+			batch: 'pending',
+			prior: 'settled',
+		})
+		expect(lostPending.observed).toStrictEqual({
+			batchTrace: 'absent',
+			sessionTrace: 'timed',
+		})
+	})
+})
+
+describe('collectWGSLTraceCases and trace catalogs', () => {
+	it('freezes trace axis catalogs and collects all trace matrix configurations', async () => {
+		expect(WGSL_TRACE_FEATURES).toStrictEqual(['plain', 'timestamp'])
+		expect(WGSL_TRACE_SESSIONS).toStrictEqual(['open', 'failed', 'destroyed', 'batched'])
+		expect(WGSL_TRACE_BATCHES).toStrictEqual(['open', 'pending', 'settled', 'aborted', 'faulted'])
+		expect(WGSL_TRACE_PRIORS).toStrictEqual(['absent', 'settled'])
+		expect(WGSL_TRACE_OUTCOMES).toStrictEqual(['absent', 'structural', 'timed'])
+		const cases = await collectWGSLTraceCases()
+		expect(cases).toHaveLength(156)
+	})
+})
+
+describe('hashWGSLWordReference, hashWGSLPairReference, and computeWGSLWelfordReference', () => {
+	it('matches known-answer integer hashes and exact single-precision Welford moments', () => {
+		expect(hashWGSLWordReference(0)).toBe(0)
+		expect(hashWGSLWordReference(1)).toBe(1_753_845_952)
+		expect(hashWGSLPairReference(1, 2)).toBe(551_157_761)
+		expect(hashWGSLPairReference(2, 1)).toBe(3_310_736_285)
+		expect(computeWGSLWelfordReference([])).toStrictEqual([0, 0, 0])
+		expect(computeWGSLWelfordReference([2, 4, 4, 4, 5, 5, 7, 9])).toStrictEqual([8, 5, 32])
 	})
 })

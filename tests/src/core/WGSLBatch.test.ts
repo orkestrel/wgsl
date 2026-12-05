@@ -1,9 +1,16 @@
-import { createWGSLSession, WGSL_USAGE, WGSLBatch } from '@src/core'
+import {
+	createWGSLProgram,
+	createWGSLSession,
+	createWGSLStruct,
+	WGSL_USAGE,
+	WGSLBatch,
+} from '@src/core'
 import { createRecorder, requireValue, waitForDelay } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
 	WGSL_COPY_PROGRAM,
 	WGSL_FILL_PROGRAM,
+	WGSL_SESSION_LOSS,
 	WGSL_STORAGE_USAGE,
 	WGSLCounter,
 } from '../../setup.js'
@@ -585,5 +592,213 @@ describe('WGSLBatch', () => {
 		await expect(running).rejects.toMatchObject({ code: 'ABORT' })
 		expect(batch.submitted).toBe(true)
 		counter.release()
+	})
+
+	it('records an identical command stream with trace mode off as an untraced session', async () => {
+		const baselineCounter = new WGSLCounter({ features: ['timestamp-query'] })
+		const baselineSession = createWGSLSession(baselineCounter.device)
+		const baselineStmt = await baselineSession.prepare(WGSL_FILL_PROGRAM)
+		const baselineBuf = baselineCounter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const baselineBind = baselineStmt.bind({ destination: { buffer: baselineBuf } })
+		baselineCounter.clear()
+		const baselineBatch = baselineSession.batch()
+		baselineBatch.encode(baselineBind, { count: 1 }, [1, 1, 1])
+		baselineBatch.encode(baselineBind, { count: 2 }, [1, 1, 1])
+		await baselineBatch.execute()
+		const expectedCalls = baselineCounter.calls.calls.map(([method]) => method)
+
+		const offCounter = new WGSLCounter({ features: ['timestamp-query'] })
+		const offSession = createWGSLSession(offCounter.device, { trace: { mode: 'off' } })
+		const offStmt = await offSession.prepare(WGSL_FILL_PROGRAM)
+		const offBuf = offCounter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const offBind = offStmt.bind({ destination: { buffer: offBuf } })
+		offCounter.clear()
+		const offBatch = offSession.batch()
+		offBatch.encode(offBind, { count: 1 }, [1, 1, 1])
+		offBatch.encode(offBind, { count: 2 }, [1, 1, 1])
+		await offBatch.execute()
+		expect(offCounter.calls.calls.map(([method]) => method)).toStrictEqual(expectedCalls)
+		expect(offBatch.trace).toBeUndefined()
+		expect(offSession.trace).toBeUndefined()
+	})
+
+	it('records structural counts without durations when timestamp-query is absent', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device, { trace: { mode: 'pass' } })
+		const fill = await session.prepare(WGSL_FILL_PROGRAM)
+		const copyProg = await session.prepare(WGSL_COPY_PROGRAM)
+		const source = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const target = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const fillBind = fill.bind({ destination: { buffer: source } })
+		const copyBind = copyProg.bind({ source: { buffer: source }, destination: { buffer: target } })
+		const batch = session.batch()
+		batch.clear(source, 0, 16)
+		batch.encode(fillBind, { count: 1 }, [1, 1, 1])
+		batch.encode(copyBind, { count: 1 }, [1, 1, 1])
+		batch.copy({ buffer: target }, { buffer: source }, 32)
+		const bytes = batch.read(source, 0, 8)
+		await batch.execute()
+		await bytes
+		const trace = requireValue(batch.trace, 'plain pass trace')
+		expect(trace.mode).toBe('pass')
+		expect(trace.dispatches).toBe(2)
+		expect(trace.switches).toBe(1)
+		expect(trace.copies).toBe(1)
+		expect(trace.clears).toBe(1)
+		expect(trace.bytes).toBe(56)
+		expect(trace.flushes).toBe(0)
+		expect(trace.dropped).toBe(0)
+		expect(trace.passes).toStrictEqual([{ index: 0, dispatches: 2, switches: 1, cause: 'copy' }])
+		expect(trace.statements).toStrictEqual([
+			{ name: 'fill', dispatches: 1, switches: 0 },
+			{ name: 'copy', dispatches: 1, switches: 1 },
+		])
+		expect(counter.count('createQuerySet')).toBe(0)
+		expect(counter.count('encoder.resolveQuerySet')).toBe(0)
+	})
+
+	it('records pass durations in pass mode and attributes per-statement durations in statement mode', async () => {
+		const passCounter = new WGSLCounter({ features: ['timestamp-query'] })
+		const passSession = createWGSLSession(passCounter.device, { trace: { mode: 'pass' } })
+		const passFill = await passSession.prepare(WGSL_FILL_PROGRAM)
+		const passCopy = await passSession.prepare(WGSL_COPY_PROGRAM)
+		const passBuf = passCounter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const passOut = passCounter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const passBatch = passSession.batch()
+		passBatch.encode(passFill.bind({ destination: { buffer: passBuf } }), { count: 1 }, [1, 1, 1])
+		passBatch.encode(
+			passCopy.bind({ source: { buffer: passBuf }, destination: { buffer: passOut } }),
+			{ count: 1 },
+			[1, 1, 1],
+		)
+		await passBatch.execute()
+		expect(passCounter.passes.calls[0]?.[0]?.timestampWrites).toStrictEqual({
+			querySet: passCounter.queries[0],
+			beginningOfPassWriteIndex: 0,
+			endOfPassWriteIndex: 1,
+		})
+		const passTrace = requireValue(passBatch.trace, 'timed pass trace')
+		expect(passTrace.passes).toStrictEqual([
+			{ index: 0, dispatches: 2, switches: 1, cause: 'submit', duration: 1_000 },
+		])
+		expect(passTrace.statements).toStrictEqual([
+			{ name: 'fill', dispatches: 1, switches: 0 },
+			{ name: 'copy', dispatches: 1, switches: 1 },
+		])
+
+		const stmtCounter = new WGSLCounter({ features: ['timestamp-query'] })
+		const stmtSession = createWGSLSession(stmtCounter.device, { trace: { mode: 'statement' } })
+		const stmtFill = await stmtSession.prepare(WGSL_FILL_PROGRAM)
+		const stmtCopy = await stmtSession.prepare(WGSL_COPY_PROGRAM)
+		const stmtBuf = stmtCounter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const stmtOut = stmtCounter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const stmtFillBind = stmtFill.bind({ destination: { buffer: stmtBuf } })
+		const stmtBatch = stmtSession.batch()
+		stmtBatch.encode(stmtFillBind, { count: 1 }, [1, 1, 1])
+		stmtBatch.encode(stmtFillBind, { count: 2 }, [1, 1, 1])
+		stmtBatch.encode(
+			stmtCopy.bind({ source: { buffer: stmtBuf }, destination: { buffer: stmtOut } }),
+			{ count: 1 },
+			[1, 1, 1],
+		)
+		await stmtBatch.execute()
+		const stmtTrace = requireValue(stmtBatch.trace, 'timed statement trace')
+		expect(stmtTrace.passes).toStrictEqual([
+			{ index: 0, dispatches: 1, switches: 0, cause: 'statement', duration: 1_000 },
+			{ index: 1, dispatches: 1, switches: 0, cause: 'statement', duration: 2_000 },
+			{ index: 2, dispatches: 1, switches: 0, cause: 'statement', duration: 3_000 },
+		])
+		expect(stmtTrace.statements).toStrictEqual([
+			{ name: 'fill', dispatches: 2, switches: 0, duration: 3_000 },
+			{ name: 'copy', dispatches: 1, switches: 0, duration: 3_000 },
+		])
+	})
+
+	it('counts passes beyond trace capacity in dropped and keeps flushes exact', async () => {
+		const counter = new WGSLCounter({ features: ['timestamp-query'] })
+		const session = createWGSLSession(counter.device, {
+			uniform: { size: 512 },
+			trace: { mode: 'statement', capacity: 2 },
+		})
+		const fill = await session.prepare(WGSL_FILL_PROGRAM)
+		const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const binding = fill.bind({ destination: { buffer } })
+		const batch = session.batch()
+		batch.encode(binding, { count: 1 }, [1, 1, 1])
+		batch.encode(binding, { count: 2 }, [1, 1, 1])
+		batch.encode(binding, { count: 3 }, [1, 1, 1])
+		await batch.execute()
+		const trace = requireValue(batch.trace, 'overflow statement trace')
+		expect(trace.dispatches).toBe(3)
+		expect(trace.flushes).toBe(1)
+		expect(trace.dropped).toBe(1)
+		expect(trace.passes).toHaveLength(2)
+		expect(counter.queries).toHaveLength(1)
+	})
+
+	it('keeps a settled timed trace intact and rejects pending reads with HOST when device.lost lands before completion', async () => {
+		const counter = new WGSLCounter({ features: ['timestamp-query'] })
+		const session = createWGSLSession(counter.device, { trace: { mode: 'pass' } })
+		const fill = await session.prepare(WGSL_FILL_PROGRAM)
+		const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const binding = fill.bind({ destination: { buffer } })
+
+		const settled = session.batch()
+		settled.encode(binding, { count: 1 }, [1, 1, 1])
+		await settled.execute()
+		const priorTrace = requireValue(session.trace, 'prior timed trace')
+
+		const pending = session.batch()
+		pending.encode(binding, { count: 2 }, [1, 1, 1])
+		const read = pending.read(buffer, 0, 16)
+		counter.hold()
+		pending.submit()
+		counter.lose(WGSL_SESSION_LOSS)
+		await waitForDelay()
+		counter.release()
+
+		await expect(read).rejects.toMatchObject({ code: 'HOST' })
+		await expect(pending.execute()).rejects.toMatchObject({ code: 'HOST' })
+		expect(pending.trace).toBeUndefined()
+		expect(session.trace).toBe(priorTrace)
+		expect(session.status).toBe('failed')
+	})
+
+	it('refuses a uniform struct exceeding slab capacity with ARGUMENT without an empty flush', async () => {
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device, {
+			uniform: { size: 16 },
+			trace: { mode: 'pass' },
+		})
+		const wide = createWGSLProgram({
+			name: 'wideUniform',
+			entry: { name: 'main', size: [1, 1, 1], source: '' },
+			slots: { destination: { access: 'read_write', element: 'u32' } },
+			uniform: {
+				name: 'shape',
+				struct: createWGSLStruct('WideShape', {
+					a: 'u32',
+					b: 'u32',
+					c: 'u32',
+					d: 'u32',
+					e: 'u32',
+				}),
+			},
+		})
+		const statement = await session.prepare(wide)
+		const fill = await session.prepare(WGSL_FILL_PROGRAM)
+		const buffer = counter.buffer({ size: 256, usage: WGSL_STORAGE_USAGE })
+		const wideBind = statement.bind({ destination: { buffer } })
+		const fillBind = fill.bind({ destination: { buffer } })
+		counter.clear()
+
+		const batch = session.batch()
+		expect(() => batch.encode(wideBind, { a: 1, b: 2, c: 3, d: 4, e: 5 }, [1, 1, 1])).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(counter.count('queue.submit')).toBe(0)
+		batch.encode(fillBind, { count: 1 }, [1, 1, 1])
+		await batch.execute()
+		expect(batch.trace?.flushes).toBe(0)
 	})
 })

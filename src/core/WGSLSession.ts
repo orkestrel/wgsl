@@ -10,6 +10,8 @@ import type {
 	WGSLSessionStatus,
 	WGSLSlotMap,
 	WGSLStatementInterface,
+	WGSLTraceOptions,
+	WGSLTraceRecord,
 } from './types.js'
 import type { OptionFieldsFor } from '@orkestrel/contract'
 import {
@@ -19,15 +21,23 @@ import {
 	isBoolean,
 	isNumber,
 	isSafeInteger,
+	literalOf,
 	optionalGroupOption,
 	optionalOption,
 	optionFaultToError,
 	preview,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { WGSL_EXTENSIONS, WGSL_STAGE, WGSL_UNIFORM_SIZE, WGSL_USAGE } from './constants.js'
+import {
+	WGSL_EXTENSIONS,
+	WGSL_STAGE,
+	WGSL_TRACE_CAPACITY,
+	WGSL_TRACE_MODES,
+	WGSL_UNIFORM_SIZE,
+	WGSL_USAGE,
+} from './constants.js'
 import { isWGSLError, WGSLError } from './errors.js'
-import { renderWGSLProgram } from './helpers.js'
+import { collectWGSLSections, renderWGSLProgram } from './helpers.js'
 import { WGSLBatch } from './WGSLBatch.js'
 import { WGSLSlab } from './WGSLSlab.js'
 import { WGSLStatement } from './WGSLStatement.js'
@@ -43,7 +53,9 @@ import { WGSLStatement } from './WGSLStatement.js'
  * code but `COMPILE` leaves the table, so a later `prepare` retries it. Shader compilation runs
  * inside one synchronous push and pop of a `validation` error scope, and a compiler error rejects
  * that `prepare` with code `COMPILE` and its `line` and `column` in `context`; the session stays
- * `open`. Thrown with code `LIMIT` when a program's workgroup size or slot count passes the device's
+ * `open`. When the line falls inside a `collectWGSLSections` section, `context` also carries the
+ * section's `role` and the 1-based `local` line within it, and a `fragment` section's name as
+ * `fragment`, which the message names too. Thrown with code `LIMIT` when a program's workgroup size or slot count passes the device's
  * limits, and with code `VALIDATION` from `batch()` while another batch is open. A device failure on
  * a submitted batch, or the device's `lost` promise, moves the session to `failed`, making
  * `prepare`, `batch`, and any open batch's `encode`, `read`, `copy`, `clear`, and `submit` throw that failure while
@@ -53,10 +65,15 @@ import { WGSLStatement } from './WGSLStatement.js'
  * replay their batch's own settlement, and `prepare`, `batch`, `encode`, `read`, and `submit` throw
  * with code `DESTROYED`, and so do `copy` and `clear` on its batch. The constructor reads its options
  * through `resolveOptions` and throws with code `ARGUMENT`, carrying the option fault as `cause`,
- * when `options` is not a record, when a key is not `extensions` or `uniform` at the top level, `f16`
- * or `subgroups` inside `extensions`, or `size` inside `uniform`, when an `extensions` value is not a
- * boolean, and when `uniform.size` is `null` or not a number. It throws with code `ARGUMENT` and the
- * received `size` in `context` when `uniform.size` is not a positive safe multiple of 4.
+ * when `options` is not a record, when a key is not `extensions`, `uniform`, or `trace` at the top
+ * level, `f16` or `subgroups` inside `extensions`, `size` inside `uniform`, or `mode` or `capacity`
+ * inside `trace`, when an `extensions` value is not a boolean, when `uniform.size` or
+ * `trace.capacity` is `null` or not a number, and when `trace.mode` is not one of
+ * `WGSL_TRACE_MODES`. It throws with code `ARGUMENT` and the received `size` in `context` when
+ * `uniform.size` is not a positive safe multiple of 4, and with the received `capacity` when
+ * `trace.capacity` is not a safe integer from 1 to 2048. A traced session on a device that reports
+ * `'timestamp-query'` creates one timestamp query set and one resolve buffer, and `destroy` destroys
+ * both.
  *
  * @example
  * ```ts
@@ -79,6 +96,10 @@ export class WGSLSession implements WGSLSessionInterface {
 	readonly #staging = new Set<GPUBuffer>()
 	readonly #leased = new Set<GPUBuffer>()
 	readonly #inflight = new Set<Promise<unknown>>()
+	readonly #tracer: Required<WGSLTraceOptions>
+	readonly #queries: GPUQuerySet | undefined
+	readonly #timestamps: GPUBuffer | undefined
+	#trace: WGSLTraceRecord | undefined
 	#batch: WGSLBatchInterface | undefined
 	#failure: WGSLError | undefined
 	#ending: Promise<void> | undefined
@@ -87,7 +108,7 @@ export class WGSLSession implements WGSLSessionInterface {
 	 * Creates an open session over a borrowed device, with its uniform slab and uniform layout.
 	 *
 	 * @param device - The device the session borrows
-	 * @param options - The extensions to switch off and the slab's byte size
+	 * @param options - The extensions to switch off, the slab's byte size, and the tracer's mode and capacity
 	 */
 	constructor(device: GPUDevice, options?: WGSLSessionOptions) {
 		const resolved = resolveOptions(
@@ -98,6 +119,10 @@ export class WGSLSession implements WGSLSessionInterface {
 					subgroups: optionalOption(isBoolean),
 				}),
 				uniform: groupOption({ size: defaultOption(isNumber, WGSL_UNIFORM_SIZE) }),
+				trace: groupOption({
+					mode: defaultOption(literalOf(WGSL_TRACE_MODES), 'off'),
+					capacity: defaultOption(isNumber, WGSL_TRACE_CAPACITY),
+				}),
 			} satisfies OptionFieldsFor<WGSLSessionOptions>,
 			{
 				refuse: (fault) => {
@@ -108,18 +133,27 @@ export class WGSLSession implements WGSLSessionInterface {
 						cause,
 					})
 				},
-				check: ({ uniform: { size } }) => {
-					if (isSafeInteger(size) && size >= 4 && size % 4 === 0) return
+				check: ({ uniform: { size }, trace: { capacity } }) => {
+					if (!isSafeInteger(size) || size < 4 || size % 4 !== 0) {
+						throw new WGSLError(
+							`A session's uniform size must be a positive safe multiple of 4 bytes; received ${preview(size)}.`,
+							{ code: 'ARGUMENT', context: { size } },
+						)
+					}
+					// Each pass writes 2 timestamps, and a WebGPU query set holds at most 4096, so 2048 passes fit.
+					if (isSafeInteger(capacity) && capacity >= 1 && capacity <= 2048) return
 					throw new WGSLError(
-						`A session's uniform size must be a positive safe multiple of 4 bytes; received ${preview(size)}.`,
-						{ code: 'ARGUMENT', context: { size } },
+						`A session's trace capacity must be a safe integer from 1 to 2048 passes; received ${preview(capacity)}.`,
+						{ code: 'ARGUMENT', context: { capacity } },
 					)
 				},
 			},
 		)
 		const size = resolved.uniform.size
 		const requested = resolved.extensions
+		const tracer = resolved.trace
 		const features = device.features
+		const timed = tracer.mode !== 'off' && features.has('timestamp-query')
 		const usage = WGSL_USAGE.uniform | WGSL_USAGE.destination
 		const entry: GPUBindGroupLayoutEntry = {
 			binding: 0,
@@ -134,6 +168,21 @@ export class WGSLSession implements WGSLSessionInterface {
 		this.#buffer = device.createBuffer({ label: 'wgsl uniform', size, usage })
 		this.#slab = new WGSLSlab(device, { buffer: this.#buffer, capacity: size })
 		this.#uniform = device.createBindGroupLayout({ label: 'wgsl uniform', entries: [entry] })
+		this.#tracer = { mode: tracer.mode, capacity: tracer.capacity }
+		this.#queries = timed
+			? device.createQuerySet({
+					label: 'wgsl trace',
+					type: 'timestamp',
+					count: tracer.capacity * 2,
+				})
+			: undefined
+		this.#timestamps = timed
+			? device.createBuffer({
+					label: 'wgsl trace',
+					size: tracer.capacity * 16,
+					usage: WGSL_USAGE.query | WGSL_USAGE.source,
+				})
+			: undefined
 		device.lost.then((info) => this.#lose(info))
 	}
 
@@ -150,6 +199,10 @@ export class WGSLSession implements WGSLSessionInterface {
 		return this.#failure === undefined ? 'open' : 'failed'
 	}
 
+	get trace(): WGSLTraceRecord | undefined {
+		return this.#trace
+	}
+
 	async prepare<S extends WGSLSlotMap, F extends WGSLFieldMap>(
 		program: WGSLProgram<S, F>,
 	): Promise<WGSLStatementInterface<S, F>> {
@@ -161,7 +214,7 @@ export class WGSLSession implements WGSLSessionInterface {
 		const text = renderWGSLProgram(program, this.#extensions)
 		const layout = this.#layout(accesses)
 		const ready = this.#ready.get(text)
-		const pipeline = ready ?? (await this.#compile(text, name, entry.name, layout))
+		const pipeline = ready ?? (await this.#compile(program, text, layout))
 		this.#check()
 		const uniform = this.#group(program.uniform.struct.size)
 		return new WGSLStatement(this, { program, pipeline, layout, uniform })
@@ -183,6 +236,12 @@ export class WGSLSession implements WGSLSessionInterface {
 			release: (ended) => this.#release(ended),
 			fail: (error) => this.#fail(error),
 			track: (work) => this.#track(work),
+			trace: this.#tracer,
+			queries: this.#queries,
+			timestamps: this.#timestamps,
+			record: (record) => {
+				if (this.#failure === undefined) this.#trace = record
+			},
 		})
 		this.#batch = batch
 		return batch
@@ -257,14 +316,13 @@ export class WGSLSession implements WGSLSessionInterface {
 
 	// Returns the pending pipeline of one rendered text, or starts it; a failure other than COMPILE leaves the table.
 	#compile(
+		program: WGSLProgram,
 		text: string,
-		name: string,
-		entry: string,
 		layout: GPUBindGroupLayout,
 	): Promise<GPUComputePipeline> {
 		const pending = this.#pending.get(text)
 		if (pending !== undefined) return pending
-		const created = this.#build(text, name, entry, layout)
+		const created = this.#build(program, text, layout)
 		this.#pending.set(text, created)
 		created.then(
 			(pipeline) => {
@@ -278,13 +336,13 @@ export class WGSLSession implements WGSLSessionInterface {
 		return created
 	}
 
-	// Compiles the text inside one synchronous error scope, then creates its pipeline.
+	// Compiles the text inside one synchronous error scope, then creates its pipeline; a compiler error names the section its line falls in.
 	async #build(
+		program: WGSLProgram,
 		text: string,
-		name: string,
-		entry: string,
 		layout: GPUBindGroupLayout,
 	): Promise<GPUComputePipeline> {
+		const { name, entry } = program
 		const device = this.#device
 		const groups = [layout, this.#uniform]
 		device.pushErrorScope('validation')
@@ -295,9 +353,20 @@ export class WGSLSession implements WGSLSessionInterface {
 		const message = info.messages.find((candidate) => candidate.type === 'error')
 		if (message !== undefined) {
 			const { lineNum: line, linePos: column } = message
+			const section = collectWGSLSections(program, this.#extensions).find(
+				(candidate) => candidate.line <= line && line <= candidate.end,
+			)
+			const located =
+				section === undefined ? {} : { role: section.role, local: line - section.line + 1 }
+			const fragment = section?.role === 'fragment' ? section.name : undefined
+			const owner = fragment === undefined ? {} : { fragment }
+			const within = fragment === undefined ? '' : ` in the fragment ${preview(fragment)}`
 			throw new WGSLError(
-				`The program ${preview(name)} does not compile at line ${line}, column ${column}: ${message.message}`,
-				{ code: 'COMPILE', context: { name, line, column, message: message.message } },
+				`The program ${preview(name)} does not compile at line ${line}, column ${column}${within}: ${message.message}`,
+				{
+					code: 'COMPILE',
+					context: { name, line, column, message: message.message, ...located, ...owner },
+				},
 			)
 		}
 		if (error !== null) {
@@ -306,7 +375,7 @@ export class WGSLSession implements WGSLSessionInterface {
 				{ code: 'VALIDATION', context: { name, message: error.message } },
 			)
 		}
-		return this.#pipeline(module, layouts, name, entry)
+		return this.#pipeline(module, layouts, name, entry.name)
 	}
 
 	// Creates the compute pipeline and maps the device's refusal to code VALIDATION.
@@ -368,7 +437,7 @@ export class WGSLSession implements WGSLSessionInterface {
 
 	// Retires unleased staging buffers until the pool holds 2 while no batch is open.
 	#trim(): void {
-		if (this.#batch !== undefined) return
+		if (this.#batch !== undefined || this.#ending !== undefined) return
 		const idle = [...this.#staging].filter((buffer) => !this.#leased.has(buffer))
 		const excess = idle.slice(0, Math.max(0, this.#staging.size - 2))
 		for (const buffer of excess) {
@@ -410,12 +479,14 @@ export class WGSLSession implements WGSLSessionInterface {
 		})
 	}
 
-	// Aborts the open batch, waits for submitted work and reads, and destroys the session's buffers.
+	// Aborts the open batch, waits for submitted work, reads, and trace readbacks, and destroys the session's buffers and query set.
 	async #end(): Promise<void> {
 		this.#batch?.abort()
-		await Promise.allSettled(this.#inflight)
+		while (this.#inflight.size > 0) await Promise.allSettled([...this.#inflight])
 		for (const buffer of this.#staging) buffer.destroy()
 		this.#buffer.destroy()
+		this.#timestamps?.destroy()
+		this.#queries?.destroy()
 		this.#staging.clear()
 		this.#leased.clear()
 		this.#ready.clear()

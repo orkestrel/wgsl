@@ -54,6 +54,18 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'batch.copy({ buffer: work, offset: 256 }, { buffer: stash }, 256)',
 	'batch.clear(work, 256, 256)',
 	'const bytes = batch.read(stash, 0, 256)',
+	"createWGSLReduce({ workgroup: 64, operation: 'sum', element: 'f32' }).name // 'reduceSumF3264'",
+	"createWGSLArgReduce({ workgroup: 128, operation: 'max', element: 'f32' }).name // 'argReduceMaxF32128'",
+	"createWGSLScan({ workgroup: 256, element: 'u32', exclusive: true }).name // 'scanExclusiveU32256'",
+	"createWGSLBroadcast({ workgroup: 64, element: 'f32' }).name // 'broadcastF3264'",
+	"createWGSLBitonic({ workgroup: 128, order: 'ascending', element: 'u32' }).name // 'bitonicAscendingU32128'",
+	"createWGSLTranspose({ tile: 32, element: 'f32' }).workgroup // 256",
+	"isWGSLIdentifier('reduceSum') // true",
+	"isWGSLIdentifier('class') // false",
+	"WGSL_WELFORD.name // 'welford'",
+	"WGSL_COMPENSATED.name // 'compensated'",
+	"WGSL_HASH.name // 'hash'",
+	"WGSL_TILE.name // 'tile'",
 ])
 
 await new GuideCommand({
@@ -70,15 +82,26 @@ await new GuideCommand({
 	const {
 		computeWGSLGrid,
 		computeWGSLOffset,
+		createWGSLArgReduce,
+		createWGSLBitonic,
+		createWGSLBroadcast,
 		createWGSLFragment,
 		createWGSLProgram,
+		createWGSLReduce,
+		createWGSLScan,
 		createWGSLSession,
 		createWGSLStruct,
+		createWGSLTranspose,
 		isWGSLError,
+		isWGSLIdentifier,
 		renderWGSLProgram,
+		WGSL_COMPENSATED,
 		WGSL_HALF,
+		WGSL_HASH,
 		WGSL_SUM,
+		WGSL_TILE,
 		WGSL_USAGE,
+		WGSL_WELFORD,
 		WGSLSlab,
 	} = await import('@src/core')
 	const { createWGSLRecorder, WGSLCounter } = await import('./setup.js')
@@ -392,6 +415,43 @@ await new GuideCommand({
 			const counter = new WGSLCounter({ features: ['subgroups'] })
 			await createWGSLSession(counter.device).prepare(program)
 			expect(counter.shaders.calls).toStrictEqual([[active]])
+		})
+
+		it('records batch trace counts and builds the Tier 2 canon fences document', async () => {
+			const counter = new WGSLCounter()
+			const { device } = counter
+			const tracedSession = createWGSLSession(device, { trace: { mode: 'pass', capacity: 64 } })
+			const statement = await tracedSession.prepare(fill)
+			const buffer = device.createBuffer({
+				size: 256,
+				usage: WGSL_USAGE.storage | WGSL_USAGE.source,
+			})
+			const binding = statement.bind({ destination: { buffer } })
+			const tracedBatch = tracedSession.batch()
+			tracedBatch.encode(binding, { rows: 32 }, [1, 1, 1])
+			await tracedBatch.execute()
+			expect(tracedBatch.trace?.dispatches).toBe(1)
+			expect(tracedSession.trace?.passes.length).toBe(1)
+			expect(createWGSLReduce({ workgroup: 64, operation: 'sum', element: 'f32' }).name).toBe(
+				'reduceSumF3264',
+			)
+			expect(createWGSLArgReduce({ workgroup: 128, operation: 'max', element: 'f32' }).name).toBe(
+				'argReduceMaxF32128',
+			)
+			expect(createWGSLScan({ workgroup: 256, element: 'u32', exclusive: true }).name).toBe(
+				'scanExclusiveU32256',
+			)
+			expect(createWGSLBroadcast({ workgroup: 64, element: 'f32' }).name).toBe('broadcastF3264')
+			expect(createWGSLBitonic({ workgroup: 128, order: 'ascending', element: 'u32' }).name).toBe(
+				'bitonicAscendingU32128',
+			)
+			expect(createWGSLTranspose({ tile: 32, element: 'f32' }).workgroup).toBe(256)
+			expect(isWGSLIdentifier('reduceSum')).toBe(true)
+			expect(isWGSLIdentifier('class')).toBe(false)
+			expect(WGSL_WELFORD.name).toBe('welford')
+			expect(WGSL_COMPENSATED.name).toBe('compensated')
+			expect(WGSL_HASH.name).toBe('hash')
+			expect(WGSL_TILE.name).toBe('tile')
 		})
 	})
 })

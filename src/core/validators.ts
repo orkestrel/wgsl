@@ -1,6 +1,6 @@
 import type { WGSLAccess, WGSLExtension, WGSLGrid, WGSLScalar } from './types.js'
 import { isArray, isSafeInteger, isString } from '@orkestrel/contract'
-import { WGSL_ACCESSES, WGSL_EXTENSIONS, WGSL_SCALARS } from './constants.js'
+import { WGSL_ACCESSES, WGSL_EXTENSIONS, WGSL_RESERVED_WORDS, WGSL_SCALARS } from './constants.js'
 
 /**
  * Checks whether a value names a scalar type a uniform struct member can hold.
@@ -77,4 +77,28 @@ export function isWGSLGrid(value: unknown): value is WGSLGrid {
 	} catch {
 		return false
 	}
+}
+
+/**
+ * Checks whether a value is a non-reserved WGSL identifier starting with a letter.
+ *
+ * @remarks
+ * Accepts ASCII letters followed by letters, digits, or underscores, and refuses every entry in
+ * `WGSL_RESERVED_WORDS`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid WGSL identifier outside `WGSL_RESERVED_WORDS`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isWGSLIdentifier('reduceSum') // true
+ * isWGSLIdentifier('class') // false
+ * ```
+ */
+export function isWGSLIdentifier(value: unknown): value is string {
+	return (
+		isString(value) &&
+		/^[A-Za-z][A-Za-z0-9_]*$/u.test(value) &&
+		!WGSL_RESERVED_WORDS.includes(value)
+	)
 }

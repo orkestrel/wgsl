@@ -11,32 +11,248 @@ describe('src core entry', () => {
 			'WGSLSlab',
 			'WGSLStatement',
 			'WGSL_ACCESSES',
+			'WGSL_ARG_REDUCE_OPERATIONS',
+			'WGSL_BFLOAT',
+			'WGSL_BITONIC_ORDERS',
+			'WGSL_BYTES',
+			'WGSL_COMPENSATED',
 			'WGSL_ERROR_BRAND',
 			'WGSL_ERROR_CODES',
 			'WGSL_EXTENSIONS',
+			'WGSL_FLOAT',
 			'WGSL_HALF',
+			'WGSL_HASH',
+			'WGSL_JOIN',
 			'WGSL_MAP',
+			'WGSL_MATH',
 			'WGSL_PEAK',
 			'WGSL_PLACE',
+			'WGSL_REDUCE_IDENTITIES',
+			'WGSL_REDUCE_OPERATIONS',
+			'WGSL_RESERVED_WORDS',
+			'WGSL_ROW',
 			'WGSL_SCALARS',
+			'WGSL_SECTION_ROLES',
 			'WGSL_STAGE',
 			'WGSL_SUM',
+			'WGSL_TILE',
+			'WGSL_TILE_SIZES',
+			'WGSL_TRACE_CAPACITY',
+			'WGSL_TRACE_MODES',
 			'WGSL_UNIFORM_SIZE',
 			'WGSL_USAGE',
+			'WGSL_WELFORD',
+			'WGSL_WORKGROUPS',
 			'collectWGSLFragments',
+			'collectWGSLSections',
 			'computeWGSLGrid',
 			'computeWGSLOffset',
+			'createWGSLArgReduce',
+			'createWGSLBitonic',
+			'createWGSLBroadcast',
 			'createWGSLFragment',
 			'createWGSLProgram',
+			'createWGSLReduce',
+			'createWGSLScan',
 			'createWGSLSession',
 			'createWGSLStruct',
+			'createWGSLTranspose',
 			'isWGSLAccess',
 			'isWGSLError',
 			'isWGSLExtension',
 			'isWGSLGrid',
+			'isWGSLIdentifier',
 			'isWGSLScalar',
+			'narrowWGSLBFloat',
+			'narrowWGSLHalf',
+			'packWGSLBytes',
+			'renderWGSLFragment',
 			'renderWGSLProgram',
+			'unpackWGSLBytes',
+			'widenWGSLBFloat',
+			'widenWGSLHalf',
 		])
+	})
+
+	it('lists the 7 section roles in render order under a frozen WGSL_SECTION_ROLES', () => {
+		expect(entry.WGSL_SECTION_ROLES).toStrictEqual([
+			'enable',
+			'struct',
+			'dispatch',
+			'invocation',
+			'bindings',
+			'fragment',
+			'entry',
+		])
+		expect(Object.isFrozen(entry.WGSL_SECTION_ROLES)).toBe(true)
+	})
+
+	it('publishes frozen WGSL_TRACE_MODES and positive WGSL_TRACE_CAPACITY', () => {
+		expect(entry.WGSL_TRACE_MODES).toStrictEqual(['off', 'pass', 'statement'])
+		expect(Object.isFrozen(entry.WGSL_TRACE_MODES)).toBe(true)
+		expect(entry.WGSL_TRACE_CAPACITY).toBe(512)
+	})
+
+	it('publishes frozen WGSL_REDUCE_OPERATIONS and WGSL_BITONIC_ORDERS lists', () => {
+		expect(entry.WGSL_REDUCE_OPERATIONS).toStrictEqual(['sum', 'max', 'min', 'and', 'or'])
+		expect(Object.isFrozen(entry.WGSL_REDUCE_OPERATIONS)).toBe(true)
+		expect(entry.WGSL_BITONIC_ORDERS).toStrictEqual(['ascending', 'descending'])
+		expect(Object.isFrozen(entry.WGSL_BITONIC_ORDERS)).toBe(true)
+	})
+
+	it('freezes the 4 Tier 2 fragments with exact signatures and no foreign bindings', () => {
+		const fragments = [entry.WGSL_WELFORD, entry.WGSL_COMPENSATED, entry.WGSL_HASH, entry.WGSL_TILE]
+		expect(fragments.map((fragment) => fragment.name)).toStrictEqual([
+			'welford',
+			'compensated',
+			'hash',
+			'tile',
+		])
+		expect(
+			fragments.every(
+				(fragment) =>
+					Object.isFrozen(fragment) &&
+					Object.isFrozen(fragment.uses) &&
+					fragment.uses.length === 0 &&
+					!Object.hasOwn(fragment, 'variant') &&
+					!Object.hasOwn(fragment, 'workgroup'),
+			),
+		).toBe(true)
+		const signatures = [
+			[entry.WGSL_WELFORD, 'struct OnlineMoments {'],
+			[entry.WGSL_WELFORD, 'fn emptyOnlineMoments() -> OnlineMoments {'],
+			[
+				entry.WGSL_WELFORD,
+				'fn pushOnlineMoments(state: OnlineMoments, value: f32) -> OnlineMoments {',
+			],
+			[
+				entry.WGSL_WELFORD,
+				'fn mergeOnlineMoments(left: OnlineMoments, right: OnlineMoments) -> OnlineMoments {',
+			],
+			[entry.WGSL_COMPENSATED, 'struct CompensatedSum {'],
+			[entry.WGSL_COMPENSATED, 'fn emptyCompensatedSum() -> CompensatedSum {'],
+			[
+				entry.WGSL_COMPENSATED,
+				'fn pushCompensatedSum(state: CompensatedSum, value: f32) -> CompensatedSum {',
+			],
+			[
+				entry.WGSL_COMPENSATED,
+				'fn mergeCompensatedSum(left: CompensatedSum, right: CompensatedSum) -> CompensatedSum {',
+			],
+			[entry.WGSL_HASH, 'fn hashWord(value: u32) -> u32 {'],
+			[entry.WGSL_HASH, 'fn hashPair(left: u32, right: u32) -> u32 {'],
+			[entry.WGSL_TILE, 'fn computeTileIndex(row: u32, column: u32, side: u32) -> u32 {'],
+		] as const
+		expect(
+			signatures.filter(([fragment, signature]) => !fragment.source.includes(signature)),
+		).toStrictEqual([])
+		expect(
+			fragments.filter((fragment) =>
+				['@group', '@binding', 'shape.', 'scratch.'].some((term) => fragment.source.includes(term)),
+			),
+		).toStrictEqual([])
+	})
+
+	it('freezes the 6 added fragments and their uses, each with no used fragment', () => {
+		const fragments = [
+			entry.WGSL_BYTES,
+			entry.WGSL_BFLOAT,
+			entry.WGSL_FLOAT,
+			entry.WGSL_MATH,
+			entry.WGSL_JOIN,
+			entry.WGSL_ROW,
+		]
+		expect(fragments.map((fragment) => fragment.name)).toStrictEqual([
+			'bytes',
+			'bfloat',
+			'float',
+			'math',
+			'joinFlags',
+			'sumRows',
+		])
+		expect(
+			fragments.every((fragment) => Object.isFrozen(fragment) && Object.isFrozen(fragment.uses)),
+		).toBe(true)
+		expect(fragments.every((fragment) => fragment.uses.length === 0)).toBe(true)
+		expect(entry.WGSL_JOIN.variant?.extension).toBe('subgroups')
+		expect(Object.isFrozen(entry.WGSL_JOIN.variant)).toBe(true)
+		expect(
+			[entry.WGSL_BYTES, entry.WGSL_BFLOAT, entry.WGSL_FLOAT, entry.WGSL_MATH, entry.WGSL_ROW].map(
+				(fragment) => Object.hasOwn(fragment, 'variant'),
+			),
+		).toStrictEqual([false, false, false, false, false])
+	})
+
+	it('declares the workgroup each shared-memory fragment requires and none on the others', () => {
+		expect(entry.WGSL_SUM.workgroup).toBe(64)
+		expect(entry.WGSL_PEAK.workgroup).toBe(64)
+		expect(entry.WGSL_JOIN.workgroup).toBe(64)
+		expect(entry.WGSL_ROW.workgroup).toBe(256)
+		const unsized = [
+			entry.WGSL_PLACE,
+			entry.WGSL_HALF,
+			entry.WGSL_BYTES,
+			entry.WGSL_BFLOAT,
+			entry.WGSL_FLOAT,
+			entry.WGSL_MATH,
+		]
+		expect(unsized.map((fragment) => Object.hasOwn(fragment, 'workgroup'))).toStrictEqual([
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+		])
+	})
+
+	it('declares the signature each added fragment documents', () => {
+		const signatures = [
+			[entry.WGSL_BYTES, 'fn signByte(value: u32) -> i32 {'],
+			[entry.WGSL_BYTES, 'fn readWordByte(word: u32, lane: u32) -> u32 {'],
+			[entry.WGSL_BYTES, 'fn readWordHalf(word: u32, lane: u32) -> u32 {'],
+			[entry.WGSL_BYTES, 'fn unpackSignedBytes(word: u32) -> vec4i {'],
+			[entry.WGSL_BYTES, 'fn packSignedBytes(quad: vec4i) -> u32 {'],
+			[entry.WGSL_BFLOAT, 'fn widenBFloat(bits: u32) -> f32 {'],
+			[entry.WGSL_BFLOAT, 'fn narrowBFloat(value: f32) -> u32 {'],
+			[entry.WGSL_FLOAT, 'fn narrowHalf(value: f32) -> u32 {'],
+			[entry.WGSL_FLOAT, 'fn clampHalf(value: f32) -> f32 {'],
+			[entry.WGSL_FLOAT, 'fn isFiniteFloat(value: f32) -> bool {'],
+			[entry.WGSL_FLOAT, 'fn isNaNFloat(value: f32) -> bool {'],
+			[entry.WGSL_MATH, 'struct OnlineExp {'],
+			[entry.WGSL_MATH, 'fn computeLogOnePlus(value: f32) -> f32 {'],
+			[entry.WGSL_MATH, 'fn computeSigmoid(value: f32) -> f32 {'],
+			[entry.WGSL_MATH, 'fn computeSoftplus(value: f32) -> f32 {'],
+			[entry.WGSL_MATH, 'fn emptyOnlineExp() -> OnlineExp {'],
+			[entry.WGSL_MATH, 'fn pushOnlineExp(state: OnlineExp, value: f32) -> OnlineExp {'],
+			[entry.WGSL_MATH, 'fn mergeOnlineExp(left: OnlineExp, right: OnlineExp) -> OnlineExp {'],
+			[entry.WGSL_JOIN, 'var<workgroup> joinShared: array<u32, 64>;'],
+			[entry.WGSL_JOIN, 'fn joinAny(invocation: Invocation, value: bool) -> bool {'],
+			[entry.WGSL_JOIN, 'fn joinAll(invocation: Invocation, value: bool) -> bool {'],
+			[entry.WGSL_ROW, 'var<workgroup> rowShared: array<f32, 256>;'],
+			[entry.WGSL_ROW, 'fn sumRow(invocation: Invocation, value: f32) -> f32 {'],
+		] as const
+		expect(
+			signatures.filter(([fragment, signature]) => !fragment.source.includes(signature)),
+		).toStrictEqual([])
+		expect(entry.WGSL_JOIN.variant?.source).toContain('subgroupAny(value)')
+		expect(entry.WGSL_JOIN.variant?.source).toContain('subgroupAll(value)')
+	})
+
+	it('keeps every added fragment body free of bindings and of the uniform', () => {
+		const bodies = [
+			entry.WGSL_BYTES,
+			entry.WGSL_BFLOAT,
+			entry.WGSL_FLOAT,
+			entry.WGSL_MATH,
+			entry.WGSL_JOIN,
+			entry.WGSL_ROW,
+		].flatMap((fragment) => [fragment.source, fragment.variant?.source ?? ''])
+		expect(
+			bodies.filter((body) =>
+				['@group', '@binding', 'shape.', 'scratch.'].some((term) => body.includes(term)),
+			),
+		).toStrictEqual([])
 	})
 
 	// The bit values that follow are the W3C WebGPU specification's, written out by hand.
@@ -218,5 +434,41 @@ describe('src core entry', () => {
 		const session = entry.createWGSLSession(new WGSLCounter().device)
 		expect(session).toBeInstanceOf(entry.WGSLSession)
 		expect(session.status).toBe('open')
+	})
+
+	it('freezes the Tier 2 catalog constants and validates WGSL identifiers against keywords and reserved words', () => {
+		expect(Object.isFrozen(entry.WGSL_WORKGROUPS)).toBe(true)
+		expect(entry.WGSL_WORKGROUPS).toStrictEqual([64, 128, 256])
+		expect(Object.isFrozen(entry.WGSL_TILE_SIZES)).toBe(true)
+		expect(entry.WGSL_TILE_SIZES).toStrictEqual([16, 32])
+		expect(Object.isFrozen(entry.WGSL_ARG_REDUCE_OPERATIONS)).toBe(true)
+		expect(entry.WGSL_ARG_REDUCE_OPERATIONS).toStrictEqual(['max', 'min'])
+		expect(Object.isFrozen(entry.WGSL_REDUCE_IDENTITIES)).toBe(true)
+		expect(Object.isFrozen(entry.WGSL_REDUCE_IDENTITIES.sum)).toBe(true)
+		expect(entry.WGSL_REDUCE_IDENTITIES.sum.f32).toBe('0.0')
+		expect(Object.isFrozen(entry.WGSL_RESERVED_WORDS)).toBe(true)
+		expect(new Set(entry.WGSL_RESERVED_WORDS).size).toBe(entry.WGSL_RESERVED_WORDS.length)
+
+		expect(entry.isWGSLIdentifier('reduceSum')).toBe(true)
+		expect(entry.isWGSLIdentifier('custom_helper_2')).toBe(true)
+		for (const invalid of [
+			'',
+			'1abc',
+			'_under',
+			'a-b',
+			'struct',
+			'fn',
+			'f32',
+			'class',
+			'self',
+			'mut',
+			'static',
+			'type',
+			'enum',
+			42,
+			null,
+		]) {
+			expect(entry.isWGSLIdentifier(invalid)).toBe(false)
+		}
 	})
 })

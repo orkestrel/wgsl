@@ -1,9 +1,21 @@
 import type { WGSLScalar, WGSLSlot, WGSLVariant } from '@src/core'
 import {
+	createWGSLArgReduce,
+	createWGSLBitonic,
+	createWGSLBroadcast,
 	createWGSLFragment,
 	createWGSLProgram,
+	createWGSLReduce,
+	createWGSLScan,
 	createWGSLSession,
 	createWGSLStruct,
+	createWGSLTranspose,
+	WGSL_JOIN,
+	WGSL_PEAK,
+	WGSL_PLACE,
+	WGSL_ROW,
+	WGSL_SUM,
+	WGSL_TILE,
 	WGSL_UNIFORM_SIZE,
 	WGSL_USAGE,
 	WGSLSession,
@@ -197,6 +209,35 @@ describe('createWGSLFragment', () => {
 			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
 	})
+
+	it('keeps a declared workgroup beside its variant and leaves the key out when none is declared', () => {
+		const sized = createWGSLFragment({ name: 'pool', source: 'fn pool() {}', workgroup: 64 })
+		const variant: WGSLVariant = { extension: 'subgroups', source: 'fn pool() { }' }
+		const varied = createWGSLFragment({
+			name: 'pool',
+			source: 'fn pool() {}',
+			variant,
+			workgroup: 1,
+		})
+		expect(sized).toStrictEqual({ name: 'pool', source: 'fn pool() {}', uses: [], workgroup: 64 })
+		expect(Object.isFrozen(sized)).toBe(true)
+		expect(varied.workgroup).toBe(1)
+		expect(varied.variant).toStrictEqual(variant)
+		expect(Object.hasOwn(createWGSLFragment({ name: 'pool', source: '' }), 'workgroup')).toBe(false)
+	})
+
+	it.for([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53])(
+		'refuses a workgroup of %s with ARGUMENT naming the fragment and the count',
+		(workgroup) => {
+			expect(() => createWGSLFragment({ name: 'pool', source: 'fn pool() {}', workgroup })).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { name: 'pool', workgroup },
+				}),
+			)
+		},
+	)
 })
 
 describe('createWGSLSession', () => {
@@ -313,6 +354,77 @@ describe('createWGSLProgram', () => {
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
 	})
 
+	it.for([
+		{ label: 'WGSL_SUM in [64, 1, 1]', size: [64, 1, 1], uses: [WGSL_SUM] },
+		{ label: 'WGSL_SUM and WGSL_JOIN in [8, 8, 1]', size: [8, 8, 1], uses: [WGSL_SUM, WGSL_JOIN] },
+		{ label: 'WGSL_ROW in [16, 4, 4]', size: [16, 4, 4], uses: [WGSL_ROW] },
+		{ label: 'WGSL_PLACE in [3, 1, 1]', size: [3, 1, 1], uses: [WGSL_PLACE] },
+	] as const)('links $label, whose entry size holds each fragment workgroup', ({ size, uses }) => {
+		const program = createWGSLProgram({
+			name: 'fit',
+			entry: { name: 'main', size, source: '' },
+			slots: SLOTS,
+			uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+			uses,
+		})
+		expect(program.fragments).toStrictEqual(uses)
+	})
+
+	it.for([
+		{ size: [32, 1, 1], uses: [WGSL_SUM], fragment: 'sumPartials', expected: 64, actual: 32 },
+		{ size: [64, 2, 1], uses: [WGSL_PEAK], fragment: 'peakPartials', expected: 64, actual: 128 },
+		{ size: [64, 1, 1], uses: [WGSL_ROW], fragment: 'sumRows', expected: 256, actual: 64 },
+		{
+			size: [256, 1, 1],
+			uses: [WGSL_ROW, WGSL_JOIN],
+			fragment: 'joinFlags',
+			expected: 64,
+			actual: 256,
+		},
+	] as const)(
+		'refuses $fragment in an entry of $actual invocations with VALIDATION',
+		({ size, uses, fragment, expected, actual }) => {
+			expect(() =>
+				createWGSLProgram({
+					name: 'unfit',
+					entry: { name: 'main', size, source: '' },
+					slots: SLOTS,
+					uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+					uses,
+				}),
+			).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'VALIDATION',
+					message: expect.stringContaining(`${expected} invocations`),
+					context: { name: 'unfit', fragment, expected, actual },
+				}),
+			)
+		},
+	)
+
+	it('refuses a sized fragment reached only through another fragment with VALIDATION naming it', () => {
+		const outer = createWGSLFragment({
+			name: 'outer',
+			source: 'fn outer(invocation: Invocation) -> f32 { return sumRow(invocation, 1.0); }',
+			uses: [WGSL_ROW],
+		})
+		expect(() =>
+			createWGSLProgram({
+				name: 'nested',
+				entry: ENTRY,
+				slots: SLOTS,
+				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+				uses: [outer],
+			}),
+		).toThrow(
+			expect.objectContaining({
+				code: 'VALIDATION',
+				context: { name: 'nested', fragment: 'sumRows', expected: 256, actual: 64 },
+			}),
+		)
+	})
+
 	it('refuses a slot access outside the access modes with ARGUMENT naming the slot', () => {
 		const slot: WGSLSlot = { access: 'read', element: 'f32' }
 		Object.defineProperty(slot, 'access', { value: 'write' })
@@ -329,5 +441,151 @@ describe('createWGSLProgram', () => {
 				context: { name: 'clear', slots: ['destination'] },
 			}),
 		)
+	})
+})
+
+describe('Tier 2 compute canon factories', () => {
+	it('builds frozen reduce fragments and attaches a subgroups variant only when reordered is true', () => {
+		const exact = createWGSLReduce({ workgroup: 64, operation: 'sum', element: 'f32' })
+		expect(exact.name).toBe('reduceSumF3264')
+		expect(exact.workgroup).toBe(64)
+		expect(Object.isFrozen(exact)).toBe(true)
+		expect(Object.hasOwn(exact, 'variant')).toBe(false)
+		expect(exact.source).toContain('var<workgroup> reduceSumF3264Shared: array<f32, 64>;')
+		expect(exact.source).toContain('fn reduceSumF3264(invocation: Invocation, value: f32) -> f32 {')
+
+		const reordered = createWGSLReduce({
+			name: 'sumFast',
+			workgroup: 256,
+			operation: 'and',
+			element: 'u32',
+			reordered: true,
+		})
+		expect(reordered.name).toBe('sumFast')
+		expect(reordered.workgroup).toBe(256)
+		expect(reordered.variant?.extension).toBe('subgroups')
+		expect(reordered.variant?.source).toContain('subgroupAnd(value)')
+		expect(reordered.source).toContain('var<workgroup> sumFastShared: array<u32, 256>;')
+	})
+
+	it('builds frozen arg-reduce, scan, broadcast, bitonic, and tile-linking transpose fragments', () => {
+		const arg = createWGSLArgReduce({ workgroup: 128, operation: 'max', element: 'f32' })
+		expect(arg.name).toBe('argReduceMaxF32128')
+		expect(arg.workgroup).toBe(128)
+		expect(arg.source).toContain('struct ArgReduceMaxF32128Entry {')
+		expect(arg.source).toContain(
+			'fn argReduceMaxF32128(invocation: Invocation, value: f32, index: u32) -> u32 {',
+		)
+
+		const inclusive = createWGSLScan({ workgroup: 64, element: 'i32' })
+		const exclusive = createWGSLScan({ workgroup: 256, element: 'u32', exclusive: true })
+		expect(inclusive.name).toBe('scanInclusiveI3264')
+		expect(exclusive.name).toBe('scanExclusiveU32256')
+		expect(exclusive.workgroup).toBe(256)
+
+		const broadcast = createWGSLBroadcast({ workgroup: 128, element: 'u32' })
+		expect(broadcast.name).toBe('broadcastU32128')
+		expect(broadcast.source).toContain('workgroupUniformLoad(&broadcastU32128Shared[0u])')
+
+		const ascending = createWGSLBitonic({ workgroup: 64, order: 'ascending', element: 'f32' })
+		const descending = createWGSLBitonic({ workgroup: 256, order: 'descending', element: 'i32' })
+		expect(ascending.name).toBe('bitonicAscendingF3264')
+		expect(descending.name).toBe('bitonicDescendingI32256')
+
+		const t16 = createWGSLTranspose({ tile: 16, element: 'f32' })
+		const t32 = createWGSLTranspose({ tile: 32, element: 'u32' })
+		expect([t16.name, t16.workgroup, t16.uses]).toStrictEqual(['transposeF3216', 256, [WGSL_TILE]])
+		expect([t32.name, t32.workgroup, t32.uses]).toStrictEqual(['transposeU3232', 256, [WGSL_TILE]])
+		expect(t32.source).toContain('vec4<u32>')
+	})
+
+	it('links generated fragments cleanly and refuses mismatched entry workgroup sizes with VALIDATION', () => {
+		const reduce = createWGSLReduce({ workgroup: 128, operation: 'max', element: 'i32' })
+		const program = createWGSLProgram({
+			name: 'fitReduce',
+			entry: { name: 'main', size: [128, 1, 1], source: '' },
+			slots: SLOTS,
+			uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+			uses: [reduce],
+		})
+		expect(program.fragments).toStrictEqual([reduce])
+		expect(() =>
+			createWGSLProgram({
+				name: 'mismatch',
+				entry: { name: 'main', size: [64, 1, 1], source: '' },
+				slots: SLOTS,
+				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { rows: 'u32' }) },
+				uses: [reduce],
+			}),
+		).toThrow(
+			expect.objectContaining({
+				code: 'VALIDATION',
+				context: {
+					name: 'mismatch',
+					fragment: 'reduceMaxI32128',
+					expected: 128,
+					actual: 64,
+				},
+			}),
+		)
+	})
+
+	it('refuses invalid factory options, f32 bitwise reductions, and invalid WGSL identifiers with ARGUMENT', () => {
+		expect(() => createWGSLReduce({ workgroup: 64, operation: 'and', element: 'f32' })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => createWGSLReduce({ workgroup: 64, operation: 'or', element: 'f32' })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		for (const badName of [
+			'',
+			'1bad',
+			'bad name',
+			'fn',
+			'let',
+			'class',
+			'self',
+			'mut',
+			'static',
+			'type',
+			'enum',
+			'a;b',
+		]) {
+			expect(() =>
+				createWGSLReduce({ name: badName, workgroup: 64, operation: 'sum', element: 'f32' }),
+			).toThrow(expect.objectContaining({ code: 'ARGUMENT', context: { name: badName } }))
+			expect(() =>
+				createWGSLArgReduce({ name: badName, workgroup: 64, operation: 'max', element: 'f32' }),
+			).toThrow(expect.objectContaining({ code: 'ARGUMENT', context: { name: badName } }))
+			expect(() => createWGSLScan({ name: badName, workgroup: 64, element: 'u32' })).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { name: badName } }),
+			)
+			expect(() => createWGSLBroadcast({ name: badName, workgroup: 64, element: 'u32' })).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { name: badName } }),
+			)
+			expect(() =>
+				createWGSLBitonic({ name: badName, workgroup: 64, order: 'ascending', element: 'u32' }),
+			).toThrow(expect.objectContaining({ code: 'ARGUMENT', context: { name: badName } }))
+			expect(() => createWGSLTranspose({ name: badName, tile: 16, element: 'f32' })).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { name: badName } }),
+			)
+		}
+		expect(createWGSLScan({ workgroup: 64, element: 'u32' }).source).not.toContain('let step =')
+		expect(() =>
+			Reflect.apply(createWGSLScan, undefined, [{ workgroup: 32, element: 'f32' }]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(createWGSLTranspose, undefined, [{ tile: 8, element: 'f32' }]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(createWGSLArgReduce, undefined, [
+				{ workgroup: 64, operation: 'sum', element: 'f32' },
+			]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(createWGSLBitonic, undefined, [
+				{ workgroup: 64, order: 'random', element: 'u32' },
+			]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
 	})
 })
