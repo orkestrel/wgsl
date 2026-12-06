@@ -3,6 +3,7 @@ import type {
 	WGSL_ARG_REDUCE_OPERATIONS,
 	WGSL_ERROR_CODES,
 	WGSL_EXTENSIONS,
+	WGSL_HISTOGRAM_SIZES,
 	WGSL_LANGUAGES,
 	WGSL_MONOIDS,
 	WGSL_OVERRIDE_SCALARS,
@@ -887,7 +888,9 @@ export interface WGSLBatchInterface {
 	 *
 	 * @remarks
 	 * Flushes earlier recorded commands before invoking `GPUQueue.writeBuffer` so subsequent
-	 * dispatches and copies observe the uploaded bytes in recording order. Callers that need a
+	 * dispatches and copies observe the uploaded bytes in recording order. Issuing a `batch.write`
+	 * call at segment start before dispatches, copies, or clears avoids flushing an empty command
+	 * encoder. Callers that need a
 	 * subrange slice their typed array with `subarray` or construct a `Uint8Array`/`DataView` view
 	 * over the `ArrayBuffer` without copying. The destination buffer needs `WGSL_USAGE.destination`,
 	 * `destination.offset` defaults to `0` and must be a non-negative safe multiple of 4, and
@@ -1216,7 +1219,7 @@ export type WGSLReduceOperation = (typeof WGSL_REDUCE_OPERATIONS)[number]
 export type WGSLReduceElement = (typeof WGSL_REDUCE_ELEMENTS)[number]
 
 /**
- * Holds a partition width a reduction or monoid-reduction fragment supports.
+ * Holds a partition width supported by `createWGSLReduce`, `createWGSLMonoidReduce`, `createWGSLSort`, and `createWGSLPairSort`.
  *
  * @example
  * ```ts
@@ -1348,16 +1351,21 @@ export type WGSLSortOrder = (typeof WGSL_SORT_ORDERS)[number]
 /**
  * Carries the input `createWGSLSort` builds a workgroup sort fragment from.
  *
+ * @remarks
+ * `width` defaults to `workgroup` and must not exceed `workgroup`.
+ *
  * @example
  * ```ts
  * const input: WGSLSortInput = { workgroup: 128, order: 'ascending', element: 'u32' }
  * ```
  */
 export interface WGSLSortInput {
-	/** Names the fragment. Default: a name built from `order`, `element`, and `workgroup`. */
+	/** Names the fragment. Default: a name built from `order`, `element`, `workgroup`, and `width`. */
 	readonly name?: string
-	/** Holds the workgroup invocation count, which is also the sorted length. */
+	/** Holds the workgroup invocation count the sort needs. */
 	readonly workgroup: WGSLWorkgroup
+	/** Holds the partition width sorted independently inside each workgroup. Default: `workgroup`. */
+	readonly width?: WGSLReduceWidth
 	/** Names the sort direction. */
 	readonly order: WGSLSortOrder
 	/** Names the element type sorted. */
@@ -1368,7 +1376,8 @@ export interface WGSLSortInput {
  * Carries the input `createWGSLPairSort` builds a workgroup key-index pair sort fragment from.
  *
  * @remarks
- * Equal keys resolve ties by ascending `u32` index.
+ * Equal keys resolve ties by ascending `u32` index. `width` defaults to `workgroup` and must not
+ * exceed `workgroup`.
  *
  * @example
  * ```ts
@@ -1376,10 +1385,12 @@ export interface WGSLSortInput {
  * ```
  */
 export interface WGSLPairSortInput {
-	/** Names the fragment. Default: a name built from `order`, `element`, and `workgroup`. */
+	/** Names the fragment. Default: a name built from `order`, `element`, `workgroup`, and `width`. */
 	readonly name?: string
-	/** Holds the workgroup invocation count, which is also the sorted length. */
+	/** Holds the workgroup invocation count the sort needs. */
 	readonly workgroup: WGSLWorkgroup
+	/** Holds the partition width sorted independently inside each workgroup. Default: `workgroup`. */
+	readonly width?: WGSLReduceWidth
 	/** Names the sort direction for keys. */
 	readonly order: WGSLSortOrder
 	/** Names the key element type sorted beside each `u32` index. */
@@ -1436,4 +1447,198 @@ export interface WGSLTransposeInput {
 	readonly tile: WGSLTileSize
 	/** Names the element type transposed. */
 	readonly element: WGSLScalar
+}
+
+/**
+ * Holds a bin count supported by `createWGSLHistogram`.
+ *
+ * @example
+ * ```ts
+ * const bins: WGSLHistogramSize = 64
+ * ```
+ */
+export type WGSLHistogramSize = (typeof WGSL_HISTOGRAM_SIZES)[number]
+
+/**
+ * Carries the input `createWGSLCompact` builds a workgroup stream-compaction fragment from.
+ *
+ * @remarks
+ * The emitted function returns each lane's `0`-based exclusive `offset` count of preceding kept
+ * lanes and the workgroup-wide `total` count of kept lanes. Every lane receives the same `total`
+ * value (the `sgCount` value when `num_subgroups == 1` on the 1D ballot path, or a
+ * `workgroupUniformLoad` read otherwise). Because WGSL static uniformity analysis taints a
+ * returned `struct` carrying a per-lane `offset` field, callers branching before a barrier must
+ * reload the `total` count through a `workgroupUniformLoad` call, or pair with the `WGSL_JOIN`
+ * fragment or the `createWGSLBroadcast` factory.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLCompactInput = { workgroup: 256 }
+ * ```
+ */
+export interface WGSLCompactInput {
+	/** Names the fragment. Default: a name built from `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the compaction needs. */
+	readonly workgroup: WGSLWorkgroup
+}
+
+/**
+ * Carries the input `createWGSLPartition` builds a workgroup stable-partition fragment from.
+ *
+ * @remarks
+ * The emitted function returns each lane's stable output `offset` index and the workgroup-wide
+ * `pivot` count separating kept lanes (`0 .. pivot - 1`) from unkept lanes
+ * (`pivot .. workgroup - 1`). Every lane receives the same `pivot` value (the `sgCount` value when
+ * `num_subgroups == 1` on the 1D ballot path, or a `workgroupUniformLoad` read otherwise). Because
+ * WGSL static uniformity analysis taints a returned `struct` carrying a per-lane `offset` field,
+ * callers branching before a barrier must reload the `pivot` count through a
+ * `workgroupUniformLoad` call, or pair with the `WGSL_JOIN` fragment or the `createWGSLBroadcast`
+ * factory.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLPartitionInput = { workgroup: 256 }
+ * ```
+ */
+export interface WGSLPartitionInput {
+	/** Names the fragment. Default: a name built from `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the partition needs. */
+	readonly workgroup: WGSLWorkgroup
+}
+
+/**
+ * Carries the input `createWGSLHistogram` builds a workgroup histogram fragment from.
+ *
+ * @remarks
+ * Supports bin counts independent of `workgroup`, including `bins` greater than `workgroup`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLHistogramInput = { workgroup: 64, bins: 256 }
+ * ```
+ */
+export interface WGSLHistogramInput {
+	/** Names the fragment. Default: a name built from `bins` and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the histogram needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Holds the number of histogram bins allocated in workgroup memory. */
+	readonly bins: WGSLHistogramSize
+}
+
+/**
+ * Carries the input `createWGSLSegmentedScan` builds a workgroup segmented-scan fragment from.
+ *
+ * @remarks
+ * `'and'`, `'or'`, and `'xor'` take `'u32'` or `'i32'` only; `createWGSLSegmentedScan` refuses
+ * `'f32'` with them under code `ARGUMENT`. Lane `0` always starts a segment; when `exclusive` is
+ * `true`, each segment head receives the operation's identity from `WGSL_REDUCE_IDENTITIES`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLSegmentedScanInput = { workgroup: 256, element: 'f32', exclusive: true }
+ * ```
+ */
+export interface WGSLSegmentedScanInput {
+	/** Names the fragment. Default: a name built from `exclusive`, `operation`, `element`, and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the scan needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Names the combining operation. Default: `'sum'`. */
+	readonly operation?: WGSLReduceOperation
+	/** Names the element type scanned. */
+	readonly element: WGSLScalar
+	/** Omits each lane's own input from its segment scan result when `true`; includes it when `false`. Default: `false`. */
+	readonly exclusive?: boolean
+	/** Permits subgroup reordering on floating-point scans when `true`; keeps deterministic tree order when `false`. Default: `false`. */
+	readonly reordered?: boolean
+}
+
+/**
+ * Carries the input `createWGSLSegmentedReduce` builds a workgroup segmented-reduction fragment from.
+ *
+ * @remarks
+ * `'and'`, `'or'`, and `'xor'` take `'u32'` or `'i32'` only; `createWGSLSegmentedReduce` refuses
+ * floating-point elements with them under code `ARGUMENT`. The emitted function delivers each
+ * segment's total with `valid: true` at its head lane (`local == 0` or `head == true`) and
+ * `valid: false` elsewhere.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLSegmentedReduceInput = { workgroup: 256, operation: 'sum', element: 'f32' }
+ * ```
+ */
+export interface WGSLSegmentedReduceInput {
+	/** Names the fragment. Default: a name built from `operation`, `element`, and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the reduction needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Names the combining operation. */
+	readonly operation: WGSLReduceOperation
+	/** Names the element type reduced. */
+	readonly element: WGSLReduceElement
+	/** Permits subgroup reordering on floating-point reductions when `true`; keeps deterministic tree order when `false`. Default: `false`. */
+	readonly reordered?: boolean
+}
+
+/**
+ * Carries the input `createWGSLRadixRank` builds a workgroup 4-bit radix-rank fragment from.
+ *
+ * @remarks
+ * The emitted function masks each lane's `digit` to `0..15` and returns its stable sorted `offset`
+ * across the workgroup, its `0`-based `rank` within that digit, and the workgroup's total count in
+ * `count` for digit `local & 15`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLRadixRankInput = { workgroup: 256 }
+ * ```
+ */
+export interface WGSLRadixRankInput {
+	/** Names the fragment. Default: a name built from `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the radix rank needs. */
+	readonly workgroup: WGSLWorkgroup
+}
+
+/**
+ * Carries the input `createWGSLPermute` builds a workgroup lane-gather fragment from.
+ *
+ * @remarks
+ * Each lane gathers the value contributed by lane `min(index, workgroup - 1)`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLPermuteInput = { workgroup: 128, element: 'f32' }
+ * ```
+ */
+export interface WGSLPermuteInput {
+	/** Names the fragment. Default: a name built from `element` and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the permute needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Names the element type gathered across lanes. */
+	readonly element: WGSLReduceElement
+}
+
+/**
+ * Holds a pair of `f32` numbers whose sum `head + tail` represents an extended-precision value.
+ *
+ * @remarks
+ * Mirrors `struct FloatPair { head: f32, tail: f32 }` in `WGSL_EFT` for `WGSL_DOUBLE`,
+ * `encodeWGSLDouble`, and `decodeWGSLDouble`. `head` holds the leading `f32` component and `tail`
+ * holds the residual `f32` component.
+ *
+ * @example
+ * ```ts
+ * const pair: WGSLFloatPair = { head: 1, tail: 0 }
+ * ```
+ */
+export interface WGSLFloatPair {
+	/** Holds the leading `f32` component. */
+	readonly head: number
+	/** Holds the residual `f32` component. */
+	readonly tail: number
 }

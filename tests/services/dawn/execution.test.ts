@@ -1,46 +1,84 @@
 import type * as WGSLCore from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
+	computeWGSLErf,
+	computeWGSLErfc,
+	computeWGSLInverseErf,
+	computeWGSLLogGamma,
 	computeWGSLPhilox,
 	createWGSLArgReduce,
 	createWGSLBroadcast,
+	createWGSLCompact,
+	createWGSLHistogram,
 	createWGSLMonoidReduce,
 	createWGSLPairSort,
+	createWGSLPartition,
+	createWGSLPermute,
 	createWGSLProgram,
+	createWGSLRadixRank,
 	createWGSLReduce,
 	createWGSLScan,
+	createWGSLSegmentedReduce,
+	createWGSLSegmentedScan,
 	createWGSLSort,
 	createWGSLStruct,
 	createWGSLTranspose,
+	decodeWGSLDouble,
 	decodeWGSLFloatOrder,
+	decodeWGSLMorton2,
+	decodeWGSLMorton3,
+	divideWGSLComplex,
+	encodeWGSLDouble,
 	encodeWGSLFloatOrder,
+	encodeWGSLMorton2,
+	encodeWGSLMorton3,
+	invertWGSLMatrix3,
+	isWGSLFloatPair,
+	multiplyWGSLQuaternion,
 	narrowWGSLBFloat,
+	narrowWGSLE4M3,
+	narrowWGSLE5M2,
 	narrowWGSLHalf,
 	packWGSLBytes,
 	renderWGSLFragment,
 	renderWGSLProgram,
+	rotateWGSLVector,
+	sampleWGSLHalton,
+	sampleWGSLPlastic2,
+	sampleWGSLSobol2,
 	unpackWGSLBytes,
 	WGSL_ARG_REDUCE_OPERATIONS,
 	WGSL_BFLOAT,
 	WGSL_BYTES,
 	WGSL_COMPENSATED,
+	WGSL_COMPLEX,
+	WGSL_DOUBLE,
+	WGSL_DUAL,
 	WGSL_EFT,
 	WGSL_FLOAT,
+	WGSL_FP8,
 	WGSL_HASH,
 	WGSL_JOIN,
 	WGSL_MATH,
+	WGSL_MATRIX,
 	WGSL_MONOIDS,
+	WGSL_MORTON,
 	WGSL_ORDER,
+	WGSL_QUASI,
+	WGSL_QUATERNION,
 	WGSL_RANDOM,
 	WGSL_REDUCE_OPERATIONS,
 	WGSL_SCALARS,
 	WGSL_SORT_ORDERS,
+	WGSL_SPECIAL,
 	WGSL_TILE,
 	WGSL_TILE_SIZES,
 	WGSL_USAGE,
 	WGSL_WELFORD,
 	WGSL_WORKGROUPS,
 	widenWGSLBFloat,
+	widenWGSLE4M3,
+	widenWGSLE5M2,
 } from '@src/core'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -100,6 +138,7 @@ import {
 	evaluateDawnProgram,
 	executeDawnPlan,
 	installDawnScenarios,
+	readDawnScope,
 } from '../../setupServices.js'
 
 const DAWN_SUITE = new DawnSuite()
@@ -112,6 +151,291 @@ const DAWN_CREATIONS: readonly string[] = Object.freeze([
 ])
 // The queue calls whose order shows where a write made while a batch is open lands among its submissions.
 const DAWN_QUEUE_ORDER: readonly string[] = Object.freeze(['queue.writeBuffer', 'queue.submit'])
+const DOUBLE_FLOAT_ULP_BAR = 2 * 2 ** -48
+
+// Measures IEEE-754 f32 ULP distance between a GPU u32 bit pattern and a Float64 reference.
+function measureFloatUlp(gotBits: number, expected: number): number {
+	const rounded = Math.fround(expected)
+	const expectedBits = requireValue(computeWGSLWords([rounded])[0])
+	if (Number.isNaN(expected)) {
+		return (gotBits & 0x7fff_ffff) > 0x7f80_0000 ? 0 : Number.POSITIVE_INFINITY
+	}
+	if ((gotBits & 0x7fff_ffff) > 0x7f80_0000) return Number.POSITIVE_INFINITY
+	if (!Number.isFinite(rounded)) {
+		return gotBits === expectedBits ? 0 : Number.POSITIVE_INFINITY
+	}
+	if ((gotBits & 0x7fff_ffff) === 0 && (expectedBits & 0x7fff_ffff) === 0) return 0
+	const gotOrd = (gotBits & 0x8000_0000) !== 0 ? -(gotBits & 0x7fff_ffff) : gotBits
+	const expOrd = (expectedBits & 0x8000_0000) !== 0 ? -(expectedBits & 0x7fff_ffff) : expectedBits
+	return Math.abs(gotOrd - expOrd)
+}
+
+function computeSinPiReference(value: number): number {
+	if (!Number.isFinite(value)) return Number.NaN
+	if (value === 0) return value
+	const sign = value < 0 ? -1 : 1
+	const ax = Math.abs(value)
+	const mod = ax - 2 * Math.floor(ax * 0.5)
+	if (mod === 0 || mod === 1) return sign < 0 ? -0 : 0
+	if (mod === 0.5) return sign
+	if (mod === 1.5) return -sign
+	if (mod < 0.5) return sign * Math.sin(Math.PI * mod)
+	if (mod < 1) return sign * Math.sin(Math.PI * (1 - mod))
+	if (mod < 1.5) return -sign * Math.sin(Math.PI * (mod - 1))
+	return -sign * Math.sin(Math.PI * (2 - mod))
+}
+
+function computeCosPiReference(value: number): number {
+	if (!Number.isFinite(value)) return Number.NaN
+	const ax = Math.abs(value)
+	const mod = ax - 2 * Math.floor(ax * 0.5)
+	if (mod === 0) return 1
+	if (mod === 1) return -1
+	if (mod === 0.5 || mod === 1.5) return 0
+	if (mod < 0.5) return Math.cos(Math.PI * mod)
+	if (mod < 1) return -Math.sin(Math.PI * (mod - 0.5))
+	if (mod < 1.5) return -Math.cos(Math.PI * (mod - 1))
+	return Math.sin(Math.PI * (mod - 1.5))
+}
+
+function computeGammaReference(value: number): number {
+	if (Number.isNaN(value)) return Number.NaN
+	if (value === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY
+	if (value === Number.NEGATIVE_INFINITY) return Number.NaN
+	if (value === 0) return Object.is(value, -0) ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY
+	if (value < 0 && Math.floor(value) === value) return Number.NaN
+	if (value > 0) {
+		return value > 171.6 ? Number.POSITIVE_INFINITY : Math.exp(computeWGSLLogGamma(value))
+	}
+	const sp = computeSinPiReference(value)
+	if (value < -170) return sp < 0 ? -0 : 0
+	return Math.PI / (sp * Math.exp(computeWGSLLogGamma(1 - value)))
+}
+
+function computeStirlingResidual(value: number): number {
+	const inv = 1 / value
+	const inv2 = inv * inv
+	return inv * (1 / 12 + inv2 * (-1 / 360 + inv2 * (1 / 1260 - inv2 / 1680)))
+}
+
+function computeLogBetaReference(left: number, right: number): number {
+	if (Number.isNaN(left) || Number.isNaN(right)) return Number.NaN
+	if (left <= 0 || right <= 0) return Number.NaN
+	if (!Number.isFinite(left) || !Number.isFinite(right)) return Number.NEGATIVE_INFINITY
+	const p = Math.min(left, right)
+	const q = Math.max(left, right)
+	if (p < 1e-15) return Math.log1p(p / q) - Math.log(p)
+	if (q >= 1e6) {
+		const ratio = p / q
+		const log1pRatio = Math.log1p(ratio)
+		if (p >= 14) {
+			const corr =
+				computeStirlingResidual(p) + computeStirlingResidual(q) - computeStirlingResidual(p + q)
+			return (
+				0.5 * Math.log(2 * Math.PI) -
+				0.5 * Math.log(q) +
+				(p - 0.5) * (Math.log(ratio) - log1pRatio) -
+				q * log1pRatio +
+				corr
+			)
+		}
+		const ratioDiff =
+			ratio < 1e-4
+				? q * ratio * ratio * (0.5 - ratio * (1 / 3 - ratio * (0.25 - ratio * 0.2)))
+				: p - q * log1pRatio
+		const corr = computeStirlingResidual(q) - computeStirlingResidual(q + p)
+		return computeWGSLLogGamma(p) - p * Math.log(q) + ratioDiff - (p - 0.5) * log1pRatio + corr
+	}
+	return computeWGSLLogGamma(p) + computeWGSLLogGamma(q) - computeWGSLLogGamma(p + q)
+}
+
+function computeComplexSqrtReference(re: number, im: number): readonly [number, number] {
+	const mag = Math.hypot(re, im)
+	if (re >= 0) {
+		const realPart = Math.sqrt(0.5 * (mag + re))
+		return [realPart, im === 0 ? 0 : im / (2 * realPart)]
+	}
+	const imagAbs = Math.sqrt(0.5 * (mag - re))
+	const imagPart = im < 0 || Object.is(im, -0) ? -imagAbs : imagAbs
+	return [Math.abs(im) / (2 * imagAbs), imagPart]
+}
+
+function computeComplexLogReference(re: number, im: number): readonly [number, number] {
+	return [Math.log(Math.hypot(re, im)), Math.atan2(im, re)]
+}
+
+function computeSincReference(value: number): number {
+	if (Number.isNaN(value)) return Number.NaN
+	if (!Number.isFinite(value)) return 0
+	if (value === 0) return 1
+	return Math.sin(value) / value
+}
+
+function computeBesselSeries(ax: number): number {
+	const u = 0.25 * ax * ax
+	const [sum] = Array.from({ length: 80 }, (_, index) => index + 1).reduce<
+		readonly [acc: number, term: number]
+	>(
+		([acc, term], k) => {
+			const next = (term * u) / (k * k)
+			return [acc + next, next]
+		},
+		[1, 1],
+	)
+	return sum
+}
+
+function computeScaledBesselReference(value: number): number {
+	if (Number.isNaN(value)) return Number.NaN
+	if (!Number.isFinite(value)) return 0
+	if (value === 0) return 1
+	const ax = Math.abs(value)
+	if (ax <= 25) return Math.exp(-ax) * computeBesselSeries(ax)
+	const inv8x = 1 / (8 * ax)
+	const [sum] = Array.from({ length: 40 }, (_, index) => index + 1).reduce<
+		readonly [acc: number, term: number, stopped: boolean]
+	>(
+		([acc, term, stopped], k) => {
+			if (stopped) return [acc, term, true]
+			const next = (term * (2 * k - 1) * (2 * k - 1) * inv8x) / k
+			if (next > term) return [acc, term, true]
+			return [acc + next, next, false]
+		},
+		[1, 1, false],
+	)
+	return sum / Math.sqrt(2 * Math.PI * ax)
+}
+
+function computeBesselReference(value: number): number {
+	if (Number.isNaN(value)) return Number.NaN
+	if (!Number.isFinite(value)) return Number.POSITIVE_INFINITY
+	if (value === 0) return 1
+	const ax = Math.abs(value)
+	if (ax > 92) return Number.POSITIVE_INFINITY
+	if (ax <= 25) return computeBesselSeries(ax)
+	return computeScaledBesselReference(ax) * Math.exp(ax)
+}
+
+function computeSegmentedScanReference(
+	values: readonly number[],
+	heads: readonly boolean[],
+	combine: (left: number, right: number) => number,
+	identity: number,
+	exclusive: boolean,
+): readonly number[] {
+	const inclusive = values.reduce<readonly number[]>((acc, value, index) => {
+		const isHead = index === 0 || requireValue(heads[index])
+		return [...acc, isHead ? value : combine(requireValue(acc[index - 1]), value)]
+	}, [])
+	if (!exclusive) return inclusive
+	return values.map((_, index) => {
+		const isHead = index === 0 || requireValue(heads[index])
+		return isHead ? identity : requireValue(inclusive[index - 1])
+	})
+}
+
+function computeSegmentedReduceReference<T>(
+	values: readonly T[],
+	heads: readonly boolean[],
+	combine: (left: T, right: T) => T,
+): ReadonlyArray<{ readonly value: T; readonly valid: boolean }> {
+	const count = values.length
+	return values.map((value, index) => {
+		const isHead = index === 0 || requireValue(heads[index])
+		if (!isHead) return { value, valid: false }
+		const nextHead = heads.findIndex((flag, pos) => pos > index && flag)
+		const end = nextHead === -1 ? count : nextHead
+		const total = values.slice(index + 1, end).reduce((acc, item) => combine(acc, item), value)
+		return { value: total, valid: true }
+	})
+}
+
+function computeRadixRankReference(
+	digits: readonly number[],
+): ReadonlyArray<{ readonly offset: number; readonly rank: number; readonly count: number }> {
+	const masked = digits.map((digit) => digit & 15)
+	const counts = Array.from({ length: 16 }, (_, bin) => masked.filter((d) => d === bin).length)
+	const bases = counts.reduce<readonly number[]>(
+		(acc, _, bin) => [
+			...acc,
+			bin === 0 ? 0 : requireValue(acc[bin - 1]) + requireValue(counts[bin - 1]),
+		],
+		[],
+	)
+	return masked.map((digit, lane) => {
+		const rank = masked.slice(0, lane).filter((other) => other === digit).length
+		return {
+			offset: requireValue(bases[digit]) + rank,
+			rank,
+			count: requireValue(counts[lane & 15]),
+		}
+	})
+}
+
+function measureMaxFloatUlp(words: readonly number[], refs: readonly number[]): number {
+	return Math.max(...words.map((word, index) => measureFloatUlp(word, requireValue(refs[index]))))
+}
+
+function measureMaxAbsError(actual: readonly number[], expected: readonly number[]): number {
+	return Math.max(...expected.map((value, index) => Math.abs(requireValue(actual[index]) - value)))
+}
+
+function sortPartitionedFloatsReference(
+	words: readonly number[],
+	width: number,
+	order: 'ascending' | 'descending',
+): readonly number[] {
+	const partitions = words.length / width
+	return Array.from({ length: partitions }, (_, part) => {
+		const slice = words.slice(part * width, (part + 1) * width)
+		return [...slice]
+			.toSorted((left, right) => {
+				const leftIsNaN = (left & 0x7fff_ffff) > 0x7f80_0000
+				const rightIsNaN = (right & 0x7fff_ffff) > 0x7f80_0000
+				if (leftIsNaN && rightIsNaN) return 0
+				if (leftIsNaN) return 1
+				if (rightIsNaN) return -1
+				const leftKey = ((left & 0x8000_0000) !== 0 ? left ^ 0xffff_ffff : left ^ 0x8000_0000) >>> 0
+				const rightKey =
+					((right & 0x8000_0000) !== 0 ? right ^ 0xffff_ffff : right ^ 0x8000_0000) >>> 0
+				return order === 'ascending' ? leftKey - rightKey : rightKey - leftKey
+			})
+			.map((word) => ((word & 0x7fff_ffff) > 0x7f80_0000 ? 0x7fc0_0000 : word))
+	}).flat()
+}
+
+function sortPartitionedPairsReference(
+	words: readonly number[],
+	indices: readonly number[],
+	width: number,
+	order: 'ascending' | 'descending',
+): ReadonlyArray<{ readonly word: number; readonly index: number }> {
+	const partitions = words.length / width
+	return Array.from({ length: partitions }, (_, part) => {
+		const items = Array.from({ length: width }, (_item, lane) => ({
+			word: requireValue(words[part * width + lane]),
+			index: requireValue(indices[part * width + lane]),
+		}))
+		return [...items].toSorted((left, right) => {
+			const leftIsNaN = (left.word & 0x7fff_ffff) > 0x7f80_0000
+			const rightIsNaN = (right.word & 0x7fff_ffff) > 0x7f80_0000
+			if (leftIsNaN && rightIsNaN) return left.index - right.index
+			if (leftIsNaN) return 1
+			if (rightIsNaN) return -1
+			const leftCanon = (left.word & 0x7fff_ffff) === 0 ? 0 : left.word
+			const rightCanon = (right.word & 0x7fff_ffff) === 0 ? 0 : right.word
+			const leftKey =
+				((leftCanon & 0x8000_0000) !== 0 ? leftCanon ^ 0xffff_ffff : leftCanon ^ 0x8000_0000) >>> 0
+			const rightKey =
+				((rightCanon & 0x8000_0000) !== 0 ? rightCanon ^ 0xffff_ffff : rightCanon ^ 0x8000_0000) >>>
+				0
+			if (leftKey !== rightKey) {
+				return order === 'ascending' ? leftKey - rightKey : rightKey - leftKey
+			}
+			return left.index - right.index
+		})
+	}).flat()
+}
 
 describe('Dawn execution', () => {
 	beforeAll(async () => {
@@ -3218,6 +3542,3340 @@ describe('Dawn execution', () => {
 			expect(result.err).toBeUndefined()
 			expect(result.out0).toStrictEqual([528, 1552, 528, 1552])
 			expect(result.out1).toStrictEqual([528, 1552])
+		})
+	})
+
+	describe('tier 2 mathematical fragments and twins on Dawn', () => {
+		it('compiles all 9 Tier 2 fragments standalone via renderWGSLFragment with zero Tint errors', async () => {
+			const { page } = await DAWN_SUITE.host
+			const device = await createDawnDevice(page)
+			try {
+				const entries = [
+					{
+						fragment: WGSL_DOUBLE,
+						body: '\tvar a = FloatPair(1.0, 0.0);\n\tvar b = FloatPair(2.0, 0.0);\n\t_ = addDouble(a, b);',
+					},
+					{
+						fragment: WGSL_SPECIAL,
+						body: '\tvar x = 0.5;\n\t_ = computeErf(x) + computeLogBeta(1.5, 2.5) + computeBesselZero(x);',
+					},
+					{
+						fragment: WGSL_COMPLEX,
+						body: '\tvar z = vec2f(1.0, 2.0);\n\t_ = computeRadixButterfly(z, z, computeTwiddle(1u, 8u, false));',
+					},
+					{
+						fragment: WGSL_QUATERNION,
+						body: '\tvar q = buildAxisQuaternion(vec3f(0.0, 0.0, 1.0), 1.0);\n\t_ = computeRotationMatrix(q) * rotateVector(q, vec3f(1.0, 0.0, 0.0));',
+					},
+					{
+						fragment: WGSL_DUAL,
+						body: '\tvar d = vec2f(0.5, 1.0);\n\t_ = computeDualSigmoid(d);',
+					},
+					{
+						fragment: WGSL_MATRIX,
+						body: '\tvar m = mat3x3f(vec3f(4.0, 1.0, 0.0), vec3f(1.0, 4.0, 1.0), vec3f(0.0, 1.0, 4.0));\n\t_ = factorCholesky3(m);',
+					},
+					{
+						fragment: WGSL_MORTON,
+						body: '\tvar p = vec3u(1u, 2u, 3u);\n\t_ = decodeMorton3(encodeMorton3(p));',
+					},
+					{
+						fragment: WGSL_FP8,
+						body: '\tvar w = 0x383c0080u;\n\t_ = narrowE4M3Quad(widenE4M3Quad(w)) ^ narrowE5M2Quad(widenE5M2Quad(w));',
+					},
+					{
+						fragment: WGSL_QUASI,
+						body: '\tvar idx = 0xffffffffu;\n\t_ = sampleVanDerCorput(idx) + sampleHalton(idx, 3u) + samplePlastic2(idx).x + samplePlastic3(idx).z + sampleSobol2(idx).y;',
+					},
+				] as const
+				const sources = entries.map(
+					({ fragment, body }) =>
+						`${renderWGSLFragment(fragment)}\n@compute @workgroup_size(1, 1, 1)\nfn main() {\n${body}\n}\n`,
+				)
+				const results = await readDawnScope(device, sources)
+				expect(results).toStrictEqual(entries.map(() => ({ error: undefined, errors: 0 })))
+			} finally {
+				await device.evaluate((gpu) => gpu.destroy())
+				await device.dispose()
+			}
+		})
+
+		it('executes WGSL_DOUBLE arithmetic, sqrt, normalization, negation, comparison, and edge cases within 2 dfUlp', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const count = 256
+			const pairs = Array.from({ length: count }, (_, index) => {
+				if (index === 0) return [1e6 + Math.PI, -1e6] as const
+				if (index === 1) return [Math.PI, Math.E] as const
+				if (index === 2) return [1 / 3, 1 / 7] as const
+				const signA = index % 2 === 0 ? 1 : -1
+				const signB = index % 3 === 0 ? -1 : 1
+				const expA = ((index * 5) % 13) - 6
+				const expB = ((index * 7) % 13) - 6
+				const a = signA * (1 + ((index * 73 + 11) % 997) / 997) * Math.SQRT2 * 10 ** expA
+				const b = signB * (1 + ((index * 131 + 29) % 991) / 991) * Math.LN2 * 10 ** expB
+				return [a, b] as const
+			})
+			const encodedPairs = pairs.map(
+				([a, b]) => [encodeWGSLDouble(a), encodeWGSLDouble(b)] as const,
+			)
+			const pairWords = computeWGSLWords(
+				encodedPairs.flatMap(([pa, pb]) => [pa.head, pa.tail, pb.head, pb.tail]),
+			)
+			const edgeWords = [
+				0x0000_0000,
+				0x8000_0000,
+				0x7f80_0000,
+				0xff80_0000,
+				0x7fc0_0000,
+				requireValue(computeWGSLWords([1])[0]),
+				requireValue(computeWGSLWords([-1])[0]),
+				requireValue(computeWGSLWords([-2])[0]),
+			]
+			const prog = createWGSLProgram({
+				name: 'tier2DoubleSuite',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet idx = dispatch.workgroup_id.x * 64u + invocation.local_invocation_index;',
+						'\tif (idx < shape.count) {',
+						'\t\tlet base = idx * 4u;',
+						'\t\tlet a = FloatPair(bitcast<f32>(src[base]), bitcast<f32>(src[base + 1u]));',
+						'\t\tlet b = FloatPair(bitcast<f32>(src[base + 2u]), bitcast<f32>(src[base + 3u]));',
+						'\t\tvar posA = a;',
+						'\t\tif (a.head < 0.0) {',
+						'\t\t\tposA = negateDouble(a);',
+						'\t\t}',
+						'\t\tlet added = addDouble(a, b);',
+						'\t\tlet subbed = subtractDouble(a, b);',
+						'\t\tlet mulled = multiplyDouble(a, b);',
+						'\t\tlet divided = divideDouble(a, b);',
+						'\t\tlet rooted = computeDoubleSqrt(posA);',
+						'\t\tlet negated = negateDouble(a);',
+						'\t\tlet normed = normalizeDouble(FloatPair(a.head, a.tail + a.head * 1.0e-5));',
+						'\t\tlet cmp = compareDouble(a, b);',
+						'\t\tlet dst = idx * 15u;',
+						'\t\tout[dst] = bitcast<u32>(added.head);',
+						'\t\tout[dst + 1u] = bitcast<u32>(added.tail);',
+						'\t\tout[dst + 2u] = bitcast<u32>(subbed.head);',
+						'\t\tout[dst + 3u] = bitcast<u32>(subbed.tail);',
+						'\t\tout[dst + 4u] = bitcast<u32>(mulled.head);',
+						'\t\tout[dst + 5u] = bitcast<u32>(mulled.tail);',
+						'\t\tout[dst + 6u] = bitcast<u32>(divided.head);',
+						'\t\tout[dst + 7u] = bitcast<u32>(divided.tail);',
+						'\t\tout[dst + 8u] = bitcast<u32>(rooted.head);',
+						'\t\tout[dst + 9u] = bitcast<u32>(rooted.tail);',
+						'\t\tout[dst + 10u] = bitcast<u32>(negated.head);',
+						'\t\tout[dst + 11u] = bitcast<u32>(negated.tail);',
+						'\t\tout[dst + 12u] = bitcast<u32>(normed.head);',
+						'\t\tout[dst + 13u] = bitcast<u32>(normed.tail);',
+						'\t\tout[dst + 14u] = bitcast<u32>(cmp);',
+						'\t}',
+						'\tif (idx == 0u) {',
+						'\t\tlet pZero = FloatPair(bitcast<f32>(edges[0]), bitcast<f32>(edges[0]));',
+						'\t\tlet nZero = FloatPair(bitcast<f32>(edges[1]), bitcast<f32>(edges[1]));',
+						'\t\tlet pInf = FloatPair(bitcast<f32>(edges[2]), 0.0);',
+						'\t\tlet nInf = FloatPair(bitcast<f32>(edges[3]), 0.0);',
+						'\t\tlet qNaN = FloatPair(bitcast<f32>(edges[4]), 0.0);',
+						'\t\tlet one = FloatPair(bitcast<f32>(edges[5]), 0.0);',
+						'\t\tlet negOne = FloatPair(bitcast<f32>(edges[6]), 0.0);',
+						'\t\tlet negTwo = FloatPair(bitcast<f32>(edges[7]), 0.0);',
+						'\t\tlet e0 = addDouble(nZero, nZero);',
+						'\t\tlet e1 = negateDouble(pZero);',
+						'\t\tlet e2 = computeDoubleSqrt(pZero);',
+						'\t\tlet e3 = computeDoubleSqrt(nZero);',
+						'\t\tlet e4 = computeDoubleSqrt(negOne);',
+						'\t\tlet e5 = computeDoubleSqrt(pInf);',
+						'\t\tlet e6 = addDouble(pInf, one);',
+						'\t\tlet e7 = addDouble(pInf, nInf);',
+						'\t\tlet e8 = multiplyDouble(pInf, negTwo);',
+						'\t\tlet e9 = multiplyDouble(pZero, pInf);',
+						'\t\tlet e10 = divideDouble(one, pZero);',
+						'\t\tlet e11 = divideDouble(negOne, pZero);',
+						'\t\tlet e12 = divideDouble(pZero, pZero);',
+						'\t\tlet e13 = normalizeDouble(FloatPair(bitcast<f32>(edges[2]), 1.0));',
+						'\t\tlet e14 = addDouble(qNaN, one);',
+						'\t\tlet c0 = compareDouble(nZero, pZero);',
+						'\t\tlet unnorm = FloatPair(1.0, 1.0e-6);',
+						'\t\tlet c1 = compareDouble(unnorm, normalizeDouble(unnorm));',
+						'\t\tlet c2 = compareDouble(FloatPair(1.0, 1.0e-10), FloatPair(1.0, 2.0e-10));',
+						'\t\tedgeOut[0] = bitcast<u32>(e0.head);',
+						'\t\tedgeOut[1] = bitcast<u32>(e0.tail);',
+						'\t\tedgeOut[2] = bitcast<u32>(e1.head);',
+						'\t\tedgeOut[3] = bitcast<u32>(e1.tail);',
+						'\t\tedgeOut[4] = bitcast<u32>(e2.head);',
+						'\t\tedgeOut[5] = bitcast<u32>(e2.tail);',
+						'\t\tedgeOut[6] = bitcast<u32>(e3.head);',
+						'\t\tedgeOut[7] = bitcast<u32>(e3.tail);',
+						'\t\tedgeOut[8] = bitcast<u32>(e4.head);',
+						'\t\tedgeOut[9] = bitcast<u32>(e4.tail);',
+						'\t\tedgeOut[10] = bitcast<u32>(e5.head);',
+						'\t\tedgeOut[11] = bitcast<u32>(e5.tail);',
+						'\t\tedgeOut[12] = bitcast<u32>(e6.head);',
+						'\t\tedgeOut[13] = bitcast<u32>(e6.tail);',
+						'\t\tedgeOut[14] = bitcast<u32>(e7.head);',
+						'\t\tedgeOut[15] = bitcast<u32>(e7.tail);',
+						'\t\tedgeOut[16] = bitcast<u32>(e8.head);',
+						'\t\tedgeOut[17] = bitcast<u32>(e8.tail);',
+						'\t\tedgeOut[18] = bitcast<u32>(e9.head);',
+						'\t\tedgeOut[19] = bitcast<u32>(e9.tail);',
+						'\t\tedgeOut[20] = bitcast<u32>(e10.head);',
+						'\t\tedgeOut[21] = bitcast<u32>(e10.tail);',
+						'\t\tedgeOut[22] = bitcast<u32>(e11.head);',
+						'\t\tedgeOut[23] = bitcast<u32>(e11.tail);',
+						'\t\tedgeOut[24] = bitcast<u32>(e12.head);',
+						'\t\tedgeOut[25] = bitcast<u32>(e12.tail);',
+						'\t\tedgeOut[26] = bitcast<u32>(e13.head);',
+						'\t\tedgeOut[27] = bitcast<u32>(e13.tail);',
+						'\t\tedgeOut[28] = bitcast<u32>(e14.head);',
+						'\t\tedgeOut[29] = bitcast<u32>(e14.tail);',
+						'\t\tedgeOut[30] = bitcast<u32>(c0);',
+						'\t\tedgeOut[31] = bitcast<u32>(c1);',
+						'\t\tedgeOut[32] = bitcast<u32>(c2);',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					edges: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+					edgeOut: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_DOUBLE],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: pairWords.length * 4, words: pairWords },
+					{ size: edgeWords.length * 4, words: edgeWords },
+					{ size: count * 15 * 4, words: [] },
+					{ size: 36 * 4, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: pairWords.length * 4 },
+					edges: { buffer: 1, offset: 0, size: edgeWords.length * 4 },
+					out: { buffer: 2, offset: 0, size: count * 15 * 4 },
+					edgeOut: { buffer: 3, offset: 0, size: 36 * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count }, grid: [count / 64, 1, 1] }],
+						reads: [
+							{ buffer: 2, offset: 0, count: count * 15 },
+							{ buffer: 3, offset: 0, count: 33 },
+						],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const outWords = requireValue(res.batches[0]?.reads[0])
+			const outFloats = computeWGSLFloats(outWords)
+			const metrics = encodedPairs.map(([pa, pb], index) => {
+				const da = decodeWGSLDouble(pa)
+				const db = decodeWGSLDouble(pb)
+				const dst = index * 15
+				const addPair = {
+					head: requireValue(outFloats[dst]),
+					tail: requireValue(outFloats[dst + 1]),
+				}
+				const subPair = {
+					head: requireValue(outFloats[dst + 2]),
+					tail: requireValue(outFloats[dst + 3]),
+				}
+				const mulPair = {
+					head: requireValue(outFloats[dst + 4]),
+					tail: requireValue(outFloats[dst + 5]),
+				}
+				const divPair = {
+					head: requireValue(outFloats[dst + 6]),
+					tail: requireValue(outFloats[dst + 7]),
+				}
+				const sqrtPair = {
+					head: requireValue(outFloats[dst + 8]),
+					tail: requireValue(outFloats[dst + 9]),
+				}
+				const negPair = {
+					head: requireValue(outFloats[dst + 10]),
+					tail: requireValue(outFloats[dst + 11]),
+				}
+				const normPair = {
+					head: requireValue(outFloats[dst + 12]),
+					tail: requireValue(outFloats[dst + 13]),
+				}
+				const cmp = requireValue(outWords[dst + 14]) | 0
+				const validPairs = [addPair, subPair, mulPair, divPair, sqrtPair, negPair, normPair].every(
+					isWGSLFloatPair,
+				)
+				const refAdd = da + db
+				const refSub = da - db
+				const refMul = da * db
+				const refDiv = da / db
+				const refSqrt = Math.sqrt(Math.abs(da))
+				const refNorm = pa.head + Math.fround(pa.tail + Math.fround(pa.head * Math.fround(1e-5)))
+				const refCmp = da < db ? -1 : da > db ? 1 : 0
+				return {
+					validPairs,
+					addRel: Math.abs(decodeWGSLDouble(addPair) - refAdd) / Math.abs(refAdd),
+					subRel: Math.abs(decodeWGSLDouble(subPair) - refSub) / Math.abs(refSub),
+					mulRel: Math.abs(decodeWGSLDouble(mulPair) - refMul) / Math.abs(refMul),
+					divRel: Math.abs(decodeWGSLDouble(divPair) - refDiv) / Math.abs(refDiv),
+					sqrtRel: Math.abs(decodeWGSLDouble(sqrtPair) - refSqrt) / Math.abs(refSqrt),
+					negOk: decodeWGSLDouble(negPair) === -da,
+					normRel: Math.abs(decodeWGSLDouble(normPair) - refNorm) / Math.abs(refNorm),
+					cmpOk: cmp === refCmp,
+				}
+			})
+			expect(metrics.every((entry) => entry.validPairs)).toBe(true)
+			expect(Math.max(...metrics.map((entry) => entry.addRel))).toBeLessThanOrEqual(
+				DOUBLE_FLOAT_ULP_BAR,
+			)
+			expect(Math.max(...metrics.map((entry) => entry.subRel))).toBeLessThanOrEqual(
+				DOUBLE_FLOAT_ULP_BAR,
+			)
+			expect(Math.max(...metrics.map((entry) => entry.mulRel))).toBeLessThanOrEqual(
+				DOUBLE_FLOAT_ULP_BAR,
+			)
+			expect(Math.max(...metrics.map((entry) => entry.divRel))).toBeLessThanOrEqual(
+				DOUBLE_FLOAT_ULP_BAR,
+			)
+			expect(Math.max(...metrics.map((entry) => entry.sqrtRel))).toBeLessThanOrEqual(
+				DOUBLE_FLOAT_ULP_BAR,
+			)
+			expect(metrics.every((entry) => entry.negOk)).toBe(true)
+			expect(Math.max(...metrics.map((entry) => entry.normRel))).toBeLessThanOrEqual(
+				DOUBLE_FLOAT_ULP_BAR,
+			)
+			expect(metrics.every((entry) => entry.cmpOk)).toBe(true)
+
+			const edgeOutWords = requireValue(res.batches[0]?.reads[1])
+			const edgeOutFloats = computeWGSLFloats(edgeOutWords)
+			expect(
+				decodeWGSLDouble({
+					head: requireValue(edgeOutFloats[0]),
+					tail: requireValue(edgeOutFloats[1]),
+				}),
+			).toBe(0)
+			expect(edgeOutWords[2]).toBe(0x8000_0000)
+			expect(edgeOutWords[4]).toBe(0x0000_0000)
+			expect(edgeOutWords[6]).toBe(0x8000_0000)
+			expect((requireValue(edgeOutWords[8]) & 0x7fff_ffff) > 0x7f80_0000).toBe(true)
+			expect(edgeOutWords[10]).toBe(0x7f80_0000)
+			expect(edgeOutWords[12]).toBe(0x7f80_0000)
+			expect(edgeOutWords[13]).toBe(0x0000_0000)
+			expect((requireValue(edgeOutWords[14]) & 0x7fff_ffff) > 0x7f80_0000).toBe(true)
+			expect(edgeOutWords[16]).toBe(0xff80_0000)
+			expect((requireValue(edgeOutWords[18]) & 0x7fff_ffff) > 0x7f80_0000).toBe(true)
+			expect(edgeOutWords[20]).toBe(0x7f80_0000)
+			expect(edgeOutWords[22]).toBe(0xff80_0000)
+			expect((requireValue(edgeOutWords[24]) & 0x7fff_ffff) > 0x7f80_0000).toBe(true)
+			expect(edgeOutWords[26]).toBe(0x7f80_0000)
+			expect(edgeOutWords[27]).toBe(0x0000_0000)
+			expect((requireValue(edgeOutWords[28]) & 0x7fff_ffff) > 0x7f80_0000).toBe(true)
+			expect(requireValue(edgeOutWords[30]) | 0).toBe(0)
+			expect(requireValue(edgeOutWords[31]) | 0).toBe(0)
+			expect(requireValue(edgeOutWords[32]) | 0).toBe(-1)
+		})
+
+		it('preserves WGSL_DOUBLE division by ±Infinity (R2) and WGSL_EFT/WGSL_DOUBLE prescaling above 8.305646e34 (R3) on Dawn', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const e10 = Math.fround(1e10)
+			const e35 = Math.fround(1e35)
+			const e36 = Math.fround(1e36)
+			const factor = Math.fround(1 + 2 ** -12 + 2 ** -23)
+			const srcWords = [
+				...computeWGSLWords([1, 0, -1, e10, e35, e36, factor]),
+				0x7f80_0000,
+				0xff80_0000,
+			]
+			const prog = createWGSLProgram({
+				name: 'tier2DoubleR2R3',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet one = bitcast<f32>(src[0]);',
+						'\tlet zero = bitcast<f32>(src[1]);',
+						'\tlet negOne = bitcast<f32>(src[2]);',
+						'\tlet e10 = bitcast<f32>(src[3]);',
+						'\tlet e35 = bitcast<f32>(src[4]);',
+						'\tlet e36 = bitcast<f32>(src[5]);',
+						'\tlet factor = bitcast<f32>(src[6]);',
+						'\tlet pInf = bitcast<f32>(src[7]);',
+						'\tlet nInf = bitcast<f32>(src[8]);',
+						// R2: non-finite divisor in divideDouble.
+						'\tlet r2a = divideDouble(FloatPair(one, zero), FloatPair(pInf, zero));',
+						'\tlet r2b = divideDouble(FloatPair(one, zero), FloatPair(nInf, zero));',
+						'\tlet r2c = divideDouble(FloatPair(zero, zero), FloatPair(pInf, zero));',
+						'\tlet r2d = divideDouble(FloatPair(negOne, zero), FloatPair(nInf, zero));',
+						// R3: computeExactProduct, multiplyDouble, and divideDouble above FLT_MAX / 4097.
+						'\tlet r3a = computeExactProduct(e36, one);',
+						'\tlet r3b = multiplyDouble(FloatPair(e35, zero), FloatPair(one, zero));',
+						'\tlet r3c = multiplyDouble(FloatPair(e36, zero), FloatPair(one, zero));',
+						'\tlet r3d = divideDouble(FloatPair(one, zero), FloatPair(e35, zero));',
+						'\tlet r3e = divideDouble(FloatPair(e36, zero), FloatPair(e36, zero));',
+						'\tlet r3f = computeExactProduct(e36, factor);',
+						'\tlet r3g = divideDouble(FloatPair(e10, zero), FloatPair(e35, zero));',
+						'\tout[0] = bitcast<u32>(r2a.head);',
+						'\tout[1] = bitcast<u32>(r2a.tail);',
+						'\tout[2] = bitcast<u32>(r2b.head);',
+						'\tout[3] = bitcast<u32>(r2b.tail);',
+						'\tout[4] = bitcast<u32>(r2c.head);',
+						'\tout[5] = bitcast<u32>(r2c.tail);',
+						'\tout[6] = bitcast<u32>(r2d.head);',
+						'\tout[7] = bitcast<u32>(r2d.tail);',
+						'\tout[8] = bitcast<u32>(r3a.head);',
+						'\tout[9] = bitcast<u32>(r3a.tail);',
+						'\tout[10] = bitcast<u32>(r3b.head);',
+						'\tout[11] = bitcast<u32>(r3b.tail);',
+						'\tout[12] = bitcast<u32>(r3c.head);',
+						'\tout[13] = bitcast<u32>(r3c.tail);',
+						'\tout[14] = bitcast<u32>(r3d.head);',
+						'\tout[15] = bitcast<u32>(r3d.tail);',
+						'\tout[16] = bitcast<u32>(r3e.head);',
+						'\tout[17] = bitcast<u32>(r3e.tail);',
+						'\tout[18] = bitcast<u32>(r3f.head);',
+						'\tout[19] = bitcast<u32>(r3f.tail);',
+						'\tout[20] = bitcast<u32>(r3g.head);',
+						'\tout[21] = bitcast<u32>(r3g.tail);',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_EFT, WGSL_DOUBLE],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: srcWords.length * 4, words: srcWords },
+					{ size: 22 * 4, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: srcWords.length * 4 },
+					out: { buffer: 1, offset: 0, size: 22 * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: 22 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const words = requireValue(res.batches[0]?.reads[0])
+			const floats = computeWGSLFloats(words)
+
+			// R2: (1,0)/(+Inf,0) -> (+0,0), (1,0)/(-Inf,0) -> (-0,0), (0,0)/(+Inf,0) -> (+0,0), (-1,0)/(-Inf,0) -> (+0,0).
+			expect(words.slice(0, 8)).toStrictEqual([
+				0x0000_0000, 0x0000_0000, 0x8000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+				0x0000_0000,
+			])
+
+			// R3: computeExactProduct(1e36, 1.0), multiplyDouble({1e35|1e36,0},{1,0}), divideDouble({1|1e10,0},{1e35,0}), divideDouble({1e36,0},{1e36,0}).
+			const e35Word = requireValue(computeWGSLWords([e35])[0])
+			const e36Word = requireValue(computeWGSLWords([e36])[0])
+			expect(words[8]).toBe(e36Word)
+			expect(words[9]).toBe(0x0000_0000)
+			expect(words[10]).toBe(e35Word)
+			expect(words[11]).toBe(0x0000_0000)
+			expect(words[12]).toBe(e36Word)
+			expect(words[13]).toBe(0x0000_0000)
+
+			// 1 / 1e35 has tail ~ -1.28e-43 < 2^-126 (subnormal under GPU FTZ), so head is exact nearest f32 and never NaN.
+			const invE35Pair = { head: requireValue(floats[14]), tail: requireValue(floats[15]) }
+			expect(isWGSLFloatPair(invE35Pair)).toBe(true)
+			expect(invE35Pair.head).toBe(Math.fround(1 / e35))
+			const invE35Ref = 1 / e35
+			expect(Math.abs(decodeWGSLDouble(invE35Pair) - invE35Ref) / invE35Ref).toBeLessThanOrEqual(
+				2 ** -24,
+			)
+
+			expect(words[16]).toBe(0x3f80_0000)
+			expect(words[17]).toBe(0x0000_0000)
+
+			const prodPair = { head: requireValue(floats[18]), tail: requireValue(floats[19]) }
+			expect(isWGSLFloatPair(prodPair)).toBe(true)
+			expect(prodPair.head).toBe(Math.fround(e36 * factor))
+			expect(prodPair.tail).not.toBe(0)
+			expect(decodeWGSLDouble(prodPair)).toBe(e36 * factor)
+
+			// 1e10 / 1e35 = 1e-25 > 2^-102 keeps both head and tail normal across the prescaled > 8.305646e34 divisor.
+			const divHighPair = { head: requireValue(floats[20]), tail: requireValue(floats[21]) }
+			expect(isWGSLFloatPair(divHighPair)).toBe(true)
+			const divHighRef = e10 / e35
+			expect(Math.abs(decodeWGSLDouble(divHighPair) - divHighRef) / divHighRef).toBeLessThanOrEqual(
+				DOUBLE_FLOAT_ULP_BAR,
+			)
+		})
+
+		it('executes all 11 WGSL_SPECIAL functions across dense domains and edges within 2 and 3 ULP bounds', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const count = 256
+			const commonEdges = [
+				0,
+				-0,
+				2 ** -149,
+				-(2 ** -149),
+				2 ** -126,
+				-(2 ** -126),
+				Number.POSITIVE_INFINITY,
+				Number.NEGATIVE_INFINITY,
+				Number.NaN,
+			]
+			const erfInputs = [
+				...commonEdges,
+				2 ** -122,
+				-(2 ** -122),
+				0.5,
+				-0.5,
+				1,
+				-1,
+				4,
+				-4,
+				...Array.from({ length: count - 17 }, (_, i) => -4.5 + (9 * i) / (count - 18)),
+			].map(Math.fround)
+			const erfcInputs = [
+				...commonEdges,
+				-4,
+				0.5,
+				2,
+				4,
+				5,
+				6,
+				7,
+				8,
+				9,
+				9.5,
+				10,
+				10.1,
+				20,
+				...Array.from({ length: count - 22 }, (_, i) => -4.5 + (14.6 * i) / (count - 23)),
+			].map(Math.fround)
+			const invErfInputs = [
+				...commonEdges,
+				1,
+				-1,
+				1.5,
+				-1.5,
+				0.78,
+				-0.78,
+				0.99,
+				-0.99,
+				0.9999,
+				-0.9999,
+				0.999_999,
+				-0.999_999,
+				...Array.from({ length: count - 21 }, (_, i) => -0.999 + (1.998 * i) / (count - 22)),
+			].map(Math.fround)
+			const logGammaInputs = [
+				...commonEdges,
+				1,
+				2,
+				-1,
+				-2,
+				-10,
+				0.5,
+				1.5,
+				2.5,
+				1 + 1e-5,
+				2 - 1e-5,
+				14,
+				1e5,
+				...Array.from({ length: 140 }, (_, i) => 0.01 + (25 * i) / 139),
+				...Array.from(
+					{ length: count - 161 },
+					(_, i) => -(i * 0.27 + 0.13) - (i % 2 === 0 ? 0 : 0.21),
+				),
+			].map(Math.fround)
+			const gammaInputs = [
+				...commonEdges,
+				1,
+				2,
+				-1,
+				-2,
+				0.5,
+				-0.5,
+				35,
+				35.5,
+				-36.5,
+				-42.5,
+				-46.5,
+				...Array.from({ length: 140 }, (_, i) => 0.02 + (34.9 * i) / 139),
+				...Array.from(
+					{ length: count - 160 },
+					(_, i) => -0.15 - Math.floor(i * 0.45) - ((i % 7) + 1) * 0.1,
+				),
+			].map(Math.fround)
+			const betaR4Edges: ReadonlyArray<readonly [number, number]> = [
+				// Subnormals under FTZ (R4).
+				[Math.fround(1.401298464324817e-45), Math.fround(2.5)],
+				[Math.fround(1.401298464324817e-45), Math.fround(1)],
+				[Math.fround(2.802596928649634e-45), Math.fround(14)],
+				[Math.fround(1.1754942106924411e-38), Math.fround(20)],
+				[Math.fround(1.401298464324817e-45), Math.fround(2.802596928649634e-45)],
+				// Huge finite inputs > 8.305646e34 (R4).
+				[Math.fround(1), Math.fround(1e35)],
+				[Math.fround(1), Math.fround(1e36)],
+				[Math.fround(20), Math.fround(1e36)],
+				[Math.fround(8.31e34), Math.fround(100)],
+				[Math.fround(1e36), Math.fround(1e36)],
+			]
+			const betaEdges: ReadonlyArray<readonly [number, number]> = [
+				[1, 1],
+				[0, 1],
+				[-1, 2],
+				[2, -0.5],
+				[Number.POSITIVE_INFINITY, 2],
+				[2, Number.POSITIVE_INFINITY],
+				[Number.NaN, 1],
+				[1, Number.NaN],
+				[0.01, 500],
+				[0.005, 1000],
+				[14, 14],
+				[50, 200],
+				...betaR4Edges,
+			]
+			const betaPairs: ReadonlyArray<readonly [number, number]> = [
+				...betaEdges,
+				...Array.from({ length: count - betaEdges.length }, (_, i): readonly [number, number] => {
+					const a = i % 3 === 0 ? 0.05 + (i % 13) * 1.1 : 14 + (i % 40) * 5.25
+					const b = i % 2 === 0 ? 0.05 + ((i * 7) % 19) * 0.75 : 15 + ((i * 11) % 60) * 7.5
+					return [Math.fround(a), Math.fround(b)]
+				}),
+			]
+			const sincInputs = [
+				...commonEdges,
+				0.01,
+				-0.01,
+				0.049,
+				0.051,
+				Math.PI,
+				...Array.from({ length: count - 14 }, (_, i) => -55 + (110 * i) / (count - 15)),
+			].map(Math.fround)
+			const piTrigInputs = [
+				...commonEdges,
+				0.5,
+				-0.5,
+				1,
+				-1,
+				1.5,
+				-1.5,
+				2,
+				-2,
+				100,
+				-100,
+				1000,
+				1_000_000,
+				8_388_608,
+				8_388_609,
+				-8_388_609,
+				16_777_216,
+				...Array.from({ length: count - 25 }, (_, i) => -18.37 + (36.74 * i) / (count - 26)),
+			].map(Math.fround)
+			const besselInputs = [
+				...commonEdges,
+				1,
+				3.75,
+				-3.75,
+				8,
+				25,
+				-25,
+				88,
+				-88,
+				95,
+				-95,
+				...Array.from({ length: count - 19 }, (_, i) => -86 + (172 * i) / (count - 20)),
+			].map(Math.fround)
+			const scaledBesselInputs = [
+				...commonEdges,
+				1.5,
+				3.75,
+				8,
+				25,
+				100,
+				-100,
+				...Array.from({ length: count - 15 }, (_, i) => -180 + (360 * i) / (count - 16)),
+			].map(Math.fround)
+
+			const allInputWords = computeWGSLWords([
+				...erfInputs,
+				...erfcInputs,
+				...invErfInputs,
+				...logGammaInputs,
+				...gammaInputs,
+				...betaPairs.map(([a]) => a),
+				...betaPairs.map(([, b]) => b),
+				...sincInputs,
+				...piTrigInputs,
+				...piTrigInputs,
+				...besselInputs,
+				...scaledBesselInputs,
+			])
+			const prog = createWGSLProgram({
+				name: 'tier2SpecialSuite',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet idx = dispatch.workgroup_id.x * 64u + invocation.local_invocation_index;',
+						'\tif (idx < shape.count) {',
+						'\t\tlet n = shape.count;',
+						'\t\tout[idx] = bitcast<u32>(computeErf(bitcast<f32>(src[idx])));',
+						'\t\tout[n + idx] = bitcast<u32>(computeErfc(bitcast<f32>(src[n + idx])));',
+						'\t\tout[2u * n + idx] = bitcast<u32>(computeInverseErf(bitcast<f32>(src[2u * n + idx])));',
+						'\t\tout[3u * n + idx] = bitcast<u32>(computeLogGamma(bitcast<f32>(src[3u * n + idx])));',
+						'\t\tout[4u * n + idx] = bitcast<u32>(computeGamma(bitcast<f32>(src[4u * n + idx])));',
+						'\t\tout[5u * n + idx] = bitcast<u32>(computeLogBeta(bitcast<f32>(src[5u * n + idx]), bitcast<f32>(src[6u * n + idx])));',
+						'\t\tout[6u * n + idx] = bitcast<u32>(computeSinc(bitcast<f32>(src[7u * n + idx])));',
+						'\t\tout[7u * n + idx] = bitcast<u32>(computeSinPi(bitcast<f32>(src[8u * n + idx])));',
+						'\t\tout[8u * n + idx] = bitcast<u32>(computeCosPi(bitcast<f32>(src[9u * n + idx])));',
+						'\t\tout[9u * n + idx] = bitcast<u32>(computeBesselZero(bitcast<f32>(src[10u * n + idx])));',
+						'\t\tout[10u * n + idx] = bitcast<u32>(computeScaledBesselZero(bitcast<f32>(src[11u * n + idx])));',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_SPECIAL],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: allInputWords.length * 4, words: allInputWords },
+					{ size: count * 11 * 4, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: allInputWords.length * 4 },
+					out: { buffer: 1, offset: 0, size: count * 11 * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count }, grid: [count / 64, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: count * 11 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const out = requireValue(res.batches[0]?.reads[0])
+			const erfOut = out.slice(0, count)
+			const erfcOut = out.slice(count, count * 2)
+			const invErfOut = out.slice(count * 2, count * 3)
+			const logGammaOut = out.slice(count * 3, count * 4)
+			const gammaOut = out.slice(count * 4, count * 5)
+			const logBetaOut = out.slice(count * 5, count * 6)
+			const sincOut = out.slice(count * 6, count * 7)
+			const sinPiOut = out.slice(count * 7, count * 8)
+			const cosPiOut = out.slice(count * 8, count * 9)
+			const besselOut = out.slice(count * 9, count * 10)
+			const scaledBesselOut = out.slice(count * 10, count * 11)
+
+			expect(measureMaxFloatUlp(erfOut, erfInputs.map(computeWGSLErf))).toBeLessThanOrEqual(2)
+			expect(measureMaxFloatUlp(erfcOut, erfcInputs.map(computeWGSLErfc))).toBeLessThanOrEqual(3)
+			expect(
+				measureMaxFloatUlp(invErfOut, invErfInputs.map(computeWGSLInverseErf)),
+			).toBeLessThanOrEqual(2)
+			expect(
+				measureMaxFloatUlp(logGammaOut, logGammaInputs.map(computeWGSLLogGamma)),
+			).toBeLessThanOrEqual(3)
+			expect(
+				measureMaxFloatUlp(gammaOut, gammaInputs.map(computeGammaReference)),
+			).toBeLessThanOrEqual(3)
+			expect(
+				measureMaxFloatUlp(
+					logBetaOut,
+					betaPairs.map(([a, b]) => computeLogBetaReference(a, b)),
+				),
+			).toBeLessThanOrEqual(3)
+			expect(measureMaxFloatUlp(sincOut, sincInputs.map(computeSincReference))).toBeLessThanOrEqual(
+				2,
+			)
+			expect(
+				measureMaxFloatUlp(sinPiOut, piTrigInputs.map(computeSinPiReference)),
+			).toBeLessThanOrEqual(2)
+			expect(
+				measureMaxFloatUlp(cosPiOut, piTrigInputs.map(computeCosPiReference)),
+			).toBeLessThanOrEqual(2)
+			expect(
+				measureMaxFloatUlp(besselOut, besselInputs.map(computeBesselReference)),
+			).toBeLessThanOrEqual(3)
+			expect(
+				measureMaxFloatUlp(scaledBesselOut, scaledBesselInputs.map(computeScaledBesselReference)),
+			).toBeLessThanOrEqual(3)
+
+			// Signed-zero, large-integer sinPi/cosPi, and deep erfc tail exact checks.
+			expect(erfOut[1]).toBe(0x8000_0000)
+			expect(invErfOut[1]).toBe(0x8000_0000)
+			expect(sinPiOut[1]).toBe(0x8000_0000)
+			expect(sinPiOut[17]).toBe(0x0000_0000)
+			expect(sinPiOut[21]).toBe(0x0000_0000)
+			expect(sinPiOut[23]).toBe(0x8000_0000)
+			expect(cosPiOut[21]).toBe(requireValue(computeWGSLWords([1])[0]))
+			expect(cosPiOut[22]).toBe(requireValue(computeWGSLWords([-1])[0]))
+			expect(cosPiOut[24]).toBe(requireValue(computeWGSLWords([1])[0]))
+			const erfcTailAt9 = requireValue(computeWGSLFloats([requireValue(erfcOut[17])])[0])
+			expect(erfcTailAt9).toBeGreaterThan(3e-37)
+			expect(erfcTailAt9).toBeLessThan(5e-37)
+
+			// Explicit R4 checks: all 10 subnormal and huge (> 8.305646e34) computeLogBeta outputs are finite and <= 3 ULP.
+			const betaR4Start = betaEdges.length - betaR4Edges.length
+			const betaR4Out = logBetaOut.slice(betaR4Start, betaEdges.length)
+			const betaR4Refs = betaR4Edges.map(([a, b]) => computeLogBetaReference(a, b))
+			expect(betaR4Out.every((word) => (word & 0x7f80_0000) !== 0x7f80_0000)).toBe(true)
+			expect(measureMaxFloatUlp(betaR4Out, betaR4Refs)).toBeLessThanOrEqual(3)
+		})
+
+		it('executes WGSL_COMPLEX operations, Smith overflow-safe division, twiddles, and an 8-point FFT roundtrip', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const signal: ReadonlyArray<readonly [number, number]> = [
+				[1.5, -0.5],
+				[-2, 1.25],
+				[0.75, 3],
+				[-0.25, -1.5],
+				[2.5, 0.5],
+				[-1, 2],
+				[0.5, -2.25],
+				[1.25, 0.75],
+			]
+			const extraWords = [
+				0x7f80_0000,
+				0x8000_0000,
+				...computeWGSLWords([3e38, 1e38, 2e38, -2e38]),
+				...computeWGSLWords(signal.flat()),
+			]
+			const prog = createWGSLProgram({
+				name: 'tier2ComplexSuite',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet inf = bitcast<f32>(src[0]);',
+						'\tlet nZero = bitcast<f32>(src[1]);',
+						'\tlet big3 = bitcast<f32>(src[2]);',
+						'\tlet big1 = bitcast<f32>(src[3]);',
+						'\tlet big2 = bitcast<f32>(src[4]);',
+						'\tlet negBig2 = bitcast<f32>(src[5]);',
+						'\tlet conj = conjugateComplex(vec2f(3.0, -4.0));',
+						'\tlet prod = multiplyComplex(vec2f(3.0, 2.0), vec2f(1.0, -4.0));',
+						'\tlet divStd = divideComplex(vec2f(4.0, 2.0), vec2f(1.0, 1.0));',
+						'\tlet divBig = divideComplex(vec2f(big3, big1), vec2f(big3, big1));',
+						'\tlet divNumBig = divideComplex(vec2f(big2, negBig2), vec2f(1.0, 1.0));',
+						'\tlet divInf = divideComplex(vec2f(1.0, 2.0), vec2f(inf, inf));',
+						'\tlet sqrtPos = computeComplexSqrt(vec2f(3.0, 4.0));',
+						'\tlet sqrtNegPos = computeComplexSqrt(vec2f(-4.0, 0.0));',
+						'\tlet sqrtNegNeg = computeComplexSqrt(vec2f(-4.0, nZero));',
+						'\tlet expEuler = computeComplexExp(vec2f(0.0, 3.14159265));',
+						'\tlet logVal = computeComplexLog(vec2f(-3.0, 4.0));',
+						'\tlet expLog = computeComplexExp(logVal);',
+						'\tlet twZero = computeTwiddle(0u, 0u, false);',
+						'\tlet twQ = computeTwiddle(2u, 8u, false);',
+						'\tlet twQInv = computeTwiddle(2u, 8u, true);',
+						'\tout[0] = conj.x;',
+						'\tout[1] = conj.y;',
+						'\tout[2] = prod.x;',
+						'\tout[3] = prod.y;',
+						'\tout[4] = divStd.x;',
+						'\tout[5] = divStd.y;',
+						'\tout[6] = divBig.x;',
+						'\tout[7] = divBig.y;',
+						'\tout[8] = divNumBig.x;',
+						'\tout[9] = divNumBig.y;',
+						'\tout[10] = divInf.x;',
+						'\tout[11] = divInf.y;',
+						'\tout[12] = sqrtPos.x;',
+						'\tout[13] = sqrtPos.y;',
+						'\tout[14] = sqrtNegPos.x;',
+						'\tout[15] = sqrtNegPos.y;',
+						'\tout[16] = sqrtNegNeg.x;',
+						'\tout[17] = sqrtNegNeg.y;',
+						'\tout[18] = expEuler.x;',
+						'\tout[19] = expEuler.y;',
+						'\tout[20] = expLog.x;',
+						'\tout[21] = expLog.y;',
+						'\tout[22] = twZero.x;',
+						'\tout[23] = twZero.y;',
+						'\tout[24] = twQ.x;',
+						'\tout[25] = twQ.y;',
+						'\tout[26] = twQInv.x;',
+						'\tout[27] = twQInv.y;',
+						// 8-point forward DIT radix-2 FFT then inverse FFT roundtrip.
+						'\tvar x: array<vec2f, 8>;',
+						'\tfor (var i = 0u; i < 8u; i += 1u) {',
+						'\t\tx[i] = vec2f(bitcast<f32>(src[6u + i * 2u]), bitcast<f32>(src[7u + i * 2u]));',
+						'\t}',
+						'\tvar f = array<vec2f, 8>(x[0], x[4], x[2], x[6], x[1], x[5], x[3], x[7]);',
+						'\tfor (var k = 0u; k < 8u; k += 2u) {',
+						'\t\tlet b = computeRadixButterfly(f[k], f[k + 1u], computeTwiddle(0u, 2u, false));',
+						'\t\tf[k] = b.even;',
+						'\t\tf[k + 1u] = b.odd;',
+						'\t}',
+						'\tfor (var g = 0u; g < 8u; g += 4u) {',
+						'\t\tfor (var j = 0u; j < 2u; j += 1u) {',
+						'\t\t\tlet b = computeRadixButterfly(f[g + j], f[g + j + 2u], computeTwiddle(j, 4u, false));',
+						'\t\t\tf[g + j] = b.even;',
+						'\t\t\tf[g + j + 2u] = b.odd;',
+						'\t\t}',
+						'\t}',
+						'\tfor (var j = 0u; j < 4u; j += 1u) {',
+						'\t\tlet b = computeRadixButterfly(f[j], f[j + 4u], computeTwiddle(j, 8u, false));',
+						'\t\tf[j] = b.even;',
+						'\t\tf[j + 4u] = b.odd;',
+						'\t}',
+						'\tfor (var i = 0u; i < 8u; i += 1u) {',
+						'\t\tout[28u + i * 2u] = f[i].x;',
+						'\t\tout[29u + i * 2u] = f[i].y;',
+						'\t}',
+						'\tvar r = array<vec2f, 8>(f[0], f[4], f[2], f[6], f[1], f[5], f[3], f[7]);',
+						'\tfor (var k = 0u; k < 8u; k += 2u) {',
+						'\t\tlet b = computeRadixButterfly(r[k], r[k + 1u], computeTwiddle(0u, 2u, true));',
+						'\t\tr[k] = b.even;',
+						'\t\tr[k + 1u] = b.odd;',
+						'\t}',
+						'\tfor (var g = 0u; g < 8u; g += 4u) {',
+						'\t\tfor (var j = 0u; j < 2u; j += 1u) {',
+						'\t\t\tlet b = computeRadixButterfly(r[g + j], r[g + j + 2u], computeTwiddle(j, 4u, true));',
+						'\t\t\tr[g + j] = b.even;',
+						'\t\t\tr[g + j + 2u] = b.odd;',
+						'\t\t}',
+						'\t}',
+						'\tfor (var j = 0u; j < 4u; j += 1u) {',
+						'\t\tlet b = computeRadixButterfly(r[j], r[j + 4u], computeTwiddle(j, 8u, true));',
+						'\t\tr[j] = b.even * 0.125;',
+						'\t\tr[j + 4u] = b.odd * 0.125;',
+						'\t}',
+						'\tfor (var i = 0u; i < 8u; i += 1u) {',
+						'\t\tout[44u + i * 2u] = r[i].x;',
+						'\t\tout[45u + i * 2u] = r[i].y;',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'f32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_COMPLEX],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: extraWords.length * 4, words: extraWords },
+					{ size: 64 * 4, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: extraWords.length * 4 },
+					out: { buffer: 1, offset: 0, size: 64 * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: 60 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const f = computeWGSLFloats(requireValue(res.batches[0]?.reads[0]))
+			expect(f.slice(0, 4)).toStrictEqual([3, 4, 11, -10])
+			expect(f.slice(4, 6)).toStrictEqual([...divideWGSLComplex([4, 2], [1, 1])])
+			const [divBig3Re, divBig3Im] = divideWGSLComplex(
+				[Math.fround(3e38), Math.fround(1e38)],
+				[Math.fround(3e38), Math.fround(1e38)],
+			)
+			expect(Math.abs(requireValue(f[6]) - divBig3Re)).toBeLessThan(1e-6)
+			expect(Math.abs(requireValue(f[7]) - divBig3Im)).toBeLessThan(1e-6)
+			const [divBigRe, divBigIm] = divideWGSLComplex(
+				[Math.fround(2e38), Math.fround(-2e38)],
+				[1, 1],
+			)
+			expect(f[8]).toBe(Math.fround(divBigRe))
+			expect(
+				Math.abs(requireValue(f[9]) - Math.fround(divBigIm)) / Math.abs(divBigIm),
+			).toBeLessThan(1e-6)
+			expect(f.slice(10, 12)).toStrictEqual([
+				...divideWGSLComplex([1, 2], [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]),
+			])
+			expect(Math.abs(requireValue(f[12]) - 2)).toBeLessThan(1e-6)
+			expect(Math.abs(requireValue(f[13]) - 1)).toBeLessThan(1e-6)
+			expect(f.slice(14, 18)).toStrictEqual([0, 2, 0, -2])
+			expect(Math.abs(requireValue(f[18]) + 1)).toBeLessThan(1e-5)
+			expect(Math.abs(requireValue(f[19]))).toBeLessThan(1e-5)
+			expect(Math.abs(requireValue(f[20]) + 3)).toBeLessThan(1e-5)
+			expect(Math.abs(requireValue(f[21]) - 4)).toBeLessThan(1e-5)
+			expect(f.slice(22, 28)).toStrictEqual([1, 0, 0, -1, 0, 1])
+
+			const expectedDft = Array.from({ length: 8 }, (_, k) =>
+				signal.reduce<readonly [number, number]>(
+					([accRe, accIm], [re, im], n) => {
+						const angle = (-2 * Math.PI * k * n) / 8
+						const c = Math.cos(angle)
+						const s = Math.sin(angle)
+						return [accRe + re * c - im * s, accIm + re * s + im * c]
+					},
+					[0, 0],
+				),
+			)
+			const dftErrors = expectedDft.flatMap(([re, im], k) => [
+				Math.abs(requireValue(f[28 + k * 2]) - re),
+				Math.abs(requireValue(f[29 + k * 2]) - im),
+			])
+			expect(Math.max(...dftErrors)).toBeLessThan(1e-4)
+			const roundtripErrors = signal.flatMap(([re, im], i) => [
+				Math.abs(requireValue(f[44 + i * 2]) - re),
+				Math.abs(requireValue(f[45 + i * 2]) - im),
+			])
+			expect(Math.max(...roundtripErrors)).toBeLessThan(1e-5)
+		})
+
+		it('preserves WGSL_COMPLEX computeComplexSqrt and computeComplexLog on subnormal and top-binade inputs (R5)', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const subMin = Math.fround(2 ** -149)
+			const topVal = Math.fround(3e38)
+			const sqrtCases: ReadonlyArray<readonly [number, number]> = [
+				[0, subMin],
+				[subMin, subMin],
+				[topVal, topVal],
+			]
+			const logCases: ReadonlyArray<readonly [number, number]> = [
+				[topVal, topVal],
+				[0, subMin],
+			]
+			const srcWords = computeWGSLWords([...sqrtCases.flat(), ...logCases.flat()])
+			const prog = createWGSLProgram({
+				name: 'tier2ComplexR5',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet s0 = computeComplexSqrt(vec2f(bitcast<f32>(src[0]), bitcast<f32>(src[1])));',
+						'\tlet s1 = computeComplexSqrt(vec2f(bitcast<f32>(src[2]), bitcast<f32>(src[3])));',
+						'\tlet s2 = computeComplexSqrt(vec2f(bitcast<f32>(src[4]), bitcast<f32>(src[5])));',
+						'\tlet l0 = computeComplexLog(vec2f(bitcast<f32>(src[6]), bitcast<f32>(src[7])));',
+						'\tlet l1 = computeComplexLog(vec2f(bitcast<f32>(src[8]), bitcast<f32>(src[9])));',
+						'\tout[0] = bitcast<u32>(s0.x);',
+						'\tout[1] = bitcast<u32>(s0.y);',
+						'\tout[2] = bitcast<u32>(s1.x);',
+						'\tout[3] = bitcast<u32>(s1.y);',
+						'\tout[4] = bitcast<u32>(s2.x);',
+						'\tout[5] = bitcast<u32>(s2.y);',
+						'\tout[6] = bitcast<u32>(l0.x);',
+						'\tout[7] = bitcast<u32>(l0.y);',
+						'\tout[8] = bitcast<u32>(l1.x);',
+						'\tout[9] = bitcast<u32>(l1.y);',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_COMPLEX],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: srcWords.length * 4, words: srcWords },
+					{ size: 10 * 4, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: srcWords.length * 4 },
+					out: { buffer: 1, offset: 0, size: 10 * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: 10 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const words = requireValue(res.batches[0]?.reads[0])
+			const floats = computeWGSLFloats(words)
+			expect(floats.every((value) => Number.isFinite(value))).toBe(true)
+
+			const sqrtRefs = sqrtCases.flatMap(([re, im]) => computeComplexSqrtReference(re, im))
+			const logRefs = logCases.flatMap(([re, im]) => computeComplexLogReference(re, im))
+			expect(measureMaxFloatUlp(words.slice(0, 6), sqrtRefs)).toBeLessThanOrEqual(4)
+			expect(measureMaxFloatUlp(words.slice(6, 10), logRefs)).toBeLessThanOrEqual(4)
+			expect(Math.abs(requireValue(floats[6]) - Math.log(Math.hypot(topVal, topVal)))).toBeLessThan(
+				1e-4,
+			)
+			expect(Math.abs(requireValue(floats[7]) - Math.PI / 4)).toBeLessThan(1e-5)
+			expect(requireValue(floats[8])).toBeLessThan(-103)
+			expect(Math.abs(requireValue(floats[9]) - Math.PI / 2)).toBeLessThan(1e-5)
+		})
+
+		it('executes WGSL_QUATERNION algebra, shortest-path slerp, vector rotation, and rotation matrix parity', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const prog = createWGSLProgram({
+				name: 'tier2QuaternionSuite',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet qA = buildAxisQuaternion(vec3f(2.0, 4.0, 6.0), 1.1);',
+						'\tlet qB = buildAxisQuaternion(vec3f(-1.0, 3.0, 2.0), 2.3);',
+						'\tlet qZeroAxis = buildAxisQuaternion(vec3f(0.0, 0.0, 0.0), 1.0);',
+						'\tlet conjA = conjugateQuaternion(qA);',
+						'\tlet scaled = qA * 2.5;',
+						'\tlet invScaled = invertQuaternion(scaled);',
+						'\tlet invProd = multiplyQuaternion(scaled, invScaled);',
+						'\tlet invZero = invertQuaternion(vec4f(0.0, 0.0, 0.0, 0.0));',
+						'\tlet composed = multiplyQuaternion(qA, qB);',
+						'\tlet v = vec3f(1.5, -2.25, 3.75);',
+						'\tlet rotVec = rotateVector(composed, v);',
+						'\tlet rotMat = computeRotationMatrix(composed);',
+						'\tlet matVec = rotMat * v;',
+						'\tlet rtr = transpose(rotMat) * rotMat;',
+						'\tlet slerpMid = interpolateQuaternion(qA, qB, 0.5);',
+						'\tlet slerpNeg = interpolateQuaternion(qA, -qB, 0.5);',
+						'\tlet qNear = buildAxisQuaternion(vec3f(2.0, 4.0, 6.0), 1.102);',
+						'\tlet slerpNear = interpolateQuaternion(qA, qNear, 0.5);',
+						'\tlet slerpAnti = interpolateQuaternion(qA, -qA, 0.5);',
+						'\tout[0] = qA.x;',
+						'\tout[1] = qA.y;',
+						'\tout[2] = qA.z;',
+						'\tout[3] = qA.w;',
+						'\tout[4] = qB.x;',
+						'\tout[5] = qB.y;',
+						'\tout[6] = qB.z;',
+						'\tout[7] = qB.w;',
+						'\tout[8] = qZeroAxis.x;',
+						'\tout[9] = qZeroAxis.y;',
+						'\tout[10] = qZeroAxis.z;',
+						'\tout[11] = qZeroAxis.w;',
+						'\tout[12] = conjA.x;',
+						'\tout[13] = conjA.y;',
+						'\tout[14] = conjA.z;',
+						'\tout[15] = conjA.w;',
+						'\tout[16] = invProd.x;',
+						'\tout[17] = invProd.y;',
+						'\tout[18] = invProd.z;',
+						'\tout[19] = invProd.w;',
+						'\tout[20] = invZero.x;',
+						'\tout[21] = invZero.y;',
+						'\tout[22] = invZero.z;',
+						'\tout[23] = invZero.w;',
+						'\tout[24] = composed.x;',
+						'\tout[25] = composed.y;',
+						'\tout[26] = composed.z;',
+						'\tout[27] = composed.w;',
+						'\tout[28] = rotVec.x;',
+						'\tout[29] = rotVec.y;',
+						'\tout[30] = rotVec.z;',
+						'\tout[31] = matVec.x;',
+						'\tout[32] = matVec.y;',
+						'\tout[33] = matVec.z;',
+						'\tout[34] = slerpMid.x;',
+						'\tout[35] = slerpMid.y;',
+						'\tout[36] = slerpMid.z;',
+						'\tout[37] = slerpMid.w;',
+						'\tout[38] = slerpNeg.x;',
+						'\tout[39] = slerpNeg.y;',
+						'\tout[40] = slerpNeg.z;',
+						'\tout[41] = slerpNeg.w;',
+						'\tout[42] = slerpNear.x;',
+						'\tout[43] = slerpNear.y;',
+						'\tout[44] = slerpNear.z;',
+						'\tout[45] = slerpNear.w;',
+						'\tout[46] = slerpAnti.x;',
+						'\tout[47] = slerpAnti.y;',
+						'\tout[48] = slerpAnti.z;',
+						'\tout[49] = slerpAnti.w;',
+						'\tout[50] = rtr[0].x;',
+						'\tout[51] = rtr[1].y;',
+						'\tout[52] = rtr[2].z;',
+						'\tout[53] = rtr[0].y;',
+					].join('\n'),
+				},
+				slots: { out: { access: 'read_write', element: 'f32' } },
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_QUATERNION],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [{ size: 64 * 4, words: [] }],
+				slots: { out: { buffer: 0, offset: 0, size: 64 * 4 } },
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 54 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const f = computeWGSLFloats(requireValue(res.batches[0]?.reads[0]))
+			const qA: readonly [number, number, number, number] = [
+				requireValue(f[0]),
+				requireValue(f[1]),
+				requireValue(f[2]),
+				requireValue(f[3]),
+			]
+			const qB: readonly [number, number, number, number] = [
+				requireValue(f[4]),
+				requireValue(f[5]),
+				requireValue(f[6]),
+				requireValue(f[7]),
+			]
+			expect(f.slice(8, 12)).toStrictEqual([0, 0, 0, 1])
+			expect(f.slice(12, 16)).toStrictEqual([-qA[0], -qA[1], -qA[2], qA[3]])
+			expect(
+				Math.hypot(
+					requireValue(f[16]),
+					requireValue(f[17]),
+					requireValue(f[18]),
+					requireValue(f[19]) - 1,
+				),
+			).toBeLessThan(1e-5)
+			expect(f.slice(20, 24)).toStrictEqual([0, 0, 0, 0])
+
+			const expectedComposed = multiplyWGSLQuaternion(qA, qB)
+			expect(
+				Math.max(...expectedComposed.map((val, i) => Math.abs(requireValue(f[24 + i]) - val))),
+			).toBeLessThan(1e-5)
+			const expectedRot = rotateWGSLVector(expectedComposed, [1.5, -2.25, 3.75])
+			expect(
+				Math.max(...expectedRot.map((val, i) => Math.abs(requireValue(f[28 + i]) - val))),
+			).toBeLessThan(1e-5)
+			expect(
+				Math.max(
+					...[0, 1, 2].map((i) => Math.abs(requireValue(f[31 + i]) - requireValue(f[28 + i]))),
+				),
+			).toBeLessThan(1e-5)
+
+			// Shortest-path slerp: slerp(qA, qB, 0.5) and slerp(qA, -qB, 0.5) represent identical rotations.
+			const mid = f.slice(34, 38)
+			const negMid = f.slice(38, 42)
+			expect(
+				Math.abs(
+					Math.hypot(
+						requireValue(mid[0]),
+						requireValue(mid[1]),
+						requireValue(mid[2]),
+						requireValue(mid[3]),
+					) - 1,
+				),
+			).toBeLessThan(1e-5)
+			expect(
+				Math.max(
+					...[0, 1, 2, 3].map((i) => Math.abs(requireValue(mid[i]) - requireValue(negMid[i]))),
+				),
+			).toBeLessThan(1e-5)
+
+			// Small-angle linear-normalized slerp and antipodal slerp stay unit-length.
+			expect(
+				Math.abs(
+					Math.hypot(
+						requireValue(f[42]),
+						requireValue(f[43]),
+						requireValue(f[44]),
+						requireValue(f[45]),
+					) - 1,
+				),
+			).toBeLessThan(1e-5)
+			expect(Math.max(...qA.map((val, i) => Math.abs(requireValue(f[46 + i]) - val)))).toBeLessThan(
+				1e-5,
+			)
+			expect(Math.abs(requireValue(f[50]) - 1)).toBeLessThan(1e-5)
+			expect(Math.abs(requireValue(f[51]) - 1)).toBeLessThan(1e-5)
+			expect(Math.abs(requireValue(f[52]) - 1)).toBeLessThan(1e-5)
+			expect(Math.abs(requireValue(f[53]))).toBeLessThan(1e-5)
+		})
+
+		it('executes all 9 WGSL_DUAL operations matching exact primal values and analytic tangents', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const prog = createWGSLProgram({
+				name: 'tier2DualSuite',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet a = vec2f(2.25, 1.75);',
+						'\tlet b = vec2f(1.5, -0.5);',
+						'\tlet mulD = multiplyDual(a, b);',
+						'\tlet divD = divideDual(a, b);',
+						'\tlet sqrtD = computeDualSqrt(a);',
+						'\tlet expD = computeDualExp(b);',
+						'\tlet logD = computeDualLog(a);',
+						'\tlet pow0 = computeDualPow(a, 0.0);',
+						'\tlet pow1 = computeDualPow(a, 1.0);',
+						'\tlet powG = computeDualPow(a, 2.5);',
+						'\tlet sinD = computeDualSin(b);',
+						'\tlet cosD = computeDualCos(b);',
+						'\tlet sigD = computeDualSigmoid(vec2f(-0.75, 1.25));',
+						'\tlet chain = computeDualSigmoid(divideDual(multiplyDual(computeDualSin(computeDualExp(vec2f(0.4, 1.0))), computeDualSqrt(vec2f(0.4, 1.0))), computeDualLog(vec2f(2.4, 1.0))));',
+						'\tout[0] = mulD.x; out[1] = mulD.y;',
+						'\tout[2] = divD.x; out[3] = divD.y;',
+						'\tout[4] = sqrtD.x; out[5] = sqrtD.y;',
+						'\tout[6] = expD.x; out[7] = expD.y;',
+						'\tout[8] = logD.x; out[9] = logD.y;',
+						'\tout[10] = pow0.x; out[11] = pow0.y;',
+						'\tout[12] = pow1.x; out[13] = pow1.y;',
+						'\tout[14] = powG.x; out[15] = powG.y;',
+						'\tout[16] = sinD.x; out[17] = sinD.y;',
+						'\tout[18] = cosD.x; out[19] = cosD.y;',
+						'\tout[20] = sigD.x; out[21] = sigD.y;',
+						'\tout[22] = chain.x; out[23] = chain.y;',
+					].join('\n'),
+				},
+				slots: { out: { access: 'read_write', element: 'f32' } },
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_DUAL],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [{ size: 32 * 4, words: [] }],
+				slots: { out: { buffer: 0, offset: 0, size: 32 * 4 } },
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 24 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const f = computeWGSLFloats(requireValue(res.batches[0]?.reads[0]))
+			const ax = 2.25
+			const ad = 1.75
+			const bx = 1.5
+			const bd = -0.5
+			const sigVal = 1 / (1 + Math.exp(0.75))
+			const u = 0.4
+			const expU = Math.exp(u)
+			const sinExp = Math.sin(expU)
+			const sqrtU = Math.sqrt(u)
+			const logU2 = Math.log(u + 2)
+			const num = sinExp * sqrtU
+			const dNum = Math.cos(expU) * expU * sqrtU + sinExp / (2 * sqrtU)
+			const quo = num / logU2
+			const dQuo = (dNum - quo / (u + 2)) / logU2
+			const chainPrimal = 1 / (1 + Math.exp(-quo))
+			const chainTangent = chainPrimal * (1 - chainPrimal) * dQuo
+			const expected = [
+				ax * bx,
+				ax * bd + ad * bx,
+				ax / bx,
+				(ad - (ax / bx) * bd) / bx,
+				Math.sqrt(ax),
+				ad / (2 * Math.sqrt(ax)),
+				Math.exp(bx),
+				Math.exp(bx) * bd,
+				Math.log(ax),
+				ad / ax,
+				1,
+				0,
+				ax,
+				ad,
+				ax ** 2.5,
+				2.5 * ax ** 1.5 * ad,
+				Math.sin(bx),
+				Math.cos(bx) * bd,
+				Math.cos(bx),
+				-Math.sin(bx) * bd,
+				sigVal,
+				sigVal * (1 - sigVal) * 1.25,
+				chainPrimal,
+				chainTangent,
+			]
+			expect(
+				Math.max(...expected.map((val, i) => Math.abs(requireValue(f[i]) - val))),
+			).toBeLessThan(1e-5)
+		})
+
+		it('executes WGSL_MATRIX inversions, partial-pivoted solve, and SPD and non-SPD Cholesky factorization', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const m3ColMajor: readonly [
+				number,
+				number,
+				number,
+				number,
+				number,
+				number,
+				number,
+				number,
+				number,
+			] = [1, 0, 5, 2, 1, 6, 3, 4, 0]
+			const prog = createWGSLProgram({
+				name: 'tier2MatrixSuite',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet m2 = mat2x2f(vec2f(4.0, 2.0), vec2f(7.0, 6.0));',
+						'\tlet p2 = m2 * invertMatrix2(m2);',
+						'\tlet m3 = mat3x3f(vec3f(1.0, 0.0, 5.0), vec3f(2.0, 1.0, 6.0), vec3f(3.0, 4.0, 0.0));',
+						'\tlet inv3 = invertMatrix3(m3);',
+						'\tlet p3 = m3 * inv3;',
+						'\tlet m4 = mat4x4f(',
+						'\t\tvec4f(2.0, 1.0, 0.0, 3.0),',
+						'\t\tvec4f(1.0, 3.0, 2.0, -1.0),',
+						'\t\tvec4f(0.0, -1.0, 4.0, 2.0),',
+						'\t\tvec4f(1.0, 2.0, -1.0, 5.0),',
+						'\t);',
+						'\tlet p4 = m4 * invertMatrix4(m4);',
+						// Pivot test 1: M[0][0] == 0 forces row swap in column 0.
+						'\tlet mp1 = mat3x3f(vec3f(0.0, 2.0, 1.0), vec3f(3.0, 1.0, 4.0), vec3f(1.0, -1.0, 2.0));',
+						'\tlet x1 = solveMatrix3(mp1, mp1 * vec3f(1.5, -2.0, 3.5));',
+						// Pivot test 2: M[0][0] == 0 and second column swap required.
+						'\tlet mp2 = mat3x3f(vec3f(0.0, 0.0, 2.0), vec3f(0.0, 3.0, 1.0), vec3f(5.0, 1.0, 4.0));',
+						'\tlet x2 = solveMatrix3(mp2, mp2 * vec3f(-1.0, 2.5, 4.0));',
+						// SPD Cholesky A = [[4, 2, -2], [2, 10, 4], [-2, 4, 9]]
+						'\tlet spd = mat3x3f(vec3f(4.0, 2.0, -2.0), vec3f(2.0, 10.0, 4.0), vec3f(-2.0, 4.0, 9.0));',
+						'\tlet lMat = factorCholesky3(spd);',
+						'\tlet recon = lMat * transpose(lMat);',
+						// Non-SPD inputs failing at a00, d11, and d22.
+						'\tlet bad0 = factorCholesky3(mat3x3f(vec3f(-1.0, 0.0, 0.0), vec3f(0.0, 2.0, 0.0), vec3f(0.0, 0.0, 2.0)));',
+						'\tlet bad1 = factorCholesky3(mat3x3f(vec3f(1.0, 2.0, 0.0), vec3f(2.0, 1.0, 0.0), vec3f(0.0, 0.0, 2.0)));',
+						'\tlet bad2 = factorCholesky3(mat3x3f(vec3f(4.0, 2.0, 2.0), vec3f(2.0, 5.0, 3.0), vec3f(2.0, 3.0, 1.0)));',
+						'\tout[0] = bitcast<u32>(p2[0].x); out[1] = bitcast<u32>(p2[0].y);',
+						'\tout[2] = bitcast<u32>(p2[1].x); out[3] = bitcast<u32>(p2[1].y);',
+						'\tfor (var c = 0u; c < 3u; c += 1u) {',
+						'\t\tout[4u + c * 3u] = bitcast<u32>(inv3[c].x);',
+						'\t\tout[5u + c * 3u] = bitcast<u32>(inv3[c].y);',
+						'\t\tout[6u + c * 3u] = bitcast<u32>(inv3[c].z);',
+						'\t\tout[13u + c * 3u] = bitcast<u32>(p3[c].x);',
+						'\t\tout[14u + c * 3u] = bitcast<u32>(p3[c].y);',
+						'\t\tout[15u + c * 3u] = bitcast<u32>(p3[c].z);',
+						'\t}',
+						'\tfor (var c = 0u; c < 4u; c += 1u) {',
+						'\t\tout[22u + c * 4u] = bitcast<u32>(p4[c].x);',
+						'\t\tout[23u + c * 4u] = bitcast<u32>(p4[c].y);',
+						'\t\tout[24u + c * 4u] = bitcast<u32>(p4[c].z);',
+						'\t\tout[25u + c * 4u] = bitcast<u32>(p4[c].w);',
+						'\t}',
+						'\tout[38] = bitcast<u32>(x1.x); out[39] = bitcast<u32>(x1.y); out[40] = bitcast<u32>(x1.z);',
+						'\tout[41] = bitcast<u32>(x2.x); out[42] = bitcast<u32>(x2.y); out[43] = bitcast<u32>(x2.z);',
+						'\tout[44] = bitcast<u32>(lMat[1].x); out[45] = bitcast<u32>(lMat[2].x); out[46] = bitcast<u32>(lMat[2].y);',
+						'\tfor (var c = 0u; c < 3u; c += 1u) {',
+						'\t\tout[47u + c * 3u] = bitcast<u32>(recon[c].x);',
+						'\t\tout[48u + c * 3u] = bitcast<u32>(recon[c].y);',
+						'\t\tout[49u + c * 3u] = bitcast<u32>(recon[c].z);',
+						'\t}',
+						'\tout[56] = bitcast<u32>(bad0[0].x); out[57] = bitcast<u32>(bad0[1].y); out[58] = bitcast<u32>(bad0[2].z);',
+						'\tout[59] = bitcast<u32>(bad1[0].x); out[60] = bitcast<u32>(bad1[1].y); out[61] = bitcast<u32>(bad1[2].z);',
+						'\tout[62] = bitcast<u32>(bad2[0].x); out[63] = bitcast<u32>(bad2[1].y); out[64] = bitcast<u32>(bad2[2].z);',
+					].join('\n'),
+				},
+				slots: { out: { access: 'read_write', element: 'u32' } },
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_MATRIX],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [{ size: 68 * 4, words: [] }],
+				slots: { out: { buffer: 0, offset: 0, size: 68 * 4 } },
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 65 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const words = requireValue(res.batches[0]?.reads[0])
+			const f = computeWGSLFloats(words)
+
+			expect(measureMaxAbsError(f.slice(0, 4), [1, 0, 0, 1])).toBeLessThan(1e-5)
+			expect(measureMaxAbsError(f.slice(4, 13), [...invertWGSLMatrix3(m3ColMajor)])).toBeLessThan(
+				1e-4,
+			)
+			expect(measureMaxAbsError(f.slice(13, 22), [1, 0, 0, 0, 1, 0, 0, 0, 1])).toBeLessThan(1e-4)
+			expect(
+				measureMaxAbsError(f.slice(22, 38), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+			).toBeLessThan(1e-4)
+			expect(measureMaxAbsError(f.slice(38, 44), [1.5, -2, 3.5, -1, 2.5, 4])).toBeLessThan(1e-4)
+			expect(f.slice(44, 47)).toStrictEqual([0, 0, 0])
+			expect(measureMaxAbsError(f.slice(47, 56), [4, 2, -2, 2, 10, 4, -2, 4, 9])).toBeLessThan(1e-5)
+			expect(words.slice(56, 65).every((word) => (word & 0x7fff_ffff) > 0x7f80_0000)).toBe(true)
+		})
+
+		it('executes WGSL_MORTON 2D and 3D encode and decode bit-identically against TypeScript twins', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const pts2: ReadonlyArray<readonly [number, number]> = [
+				[0, 0],
+				[1, 0],
+				[0, 1],
+				[1, 2],
+				[0xffff, 0],
+				[0, 0xffff],
+				[0xffff, 0xffff],
+				[0xaaaa, 0x5555],
+				[0x1234, 0xfedc],
+				[32_768, 16_384],
+			]
+			const pts3: ReadonlyArray<readonly [number, number, number]> = [
+				[0, 0, 0],
+				[1, 0, 0],
+				[0, 1, 0],
+				[0, 0, 1],
+				[1, 2, 3],
+				[1023, 0, 0],
+				[0, 1023, 0],
+				[0, 0, 1023],
+				[1023, 1023, 1023],
+				[0x2aa, 0x155, 0x3c3],
+			]
+			const inputWords = [
+				...pts2.flatMap(([x, y]) => [x, y]),
+				...pts3.flatMap(([x, y, z]) => [x, y, z]),
+			]
+			const prog = createWGSLProgram({
+				name: 'tier2MortonSuite',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tfor (var i = 0u; i < 10u; i += 1u) {',
+						'\t\tlet p2 = vec2u(src[i * 2u], src[i * 2u + 1u]);',
+						'\t\tlet c2 = encodeMorton2(p2);',
+						'\t\tlet d2 = decodeMorton2(c2);',
+						'\t\tout[i * 3u] = c2;',
+						'\t\tout[i * 3u + 1u] = d2.x;',
+						'\t\tout[i * 3u + 2u] = d2.y;',
+						'\t}',
+						'\tfor (var i = 0u; i < 10u; i += 1u) {',
+						'\t\tlet base = 20u + i * 3u;',
+						'\t\tlet p3 = vec3u(src[base], src[base + 1u], src[base + 2u]);',
+						'\t\tlet c3 = encodeMorton3(p3);',
+						'\t\tlet d3 = decodeMorton3(c3 | 0xc0000000u);',
+						'\t\tout[30u + i * 4u] = c3;',
+						'\t\tout[30u + i * 4u + 1u] = d3.x;',
+						'\t\tout[30u + i * 4u + 2u] = d3.y;',
+						'\t\tout[30u + i * 4u + 3u] = d3.z;',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_MORTON],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: inputWords.length * 4, words: inputWords },
+					{ size: 72 * 4, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: inputWords.length * 4 },
+					out: { buffer: 1, offset: 0, size: 72 * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: 10 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: 70 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const out = requireValue(res.batches[0]?.reads[0])
+			const expected2 = pts2.flatMap(([x, y]) => {
+				const code = encodeWGSLMorton2(x, y)
+				const [dx, dy] = decodeWGSLMorton2(code)
+				return [code, dx, dy]
+			})
+			const expected3 = pts3.flatMap(([x, y, z]) => {
+				const code = encodeWGSLMorton3(x, y, z)
+				const [dx, dy, dz] = decodeWGSLMorton3((code | 0xc000_0000) >>> 0)
+				return [code, dx, dy, dz]
+			})
+			expect(out.slice(0, 30)).toStrictEqual(expected2)
+			expect(out.slice(30, 70)).toStrictEqual(expected3)
+		})
+
+		it('executes exhaustive 0..255 WGSL_FP8 scalar and quad sweeps with zero bit mismatches against TypeScript twins', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const edgeFloats = [
+				0,
+				-0,
+				2 ** -10,
+				-(2 ** -10),
+				2 ** -10 + 2 ** -20,
+				3 * 2 ** -10,
+				15 * 2 ** -10,
+				2 ** -17,
+				-(2 ** -17),
+				2 ** -17 + 2 ** -25,
+				3 * 2 ** -17,
+				7 * 2 ** -17,
+				416,
+				431.9,
+				432,
+				448,
+				-448,
+				500,
+				-500,
+				57_344,
+				61_439,
+				61_440,
+				-61_440,
+				Number.POSITIVE_INFINITY,
+				Number.NEGATIVE_INFINITY,
+				Number.NaN,
+			]
+			const edgeFloatWords = computeWGSLWords(edgeFloats)
+			const prog = createWGSLProgram({
+				name: 'tier2Fp8Sweep',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: [
+						'\tlet b = invocation.local_invocation_index;',
+						'\tlet w4 = widenE4M3(b);',
+						'\tlet n4 = narrowE4M3(w4);',
+						'\tlet w5 = widenE5M2(b);',
+						'\tlet n5 = narrowE5M2(w5);',
+						'\tout[b] = bitcast<u32>(w4);',
+						'\tout[256u + b] = n4;',
+						'\tout[512u + b] = bitcast<u32>(w5);',
+						'\tout[768u + b] = n5;',
+						'\tif (b < 64u) {',
+						'\t\tlet base = b * 4u;',
+						'\t\tlet packed = base | ((base + 1u) << 8u) | ((base + 2u) << 16u) | ((base + 3u) << 24u);',
+						'\t\tlet q4 = widenE4M3Quad(packed);',
+						'\t\tlet q5 = widenE5M2Quad(packed);',
+						'\t\tout[1024u + b] = narrowE4M3Quad(q4);',
+						'\t\tout[1088u + b] = narrowE5M2Quad(q5);',
+						'\t\tout[1152u + base] = bitcast<u32>(q4.x);',
+						'\t\tout[1152u + base + 1u] = bitcast<u32>(q4.y);',
+						'\t\tout[1152u + base + 2u] = bitcast<u32>(q4.z);',
+						'\t\tout[1152u + base + 3u] = bitcast<u32>(q4.w);',
+						'\t\tout[1408u + base] = bitcast<u32>(q5.x);',
+						'\t\tout[1408u + base + 1u] = bitcast<u32>(q5.y);',
+						'\t\tout[1408u + base + 2u] = bitcast<u32>(q5.z);',
+						'\t\tout[1408u + base + 3u] = bitcast<u32>(q5.w);',
+						'\t}',
+						'\tif (b < shape.count) {',
+						'\t\tlet v = bitcast<f32>(edges[b]);',
+						'\t\tedgeOut[b] = narrowE4M3(v);',
+						'\t\tedgeOut[shape.count + b] = narrowE5M2(v);',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					edges: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+					edgeOut: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_FP8],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: edgeFloatWords.length * 4, words: edgeFloatWords },
+					{ size: 1664 * 4, words: [] },
+					{ size: edgeFloatWords.length * 8, words: [] },
+				],
+				slots: {
+					edges: { buffer: 0, offset: 0, size: edgeFloatWords.length * 4 },
+					out: { buffer: 1, offset: 0, size: 1664 * 4 },
+					edgeOut: { buffer: 2, offset: 0, size: edgeFloatWords.length * 8 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: edgeFloats.length }, grid: [1, 1, 1] }],
+						reads: [
+							{ buffer: 1, offset: 0, count: 1664 },
+							{ buffer: 2, offset: 0, count: edgeFloats.length * 2 },
+						],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const out = requireValue(res.batches[0]?.reads[0])
+			const widen4 = out.slice(0, 256)
+			const narrow4 = out.slice(256, 512)
+			const widen5 = out.slice(512, 768)
+			const narrow5 = out.slice(768, 1024)
+			const quadNarrow4 = out.slice(1024, 1088)
+			const quadNarrow5 = out.slice(1088, 1152)
+			const quadWiden4 = out.slice(1152, 1408)
+			const quadWiden5 = out.slice(1408, 1664)
+
+			expect(quadWiden4).toStrictEqual(widen4)
+			expect(quadWiden5).toStrictEqual(widen5)
+			const mismatches = Array.from({ length: 256 }, (_, b) => b).filter((b) => {
+				const isE4NaN = b === 0x7f || b === 0xff
+				const isE5NaN = (b & 0x7c) === 0x7c && (b & 0x03) !== 0
+				const w4Word = requireValue(widen4[b])
+				const w5Word = requireValue(widen5[b])
+				const e4WidenOk = isE4NaN
+					? (w4Word & 0x7fff_ffff) > 0x7f80_0000
+					: w4Word === requireValue(computeWGSLWords([widenWGSLE4M3(b)])[0])
+				const e4NarrowOk =
+					requireValue(narrow4[b]) === (isE4NaN ? b : narrowWGSLE4M3(widenWGSLE4M3(b)))
+				const e5WidenOk = isE5NaN
+					? (w5Word & 0x7fff_ffff) > 0x7f80_0000
+					: w5Word === requireValue(computeWGSLWords([widenWGSLE5M2(b)])[0])
+				const e5NarrowOk =
+					requireValue(narrow5[b]) === (isE5NaN ? b | 0x02 : narrowWGSLE5M2(widenWGSLE5M2(b)))
+				return !(e4WidenOk && e4NarrowOk && e5WidenOk && e5NarrowOk)
+			})
+			expect(mismatches).toStrictEqual([])
+			expect(quadNarrow4).toStrictEqual(
+				Array.from(
+					{ length: 64 },
+					(_, q) =>
+						(requireValue(narrow4[q * 4]) |
+							(requireValue(narrow4[q * 4 + 1]) << 8) |
+							(requireValue(narrow4[q * 4 + 2]) << 16) |
+							(requireValue(narrow4[q * 4 + 3]) << 24)) >>>
+						0,
+				),
+			)
+			expect(quadNarrow5).toStrictEqual(
+				Array.from(
+					{ length: 64 },
+					(_, q) =>
+						(requireValue(narrow5[q * 4]) |
+							(requireValue(narrow5[q * 4 + 1]) << 8) |
+							(requireValue(narrow5[q * 4 + 2]) << 16) |
+							(requireValue(narrow5[q * 4 + 3]) << 24)) >>>
+						0,
+				),
+			)
+
+			const edgeOut = requireValue(res.batches[0]?.reads[1])
+			expect(edgeOut.slice(0, edgeFloats.length)).toStrictEqual(edgeFloats.map(narrowWGSLE4M3))
+			expect(edgeOut.slice(edgeFloats.length, edgeFloats.length * 2)).toStrictEqual(
+				edgeFloats.map(narrowWGSLE5M2),
+			)
+		})
+
+		it('executes WGSL_QUASI samplers including index 0xffffffffu strictly inside [0, 1) matching TypeScript twins', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const indices = [
+				0,
+				1,
+				2,
+				3,
+				4,
+				5,
+				6,
+				7,
+				15,
+				16,
+				17,
+				255,
+				1024,
+				65_535,
+				3 ** 20 - 1,
+				0x7fff_ffff,
+				0xffff_fffe,
+				0xffff_ffff,
+			]
+			const prog = createWGSLProgram({
+				name: 'tier2QuasiSuite',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet i = invocation.local_invocation_index;',
+						'\tif (i < shape.count) {',
+						'\t\tlet idx = src[i];',
+						'\t\tlet dst = i * 13u;',
+						'\t\tout[dst] = bitcast<u32>(sampleVanDerCorput(idx));',
+						'\t\tout[dst + 1u] = bitcast<u32>(sampleHalton(idx, 2u));',
+						'\t\tout[dst + 2u] = bitcast<u32>(sampleHalton(idx, 3u));',
+						'\t\tout[dst + 3u] = bitcast<u32>(sampleHalton(idx, 5u));',
+						'\t\tout[dst + 4u] = bitcast<u32>(sampleHalton(idx, 7u));',
+						'\t\tout[dst + 5u] = bitcast<u32>(sampleHalton(idx, 1u));',
+						'\t\tlet p2 = samplePlastic2(idx);',
+						'\t\tout[dst + 6u] = bitcast<u32>(p2.x);',
+						'\t\tout[dst + 7u] = bitcast<u32>(p2.y);',
+						'\t\tlet p3 = samplePlastic3(idx);',
+						'\t\tout[dst + 8u] = bitcast<u32>(p3.x);',
+						'\t\tout[dst + 9u] = bitcast<u32>(p3.y);',
+						'\t\tout[dst + 10u] = bitcast<u32>(p3.z);',
+						'\t\tlet s2 = sampleSobol2(idx);',
+						'\t\tout[dst + 11u] = bitcast<u32>(s2.x);',
+						'\t\tout[dst + 12u] = bitcast<u32>(s2.y);',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_QUASI],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: indices.length * 4, words: indices },
+					{ size: indices.length * 13 * 4, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: indices.length * 4 },
+					out: { buffer: 1, offset: 0, size: indices.length * 13 * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: indices.length }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: indices.length * 13 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const outWords = requireValue(res.batches[0]?.reads[0])
+			const outFloats = computeWGSLFloats(outWords)
+			expect(outFloats.every((value) => value >= 0 && value < 1)).toBe(true)
+
+			const checks = indices.map((idx, row) => {
+				const base = row * 13
+				const vdc = requireValue(outFloats[base])
+				const h2 = requireValue(outFloats[base + 1])
+				const h3Word = requireValue(outWords[base + 2])
+				const h5Word = requireValue(outWords[base + 3])
+				const h7Word = requireValue(outWords[base + 4])
+				const hBad = requireValue(outFloats[base + 5])
+				const p2 = [requireValue(outFloats[base + 6]), requireValue(outFloats[base + 7])]
+				const p3 = [
+					requireValue(outFloats[base + 8]),
+					requireValue(outFloats[base + 9]),
+					requireValue(outFloats[base + 10]),
+				]
+				const s2 = [requireValue(outFloats[base + 11]), requireValue(outFloats[base + 12])]
+				const expectedP3 = [0xd1b5_4a33, 0xabc9_8389, 0x8cb9_2ba7].map(
+					(step) => ((0x8000_0000 + Math.imul(idx, step)) >>> 8) * 5.960_464_477_539_063e-8,
+				)
+				return {
+					vdcExact: vdc === sampleWGSLHalton(idx, 2) && h2 === vdc,
+					h3Ulp: measureFloatUlp(h3Word, sampleWGSLHalton(idx, 3)),
+					h5Ulp: measureFloatUlp(h5Word, sampleWGSLHalton(idx, 5)),
+					h7Ulp: measureFloatUlp(h7Word, sampleWGSLHalton(idx, 7)),
+					hBadZero: hBad === 0,
+					p2Exact: p2[0] === sampleWGSLPlastic2(idx)[0] && p2[1] === sampleWGSLPlastic2(idx)[1],
+					p3Exact: p3[0] === expectedP3[0] && p3[1] === expectedP3[1] && p3[2] === expectedP3[2],
+					s2Exact: s2[0] === sampleWGSLSobol2(idx)[0] && s2[1] === sampleWGSLSobol2(idx)[1],
+				}
+			})
+			expect(checks.every((entry) => entry.vdcExact)).toBe(true)
+			expect(Math.max(...checks.map((entry) => entry.h3Ulp))).toBeLessThanOrEqual(1)
+			expect(Math.max(...checks.map((entry) => entry.h5Ulp))).toBeLessThanOrEqual(1)
+			expect(Math.max(...checks.map((entry) => entry.h7Ulp))).toBeLessThanOrEqual(1)
+			expect(checks.every((entry) => entry.hBadZero)).toBe(true)
+			expect(checks.every((entry) => entry.p2Exact)).toBe(true)
+			expect(checks.every((entry) => entry.p3Exact)).toBe(true)
+			expect(checks.every((entry) => entry.s2Exact)).toBe(true)
+
+			// Explicit 0xffffffff edge vector strictly in [0, 1).
+			const maxRow = outFloats.slice((indices.length - 1) * 13, indices.length * 13)
+			expect(maxRow.every((value) => value >= 0 && value < 1)).toBe(true)
+		})
+	})
+
+	describe('tier 2 parallel compute collectives on Dawn', () => {
+		it('executes partitioned createWGSLSort and createWGSLPairSort at widths 32 and 64 on 1D and 2D workgroups of 256', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = {
+				src: { access: 'read', element: 'u32' },
+				idx: { access: 'read', element: 'u32' },
+				out: { access: 'read_write', element: 'u32' },
+			} as const
+			const inputWords = Array.from({ length: 256 }, (_, lane) => {
+				const part = lane >> 5
+				const k = lane & 31
+				if (k === 0) return 0x7fc0_0001
+				if (k === 1) return 0x8000_0000
+				if (k === 2) return 0x0000_0000
+				if (k === 3) return 0xff80_0000
+				if (k === 4) return 0x7f80_0000
+				if (k === 5) return 0x0000_0001
+				if (k === 6) return 0x8000_0001
+				if (k === 10 || k === 22) return requireValue(computeWGSLWords([3.5])[0])
+				return requireValue(
+					computeWGSLWords([((k * 17 + part * 7) % 23) - 11 + (part % 2 === 0 ? 0.25 : -0.25)])[0],
+				)
+			})
+			const inputIndices = Array.from({ length: 256 }, (_, lane) => (255 - lane) * 3 + 1)
+
+			for (const width of [32, 64] as const) {
+				const sortAsc = createWGSLSort({
+					workgroup: 256,
+					width,
+					order: 'ascending',
+					element: 'f32',
+				})
+				const sortDesc = createWGSLSort({
+					workgroup: 256,
+					width,
+					order: 'descending',
+					element: 'f32',
+				})
+				const pairAsc = createWGSLPairSort({
+					workgroup: 256,
+					width,
+					order: 'ascending',
+					element: 'f32',
+				})
+				const pairDesc = createWGSLPairSort({
+					workgroup: 256,
+					width,
+					order: 'descending',
+					element: 'f32',
+				})
+				const entrySource = [
+					'\tlet l = invocation.local_invocation_index;',
+					'\tlet v = bitcast<f32>(src[l]);',
+					'\tlet ix = idx[l];',
+					`\tlet sa = ${sortAsc.name}(invocation, dispatch, v);`,
+					`\tlet sd = ${sortDesc.name}(invocation, dispatch, v);`,
+					`\tlet pa = ${pairAsc.name}(invocation, dispatch, v, ix);`,
+					`\tlet pd = ${pairDesc.name}(invocation, dispatch, v, ix);`,
+					'\tout[l] = bitcast<u32>(sa);',
+					'\tout[256u + l] = bitcast<u32>(sd);',
+					'\tout[512u + l] = bitcast<u32>(pa.value);',
+					'\tout[768u + l] = pa.index;',
+					'\tout[1024u + l] = bitcast<u32>(pd.value);',
+					'\tout[1280u + l] = pd.index;',
+				].join('\n')
+				const prog1D = createWGSLProgram({
+					name: `partSort1DW${width}`,
+					entry: { name: 'main', size: [256, 1, 1], source: entrySource },
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [sortAsc, sortDesc, pairAsc, pairDesc],
+				})
+				const prog2D = createWGSLProgram({
+					name: `partSort2DW${width}`,
+					entry: { name: 'main', size: [16, 16, 1], source: entrySource },
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [sortAsc, sortDesc, pairAsc, pairDesc],
+				})
+				const res1D = await evaluateDawnProgram(
+					page,
+					{
+						program: prog1D,
+						options: { extensions: { subgroups: true } },
+						buffers: [
+							{ size: 1024, words: inputWords },
+							{ size: 1024, words: inputIndices },
+							{ size: 1536 * 4, words: [] },
+						],
+						slots: {
+							src: { buffer: 0, offset: 0, size: 1024 },
+							idx: { buffer: 1, offset: 0, size: 1024 },
+							out: { buffer: 2, offset: 0, size: 1536 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: 256 }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 2, offset: 0, count: 1536 }],
+							},
+						],
+					},
+					['subgroups'],
+				)
+				const res2D = await evaluateDawnProgram(
+					page,
+					{
+						program: prog2D,
+						options: { extensions: { subgroups: true } },
+						buffers: [
+							{ size: 1024, words: inputWords },
+							{ size: 1024, words: inputIndices },
+							{ size: 1536 * 4, words: [] },
+						],
+						slots: {
+							src: { buffer: 0, offset: 0, size: 1024 },
+							idx: { buffer: 1, offset: 0, size: 1024 },
+							out: { buffer: 2, offset: 0, size: 1536 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: 256 }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 2, offset: 0, count: 1536 }],
+							},
+						],
+					},
+					['subgroups'],
+				)
+				expect(res1D.failure).toBeUndefined()
+				expect(res1D.error).toBeUndefined()
+				expect(res2D.failure).toBeUndefined()
+				expect(res2D.error).toBeUndefined()
+				const out1D = requireValue(res1D.batches[0]?.reads[0])
+				const out2D = requireValue(res2D.batches[0]?.reads[0])
+				expect(out1D).toStrictEqual(out2D)
+
+				const expectedSortAsc = sortPartitionedFloatsReference(inputWords, width, 'ascending')
+				const expectedSortDesc = sortPartitionedFloatsReference(inputWords, width, 'descending')
+				const expectedPairAsc = sortPartitionedPairsReference(
+					inputWords,
+					inputIndices,
+					width,
+					'ascending',
+				)
+				const expectedPairDesc = sortPartitionedPairsReference(
+					inputWords,
+					inputIndices,
+					width,
+					'descending',
+				)
+				expect(out1D.slice(0, 256)).toStrictEqual(expectedSortAsc)
+				expect(out1D.slice(256, 512)).toStrictEqual(expectedSortDesc)
+				expect(out1D.slice(512, 768)).toStrictEqual(expectedPairAsc.map((item) => item.word))
+				expect(out1D.slice(768, 1024)).toStrictEqual(expectedPairAsc.map((item) => item.index))
+				expect(out1D.slice(1024, 1280)).toStrictEqual(expectedPairDesc.map((item) => item.word))
+				expect(out1D.slice(1280, 1536)).toStrictEqual(expectedPairDesc.map((item) => item.index))
+			}
+		})
+
+		it('executes createWGSLCompact and createWGSLPartition across 1D ballot, 2D remapped ballot, and base fallback', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(
+				!adapter.subgroups.supported || !adapter.languages.includes('subgroup_id'),
+				'adapter lacks subgroups or subgroup_id support',
+			)
+			const shape = createWGSLStruct('Shape', { mode: 'u32' })
+			const slots = { out: { access: 'read_write', element: 'u32' } } as const
+			const configs = [
+				{ workgroup: 64 as const, size: [64, 1, 1] as const, subgroups: true },
+				{ workgroup: 64 as const, size: [64, 1, 1] as const, subgroups: false },
+				{ workgroup: 256 as const, size: [256, 1, 1] as const, subgroups: true },
+				{ workgroup: 256 as const, size: [16, 16, 1] as const, subgroups: true },
+				{ workgroup: 256 as const, size: [256, 1, 1] as const, subgroups: false },
+			] as const
+
+			for (const { workgroup, size, subgroups } of configs) {
+				const compact = createWGSLCompact({ workgroup })
+				const partition = createWGSLPartition({ workgroup })
+				const prog = createWGSLProgram({
+					name: `compactPart_${workgroup}_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tvar keep = false;',
+							'\tif (shape.mode == 1u) {',
+							'\t\tkeep = true;',
+							'\t} else if (shape.mode == 2u) {',
+							'\t\tkeep = (l & 1u) == 0u;',
+							'\t} else if (shape.mode == 3u) {',
+							`\t\tkeep = (l == ${workgroup - 1}u) || ((l % 7u) == 0u && l < 90u) || (l >= 128u && l < 135u);`,
+							'\t}',
+							`\tlet comp = ${compact.name}(invocation, dispatch, keep);`,
+							`\tlet part = ${partition.name}(invocation, dispatch, keep);`,
+							'\tout[l] = comp.offset;',
+							`\tout[${workgroup}u + l] = comp.total;`,
+							`\tout[${workgroup * 2}u + l] = part.offset;`,
+							`\tout[${workgroup * 3}u + l] = part.pivot;`,
+							`\tout[${workgroup * 4}u + part.offset] = l;`,
+						].join('\n'),
+					},
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [compact, partition],
+				})
+				const totalWords = workgroup * 5
+				const res = await evaluateDawnProgram(
+					page,
+					{
+						program: prog,
+						options: { extensions: { subgroups } },
+						buffers: [{ size: totalWords * 4, words: [] }],
+						slots: { out: { buffer: 0, offset: 0, size: totalWords * 4 } },
+						batches: [0, 1, 2, 3].map((mode) => ({
+							steps: [{ values: { mode }, grid: [1, 1, 1] as const }],
+							reads: [{ buffer: 0, offset: 0, count: totalWords }],
+						})),
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(res.failure).toBeUndefined()
+				expect(res.error).toBeUndefined()
+
+				for (const mode of [0, 1, 2, 3] as const) {
+					const out = requireValue(res.batches[mode]?.reads[0])
+					const keeps = Array.from({ length: workgroup }, (_, l) =>
+						mode === 0
+							? false
+							: mode === 1
+								? true
+								: mode === 2
+									? (l & 1) === 0
+									: l === workgroup - 1 || (l % 7 === 0 && l < 90) || (l >= 128 && l < 135),
+					)
+					const total = keeps.filter(Boolean).length
+					const ranks = keeps.reduce<readonly number[]>(
+						(acc, _, i) => [
+							...acc,
+							i === 0 ? 0 : requireValue(acc[i - 1]) + (requireValue(keeps[i - 1]) ? 1 : 0),
+						],
+						[],
+					)
+					const partOffsets = keeps.map((keep, l) =>
+						keep ? requireValue(ranks[l]) : total + (l - requireValue(ranks[l])),
+					)
+					const expectedScatter = [
+						...keeps.flatMap((keep, l) => (keep ? [l] : [])),
+						...keeps.flatMap((keep, l) => (keep ? [] : [l])),
+					]
+					expect(out.slice(0, workgroup)).toStrictEqual(ranks)
+					expect(out.slice(workgroup, workgroup * 2)).toStrictEqual(
+						Array.from({ length: workgroup }, () => total),
+					)
+					expect(out.slice(workgroup * 2, workgroup * 3)).toStrictEqual(partOffsets)
+					expect(out.slice(workgroup * 3, workgroup * 4)).toStrictEqual(
+						Array.from({ length: workgroup }, () => total),
+					)
+					expect(out.slice(workgroup * 4, workgroup * 5)).toStrictEqual(expectedScatter)
+				}
+			}
+		})
+
+		it('refuses direct barrier control flow on Compact/Partition struct fields with COMPILE and succeeds when reloaded via workgroupUniformLoad (R7)', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(
+				!adapter.subgroups.supported || !adapter.languages.includes('subgroup_id'),
+				'adapter lacks subgroups or subgroup_id support',
+			)
+			const shape = createWGSLStruct('Shape', { mode: 'u32' })
+			const slots = { out: { access: 'read_write', element: 'u32' } } as const
+			const compact = createWGSLCompact({ workgroup: 64 })
+			const partition = createWGSLPartition({ workgroup: 64 })
+
+			// Negative controls: branching directly on r.total / r.pivot before workgroupBarrier() fails Tint uniformity analysis.
+			for (const subgroups of [true, false] as const) {
+				for (const entry of [
+					{
+						label: 'compact',
+						fragment: compact,
+						field: 'total',
+					},
+					{
+						label: 'partition',
+						fragment: partition,
+						field: 'pivot',
+					},
+				] as const) {
+					const negative = createWGSLProgram({
+						name: `${entry.label}UniformityNeg_${subgroups ? 'sg' : 'base'}`,
+						entry: {
+							name: 'main',
+							size: [64, 1, 1],
+							source: [
+								'\tlet l = invocation.local_invocation_index;',
+								'\tlet keep = shape.mode == 1u && (l & 1u) == 0u;',
+								`\tlet r = ${entry.fragment.name}(invocation, dispatch, keep);`,
+								`\tif (r.${entry.field} == 0u) {`,
+								'\t\treturn;',
+								'\t}',
+								'\tworkgroupBarrier();',
+								'\tout[l] = r.offset;',
+							].join('\n'),
+						},
+						slots,
+						uniform: { name: 'shape', struct: shape },
+						uses: [entry.fragment],
+					})
+					const negRes = await evaluateDawnProgram(
+						page,
+						{
+							program: negative,
+							options: { extensions: { subgroups } },
+							buffers: [{ size: 64 * 4, words: [] }],
+							slots: { out: { buffer: 0, offset: 0, size: 64 * 4 } },
+							batches: [
+								{
+									steps: [{ values: { mode: 1 }, grid: [1, 1, 1] }],
+									reads: [{ buffer: 0, offset: 0, count: 64 }],
+								},
+							],
+						},
+						subgroups ? ['subgroups'] : [],
+					)
+					const failure = requireValue(negRes.failure, 'the COMPILE uniformity failure')
+					expect(failure.code).toBe('COMPILE')
+					expect(failure.message.toLowerCase()).toContain('uniform')
+					expect(negRes.batches).toStrictEqual([])
+				}
+			}
+
+			// Positive reload proof: copying r.total / r.pivot into var<workgroup> and reloading through workgroupUniformLoad compiles and runs cleanly.
+			const reloadStorage = {
+				name: 'uniformCountReload',
+				source: 'var<workgroup> reloadedTotal: u32;\nvar<workgroup> reloadedPivot: u32;\n',
+				uses: [],
+				variants: [],
+			} as const
+			for (const { size, subgroups } of [
+				{ size: [64, 1, 1] as const, subgroups: true },
+				{ size: [8, 8, 1] as const, subgroups: true },
+				{ size: [64, 1, 1] as const, subgroups: false },
+			] as const) {
+				const positive = createWGSLProgram({
+					name: `compactPartReload_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet keep = shape.mode == 1u && (l & 1u) == 0u;',
+							`\tlet comp = ${compact.name}(invocation, dispatch, keep);`,
+							'\tif (l == 0u) {',
+							'\t\treloadedTotal = comp.total;',
+							'\t}',
+							'\tlet safeTotal = workgroupUniformLoad(&reloadedTotal);',
+							'\tif (safeTotal == 0u) {',
+							'\t\tout[l] = 999u;',
+							'\t\treturn;',
+							'\t}',
+							'\tworkgroupBarrier();',
+							`\tlet part = ${partition.name}(invocation, dispatch, keep);`,
+							'\tif (l == 0u) {',
+							'\t\treloadedPivot = part.pivot;',
+							'\t}',
+							'\tlet safePivot = workgroupUniformLoad(&reloadedPivot);',
+							'\tif (safePivot == 0u) {',
+							'\t\tout[l] = 888u;',
+							'\t\treturn;',
+							'\t}',
+							'\tworkgroupBarrier();',
+							'\tout[l] = comp.offset;',
+							'\tout[64u + l] = safeTotal;',
+							'\tout[128u + l] = part.offset;',
+							'\tout[192u + l] = safePivot;',
+						].join('\n'),
+					},
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [reloadStorage, compact, partition],
+				})
+				const posRes = await evaluateDawnProgram(
+					page,
+					{
+						program: positive,
+						options: { extensions: { subgroups } },
+						buffers: [{ size: 256 * 4, words: [] }],
+						slots: { out: { buffer: 0, offset: 0, size: 256 * 4 } },
+						batches: [0, 1].map((mode) => ({
+							steps: [{ values: { mode }, grid: [1, 1, 1] as const }],
+							reads: [{ buffer: 0, offset: 0, count: 256 }],
+						})),
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(posRes.failure).toBeUndefined()
+				expect(posRes.error).toBeUndefined()
+				const earlyOut = requireValue(posRes.batches[0]?.reads[0])
+				expect(earlyOut.slice(0, 64)).toStrictEqual(Array.from({ length: 64 }, () => 999))
+				const activeOut = requireValue(posRes.batches[1]?.reads[0])
+				const expectedRanks = Array.from({ length: 64 }, (_, l) => Math.ceil(l / 2))
+				const expectedPartOffsets = Array.from({ length: 64 }, (_, l) =>
+					(l & 1) === 0 ? l / 2 : 32 + Math.floor(l / 2),
+				)
+				expect(activeOut.slice(0, 64)).toStrictEqual(expectedRanks)
+				expect(activeOut.slice(64, 128)).toStrictEqual(Array.from({ length: 64 }, () => 32))
+				expect(activeOut.slice(128, 192)).toStrictEqual(expectedPartOffsets)
+				expect(activeOut.slice(192, 256)).toStrictEqual(Array.from({ length: 64 }, () => 32))
+			}
+		})
+
+		it('executes createWGSLHistogram across bins 16 and 256 on workgroups 64 and 256 in single-call and multi-step modes', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { out: { access: 'read_write', element: 'u32' } } as const
+			const configs = [
+				{ workgroup: 64 as const, bins: 16 as const },
+				{ workgroup: 64 as const, bins: 256 as const },
+				{ workgroup: 256 as const, bins: 16 as const },
+				{ workgroup: 256 as const, bins: 256 as const },
+			] as const
+
+			for (const { workgroup, bins } of configs) {
+				const hist = createWGSLHistogram({ workgroup, bins })
+				const pascal = `${hist.name.slice(0, 1).toUpperCase()}${hist.name.slice(1)}`
+				const prog = createWGSLProgram({
+					name: `hist_${workgroup}_${bins}`,
+					entry: {
+						name: 'main',
+						size: [workgroup, 1, 1],
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet valid = (l % 5u) != 0u;',
+							`\tvar bin = (l * 7u + 3u) % ${bins}u;`,
+							`\tif (l == 3u) { bin = ${bins}u; }`,
+							'\tif (l == 7u) { bin = 0xffffffffu; }',
+							`\tlet single = ${hist.name}(invocation, dispatch, bin, valid);`,
+							'\tout[l] = single;',
+							// Multi-step pass 1: weighted records + zero weight + OOB bin.
+							`\tclear${pascal}(invocation);`,
+							`\trecord${pascal}((l * 13u) % ${bins}u, (l & 3u) + 1u);`,
+							`\trecord${pascal}(0u, 0u);`,
+							`\trecord${pascal}(${bins + 5}u, 9u);`,
+							'\tworkgroupBarrier();',
+							`\tfor (var b = l; b < ${bins}u; b += ${workgroup}u) {`,
+							`\t\tout[${workgroup}u + b] = read${pascal}(b);`,
+							'\t}',
+							`\tif (l == 0u) { out[${workgroup + bins}u] = read${pascal}(${bins}u); }`,
+							'\tworkgroupBarrier();',
+							// Multi-step pass 2: re-clear proves prior counts do not leak, 100% contended on bin 0.
+							`\tclear${pascal}(invocation);`,
+							`\trecord${pascal}(0u, 1u);`,
+							'\tworkgroupBarrier();',
+							`\tfor (var b = l; b < ${bins}u; b += ${workgroup}u) {`,
+							`\t\tout[${workgroup + bins + 1}u + b] = read${pascal}(b);`,
+							'\t}',
+						].join('\n'),
+					},
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [hist],
+				})
+				const totalWords = workgroup + bins * 2 + 1
+				const res = await evaluateDawnProgram(page, {
+					program: prog,
+					buffers: [{ size: totalWords * 4, words: [] }],
+					slots: { out: { buffer: 0, offset: 0, size: totalWords * 4 } },
+					batches: [
+						{
+							steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: totalWords }],
+						},
+					],
+				})
+				expect(res.failure).toBeUndefined()
+				expect(res.error).toBeUndefined()
+				const out = requireValue(res.batches[0]?.reads[0])
+
+				const singleBins = Array.from(
+					{ length: bins },
+					(_, b) =>
+						Array.from({ length: workgroup }, (_lane, l) => l).filter((l) => {
+							const valid = l % 5 !== 0
+							const bin = l === 3 ? bins : l === 7 ? 0xffff_ffff : (l * 7 + 3) % bins
+							return valid && bin === b
+						}).length,
+				)
+				const expectedSingle = Array.from({ length: workgroup }, (_, l) =>
+					l < bins ? requireValue(singleBins[l]) : 0,
+				)
+				const expectedMulti1 = Array.from({ length: bins }, (_, b) =>
+					Array.from({ length: workgroup }, (_lane, l) =>
+						(l * 13) % bins === b ? (l & 3) + 1 : 0,
+					).reduce((a, c) => a + c, 0),
+				)
+				const expectedMulti2 = Array.from({ length: bins }, (_, b) => (b === 0 ? workgroup : 0))
+
+				expect(out.slice(0, workgroup)).toStrictEqual(expectedSingle)
+				expect(out.slice(workgroup, workgroup + bins)).toStrictEqual(expectedMulti1)
+				expect(out[workgroup + bins]).toBe(0)
+				expect(out.slice(workgroup + bins + 1, totalWords)).toStrictEqual(expectedMulti2)
+			}
+		})
+
+		it('executes createWGSLSegmentedScan across u32 ops, f32 reordered modes, and ±Infinity segments on 1D, 2D, and base', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(
+				!adapter.subgroups.supported || !adapter.languages.includes('subgroup_id'),
+				'adapter lacks subgroups or subgroup_id support',
+			)
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const configs = [
+				{ workgroup: 64 as const, size: [64, 1, 1] as const, subgroups: true },
+				{ workgroup: 64 as const, size: [64, 1, 1] as const, subgroups: false },
+				{ workgroup: 256 as const, size: [256, 1, 1] as const, subgroups: true },
+				{ workgroup: 256 as const, size: [16, 16, 1] as const, subgroups: true },
+				{ workgroup: 256 as const, size: [256, 1, 1] as const, subgroups: false },
+			] as const
+
+			for (const { workgroup, size, subgroups } of configs) {
+				// Lane 0 has head === false to prove implicit lane-0 head; lanes 24..47 span subgroup boundary 31->32.
+				const heads = Array.from(
+					{ length: workgroup },
+					(_, l) =>
+						l === 5 ||
+						l === 24 ||
+						l === 48 ||
+						l === 49 ||
+						(workgroup === 256 && (l === 96 || l === 130 || l === 191 || l === 224)),
+				)
+				const headWords = heads.map((flag) => (flag ? 1 : 0))
+				const u32Vals = Array.from({ length: workgroup }, (_, l) => ((l * 11 + 3) & 31) + 1)
+				const bitVals = Array.from({ length: workgroup }, (_, l) => 0xf0 | ((l * 5 + 1) & 15))
+				const sumF32Vals = Array.from({ length: workgroup }, (_, l) => ((l % 7) - 3) * 0.25)
+				const maxF32Words = Array.from({ length: workgroup }, (_, l) =>
+					(l >= 24 && l <= 48) || (workgroup === 256 && l >= 191 && l < 224)
+						? 0xff80_0000
+						: requireValue(computeWGSLWords([((l * 13) % 19) - 9])[0]),
+				)
+				const minF32Words = Array.from({ length: workgroup }, (_, l) =>
+					(l >= 24 && l <= 48) || (workgroup === 256 && l >= 191 && l < 224)
+						? 0x7f80_0000
+						: requireValue(computeWGSLWords([((l * 17) % 19) - 9])[0]),
+				)
+
+				const uSumIncl = createWGSLSegmentedScan({ workgroup, operation: 'sum', element: 'u32' })
+				const uSumExcl = createWGSLSegmentedScan({
+					workgroup,
+					operation: 'sum',
+					element: 'u32',
+					exclusive: true,
+				})
+				const uAndIncl = createWGSLSegmentedScan({ workgroup, operation: 'and', element: 'u32' })
+				const uOrExcl = createWGSLSegmentedScan({
+					workgroup,
+					operation: 'or',
+					element: 'u32',
+					exclusive: true,
+				})
+				const uXorIncl = createWGSLSegmentedScan({ workgroup, operation: 'xor', element: 'u32' })
+
+				const progU32 = createWGSLProgram({
+					name: `segScanU32_${workgroup}_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet h = headBuf[l] != 0u;',
+							'\tlet v = valBuf[l];',
+							'\tlet b = bitBuf[l];',
+							`\tout[l] = ${uSumIncl.name}(invocation, dispatch, v, h);`,
+							`\tout[${workgroup}u + l] = ${uSumExcl.name}(invocation, dispatch, v, h);`,
+							`\tout[${workgroup * 2}u + l] = ${uAndIncl.name}(invocation, dispatch, b, h);`,
+							`\tout[${workgroup * 3}u + l] = ${uOrExcl.name}(invocation, dispatch, b, h);`,
+							`\tout[${workgroup * 4}u + l] = ${uXorIncl.name}(invocation, dispatch, v, h);`,
+						].join('\n'),
+					},
+					slots: {
+						headBuf: { access: 'read', element: 'u32' },
+						valBuf: { access: 'read', element: 'u32' },
+						bitBuf: { access: 'read', element: 'u32' },
+						out: { access: 'read_write', element: 'u32' },
+					},
+					uniform: { name: 'shape', struct: shape },
+					uses: [uSumIncl, uSumExcl, uAndIncl, uOrExcl, uXorIncl],
+				})
+				const resU32 = await evaluateDawnProgram(
+					page,
+					{
+						program: progU32,
+						options: { extensions: { subgroups } },
+						buffers: [
+							{ size: workgroup * 4, words: headWords },
+							{ size: workgroup * 4, words: u32Vals },
+							{ size: workgroup * 4, words: bitVals },
+							{ size: workgroup * 5 * 4, words: [] },
+						],
+						slots: {
+							headBuf: { buffer: 0, offset: 0, size: workgroup * 4 },
+							valBuf: { buffer: 1, offset: 0, size: workgroup * 4 },
+							bitBuf: { buffer: 2, offset: 0, size: workgroup * 4 },
+							out: { buffer: 3, offset: 0, size: workgroup * 5 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 3, offset: 0, count: workgroup * 5 }],
+							},
+						],
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(resU32.failure).toBeUndefined()
+				expect(resU32.error).toBeUndefined()
+				const outU32 = requireValue(resU32.batches[0]?.reads[0])
+				expect(outU32.slice(0, workgroup)).toStrictEqual(
+					computeSegmentedScanReference(u32Vals, heads, (a, b) => (a + b) >>> 0, 0, false),
+				)
+				expect(outU32.slice(workgroup, workgroup * 2)).toStrictEqual(
+					computeSegmentedScanReference(u32Vals, heads, (a, b) => (a + b) >>> 0, 0, true),
+				)
+				expect(outU32.slice(workgroup * 2, workgroup * 3)).toStrictEqual(
+					computeSegmentedScanReference(
+						bitVals,
+						heads,
+						(a, b) => (a & b) >>> 0,
+						0xffff_ffff,
+						false,
+					),
+				)
+				expect(outU32.slice(workgroup * 3, workgroup * 4)).toStrictEqual(
+					computeSegmentedScanReference(bitVals, heads, (a, b) => (a | b) >>> 0, 0, true),
+				)
+				expect(outU32.slice(workgroup * 4, workgroup * 5)).toStrictEqual(
+					computeSegmentedScanReference(u32Vals, heads, (a, b) => (a ^ b) >>> 0, 0, false),
+				)
+
+				const fSumExact = createWGSLSegmentedScan({
+					name: `segScanSumExact${workgroup}`,
+					workgroup,
+					operation: 'sum',
+					element: 'f32',
+					reordered: false,
+				})
+				const fSumReord = createWGSLSegmentedScan({
+					name: `segScanSumReord${workgroup}`,
+					workgroup,
+					operation: 'sum',
+					element: 'f32',
+					exclusive: true,
+					reordered: true,
+				})
+				const fMaxIncl = createWGSLSegmentedScan({ workgroup, operation: 'max', element: 'f32' })
+				const fMaxExcl = createWGSLSegmentedScan({
+					workgroup,
+					operation: 'max',
+					element: 'f32',
+					exclusive: true,
+				})
+				const fMinIncl = createWGSLSegmentedScan({ workgroup, operation: 'min', element: 'f32' })
+				const fMinExcl = createWGSLSegmentedScan({
+					workgroup,
+					operation: 'min',
+					element: 'f32',
+					exclusive: true,
+				})
+				const progF32 = createWGSLProgram({
+					name: `segScanF32_${workgroup}_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet h = headBuf[l] != 0u;',
+							'\tlet sv = bitcast<f32>(sumBuf[l]);',
+							'\tlet xv = bitcast<f32>(maxBuf[l]);',
+							'\tlet nv = bitcast<f32>(minBuf[l]);',
+							`\tout[l] = bitcast<u32>(${fSumExact.name}(invocation, dispatch, sv, h));`,
+							`\tout[${workgroup}u + l] = bitcast<u32>(${fSumReord.name}(invocation, dispatch, sv, h));`,
+							`\tout[${workgroup * 2}u + l] = bitcast<u32>(${fMaxIncl.name}(invocation, dispatch, xv, h));`,
+							`\tout[${workgroup * 3}u + l] = bitcast<u32>(${fMaxExcl.name}(invocation, dispatch, xv, h));`,
+							`\tout[${workgroup * 4}u + l] = bitcast<u32>(${fMinIncl.name}(invocation, dispatch, nv, h));`,
+							`\tout[${workgroup * 5}u + l] = bitcast<u32>(${fMinExcl.name}(invocation, dispatch, nv, h));`,
+						].join('\n'),
+					},
+					slots: {
+						headBuf: { access: 'read', element: 'u32' },
+						sumBuf: { access: 'read', element: 'u32' },
+						maxBuf: { access: 'read', element: 'u32' },
+						minBuf: { access: 'read', element: 'u32' },
+						out: { access: 'read_write', element: 'u32' },
+					},
+					uniform: { name: 'shape', struct: shape },
+					uses: [fSumExact, fSumReord, fMaxIncl, fMaxExcl, fMinIncl, fMinExcl],
+				})
+				const resF32 = await evaluateDawnProgram(
+					page,
+					{
+						program: progF32,
+						options: { extensions: { subgroups } },
+						buffers: [
+							{ size: workgroup * 4, words: headWords },
+							{ size: workgroup * 4, words: computeWGSLWords(sumF32Vals) },
+							{ size: workgroup * 4, words: maxF32Words },
+							{ size: workgroup * 4, words: minF32Words },
+							{ size: workgroup * 6 * 4, words: [] },
+						],
+						slots: {
+							headBuf: { buffer: 0, offset: 0, size: workgroup * 4 },
+							sumBuf: { buffer: 1, offset: 0, size: workgroup * 4 },
+							maxBuf: { buffer: 2, offset: 0, size: workgroup * 4 },
+							minBuf: { buffer: 3, offset: 0, size: workgroup * 4 },
+							out: { buffer: 4, offset: 0, size: workgroup * 6 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 4, offset: 0, count: workgroup * 6 }],
+							},
+						],
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(resF32.failure).toBeUndefined()
+				expect(resF32.error).toBeUndefined()
+				const outF32 = requireValue(resF32.batches[0]?.reads[0])
+				expect(computeWGSLFloats(outF32.slice(0, workgroup))).toStrictEqual(
+					computeSegmentedScanReference(sumF32Vals, heads, (a, b) => a + b, 0, false),
+				)
+				expect(computeWGSLFloats(outF32.slice(workgroup, workgroup * 2))).toStrictEqual(
+					computeSegmentedScanReference(sumF32Vals, heads, (a, b) => a + b, 0, true),
+				)
+				const maxFloatsIn = computeWGSLFloats(maxF32Words)
+				const minFloatsIn = computeWGSLFloats(minF32Words)
+				const expectedMaxIncl = computeWGSLWords(
+					computeSegmentedScanReference(
+						maxFloatsIn,
+						heads,
+						Math.max,
+						-3.4028234663852886e38,
+						false,
+					),
+				)
+				const expectedMaxExcl = computeWGSLWords(
+					computeSegmentedScanReference(maxFloatsIn, heads, Math.max, -3.4028234663852886e38, true),
+				)
+				const expectedMinIncl = computeWGSLWords(
+					computeSegmentedScanReference(minFloatsIn, heads, Math.min, 3.4028234663852886e38, false),
+				)
+				const expectedMinExcl = computeWGSLWords(
+					computeSegmentedScanReference(minFloatsIn, heads, Math.min, 3.4028234663852886e38, true),
+				)
+				expect(outF32.slice(workgroup * 2, workgroup * 3)).toStrictEqual(expectedMaxIncl)
+				expect(outF32.slice(workgroup * 3, workgroup * 4)).toStrictEqual(expectedMaxExcl)
+				expect(outF32.slice(workgroup * 4, workgroup * 5)).toStrictEqual(expectedMinIncl)
+				expect(outF32.slice(workgroup * 5, workgroup * 6)).toStrictEqual(expectedMinExcl)
+				// Explicit I4 proof: all-Infinity segments spanning lanes 24..47 never collapse to ±FLT_MAX.
+				expect(outF32[workgroup * 2 + 40]).toBe(0xff80_0000)
+				expect(outF32[workgroup * 3 + 24]).toBe(0xff7f_ffff)
+				expect(outF32[workgroup * 3 + 40]).toBe(0xff80_0000)
+				expect(outF32[workgroup * 4 + 40]).toBe(0x7f80_0000)
+				expect(outF32[workgroup * 5 + 24]).toBe(0x7f7f_ffff)
+				expect(outF32[workgroup * 5 + 40]).toBe(0x7f80_0000)
+			}
+		})
+
+		it('preserves runtime ±Infinity across subgroup boundary 31->32 in single-segment workgroup-64 exclusive createWGSLSegmentedScan (R7 I4)', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(
+				!adapter.subgroups.supported || !adapter.languages.includes('subgroup_id'),
+				'adapter lacks subgroups or subgroup_id support',
+			)
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const headWords = Array.from({ length: 64 }, (_, l) => (l === 0 ? 1 : 0))
+			const negInfWords = Array.from({ length: 64 }, () => 0xff80_0000)
+			const posInfWords = Array.from({ length: 64 }, () => 0x7f80_0000)
+			const expectedMax = [0xff7f_ffff, ...Array.from({ length: 63 }, () => 0xff80_0000)]
+			const expectedMin = [0x7f7f_ffff, ...Array.from({ length: 63 }, () => 0x7f80_0000)]
+
+			for (const { size, subgroups } of [
+				{ size: [64, 1, 1] as const, subgroups: true },
+				{ size: [8, 8, 1] as const, subgroups: true },
+				{ size: [64, 1, 1] as const, subgroups: false },
+			] as const) {
+				const fMaxExcl = createWGSLSegmentedScan({
+					workgroup: 64,
+					operation: 'max',
+					element: 'f32',
+					exclusive: true,
+				})
+				const fMinExcl = createWGSLSegmentedScan({
+					workgroup: 64,
+					operation: 'min',
+					element: 'f32',
+					exclusive: true,
+				})
+				const prog = createWGSLProgram({
+					name: `segScanInfSpine64_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet h = headBuf[l] != 0u;',
+							'\tlet negInf = bitcast<f32>(maxBuf[l]);',
+							'\tlet posInf = bitcast<f32>(minBuf[l]);',
+							`\tout[l] = bitcast<u32>(${fMaxExcl.name}(invocation, dispatch, negInf, h));`,
+							`\tout[64u + l] = bitcast<u32>(${fMinExcl.name}(invocation, dispatch, posInf, h));`,
+						].join('\n'),
+					},
+					slots: {
+						headBuf: { access: 'read', element: 'u32' },
+						maxBuf: { access: 'read', element: 'u32' },
+						minBuf: { access: 'read', element: 'u32' },
+						out: { access: 'read_write', element: 'u32' },
+					},
+					uniform: { name: 'shape', struct: shape },
+					uses: [fMaxExcl, fMinExcl],
+				})
+				const res = await evaluateDawnProgram(
+					page,
+					{
+						program: prog,
+						options: { extensions: { subgroups } },
+						buffers: [
+							{ size: 64 * 4, words: headWords },
+							{ size: 64 * 4, words: negInfWords },
+							{ size: 64 * 4, words: posInfWords },
+							{ size: 128 * 4, words: [] },
+						],
+						slots: {
+							headBuf: { buffer: 0, offset: 0, size: 64 * 4 },
+							maxBuf: { buffer: 1, offset: 0, size: 64 * 4 },
+							minBuf: { buffer: 2, offset: 0, size: 64 * 4 },
+							out: { buffer: 3, offset: 0, size: 128 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 3, offset: 0, count: 128 }],
+							},
+						],
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(res.failure).toBeUndefined()
+				expect(res.error).toBeUndefined()
+				const out = requireValue(res.batches[0]?.reads[0])
+				expect(out.slice(0, 64)).toStrictEqual(expectedMax)
+				expect(out.slice(64, 128)).toStrictEqual(expectedMin)
+				expect(out[0]).toBe(0xff7f_ffff)
+				expect(out[32]).toBe(0xff80_0000)
+				expect(out[64]).toBe(0x7f7f_ffff)
+				expect(out[96]).toBe(0x7f80_0000)
+			}
+		})
+
+		it('executes createWGSLSegmentedReduce across scalars, vec2f, vec4f, and ±Infinity segments on 1D, 2D, and base', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(
+				!adapter.subgroups.supported || !adapter.languages.includes('subgroup_id'),
+				'adapter lacks subgroups or subgroup_id support',
+			)
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const configs = [
+				{ workgroup: 64 as const, size: [64, 1, 1] as const, subgroups: true },
+				{ workgroup: 64 as const, size: [64, 1, 1] as const, subgroups: false },
+				{ workgroup: 256 as const, size: [256, 1, 1] as const, subgroups: true },
+				{ workgroup: 256 as const, size: [16, 16, 1] as const, subgroups: true },
+				{ workgroup: 256 as const, size: [256, 1, 1] as const, subgroups: false },
+			] as const
+
+			for (const { workgroup, size, subgroups } of configs) {
+				const heads = Array.from(
+					{ length: workgroup },
+					(_, l) =>
+						l === 7 ||
+						l === 20 ||
+						l === 45 ||
+						l === 46 ||
+						(workgroup === 256 && (l === 90 || l === 140 || l === 180 || l === 220)),
+				)
+				const headWords = heads.map((flag) => (flag ? 1 : 0))
+				const u32Vals = Array.from({ length: workgroup }, (_, l) => ((l * 7 + 2) & 31) + 1)
+				const bitVals = Array.from({ length: workgroup }, (_, l) => 0xaa | ((l * 3) & 15))
+				const sumF32Vals = Array.from({ length: workgroup }, (_, l) => ((l % 9) - 4) * 0.25)
+				const maxF32Words = Array.from({ length: workgroup }, (_, l) =>
+					(l >= 20 && l <= 45) || (workgroup === 256 && l >= 180 && l < 220)
+						? 0xff80_0000
+						: requireValue(computeWGSLWords([((l * 11) % 17) - 8])[0]),
+				)
+				const minF32Words = Array.from({ length: workgroup }, (_, l) =>
+					(l >= 20 && l <= 45) || (workgroup === 256 && l >= 180 && l < 220)
+						? 0x7f80_0000
+						: requireValue(computeWGSLWords([((l * 13) % 17) - 8])[0]),
+				)
+
+				// Part 1: u32 sum, and, or, xor.
+				const uSum = createWGSLSegmentedReduce({ workgroup, operation: 'sum', element: 'u32' })
+				const uAnd = createWGSLSegmentedReduce({ workgroup, operation: 'and', element: 'u32' })
+				const uOr = createWGSLSegmentedReduce({ workgroup, operation: 'or', element: 'u32' })
+				const uXor = createWGSLSegmentedReduce({ workgroup, operation: 'xor', element: 'u32' })
+				const progU = createWGSLProgram({
+					name: `segRedU_${workgroup}_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet h = headBuf[l] != 0u;',
+							'\tlet v = valBuf[l];',
+							'\tlet b = bitBuf[l];',
+							`\tlet rs = ${uSum.name}(invocation, dispatch, v, h);`,
+							`\tlet ra = ${uAnd.name}(invocation, dispatch, b, h);`,
+							`\tlet ro = ${uOr.name}(invocation, dispatch, b, h);`,
+							`\tlet rx = ${uXor.name}(invocation, dispatch, v, h);`,
+							'\tout[l] = rs.value;',
+							`\tout[${workgroup}u + l] = select(0u, 1u, rs.valid);`,
+							`\tout[${workgroup * 2}u + l] = ra.value;`,
+							`\tout[${workgroup * 3}u + l] = ro.value;`,
+							`\tout[${workgroup * 4}u + l] = rx.value;`,
+						].join('\n'),
+					},
+					slots: {
+						headBuf: { access: 'read', element: 'u32' },
+						valBuf: { access: 'read', element: 'u32' },
+						bitBuf: { access: 'read', element: 'u32' },
+						out: { access: 'read_write', element: 'u32' },
+					},
+					uniform: { name: 'shape', struct: shape },
+					uses: [uSum, uAnd, uOr, uXor],
+				})
+				const resU = await evaluateDawnProgram(
+					page,
+					{
+						program: progU,
+						options: { extensions: { subgroups } },
+						buffers: [
+							{ size: workgroup * 4, words: headWords },
+							{ size: workgroup * 4, words: u32Vals },
+							{ size: workgroup * 4, words: bitVals },
+							{ size: workgroup * 5 * 4, words: [] },
+						],
+						slots: {
+							headBuf: { buffer: 0, offset: 0, size: workgroup * 4 },
+							valBuf: { buffer: 1, offset: 0, size: workgroup * 4 },
+							bitBuf: { buffer: 2, offset: 0, size: workgroup * 4 },
+							out: { buffer: 3, offset: 0, size: workgroup * 5 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 3, offset: 0, count: workgroup * 5 }],
+							},
+						],
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(resU.failure).toBeUndefined()
+				expect(resU.error).toBeUndefined()
+				const outU = requireValue(resU.batches[0]?.reads[0])
+				const refSum = computeSegmentedReduceReference(u32Vals, heads, (a, b) => (a + b) >>> 0)
+				expect(outU.slice(0, workgroup)).toStrictEqual(refSum.map((entry) => entry.value))
+				expect(outU.slice(workgroup, workgroup * 2)).toStrictEqual(
+					refSum.map((entry) => (entry.valid ? 1 : 0)),
+				)
+				expect(outU.slice(workgroup * 2, workgroup * 3)).toStrictEqual(
+					computeSegmentedReduceReference(bitVals, heads, (a, b) => (a & b) >>> 0).map(
+						(entry) => entry.value,
+					),
+				)
+				expect(outU.slice(workgroup * 3, workgroup * 4)).toStrictEqual(
+					computeSegmentedReduceReference(bitVals, heads, (a, b) => (a | b) >>> 0).map(
+						(entry) => entry.value,
+					),
+				)
+				expect(outU.slice(workgroup * 4, workgroup * 5)).toStrictEqual(
+					computeSegmentedReduceReference(u32Vals, heads, (a, b) => (a ^ b) >>> 0).map(
+						(entry) => entry.value,
+					),
+				)
+
+				// Part 2: f32 sum (reordered false/true), max (all -Inf segment), min (all +Inf segment).
+				const fSumExact = createWGSLSegmentedReduce({
+					name: `segRedSumExact${workgroup}`,
+					workgroup,
+					operation: 'sum',
+					element: 'f32',
+					reordered: false,
+				})
+				const fSumReord = createWGSLSegmentedReduce({
+					name: `segRedSumReord${workgroup}`,
+					workgroup,
+					operation: 'sum',
+					element: 'f32',
+					reordered: true,
+				})
+				const fMax = createWGSLSegmentedReduce({ workgroup, operation: 'max', element: 'f32' })
+				const fMin = createWGSLSegmentedReduce({ workgroup, operation: 'min', element: 'f32' })
+				const progF = createWGSLProgram({
+					name: `segRedF_${workgroup}_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet h = headBuf[l] != 0u;',
+							'\tlet sv = bitcast<f32>(sumBuf[l]);',
+							'\tlet xv = bitcast<f32>(maxBuf[l]);',
+							'\tlet nv = bitcast<f32>(minBuf[l]);',
+							`\tlet rse = ${fSumExact.name}(invocation, dispatch, sv, h);`,
+							`\tlet rsr = ${fSumReord.name}(invocation, dispatch, sv, h);`,
+							`\tlet rx = ${fMax.name}(invocation, dispatch, xv, h);`,
+							`\tlet rn = ${fMin.name}(invocation, dispatch, nv, h);`,
+							'\tout[l] = bitcast<u32>(rse.value);',
+							`\tout[${workgroup}u + l] = bitcast<u32>(rsr.value);`,
+							`\tout[${workgroup * 2}u + l] = bitcast<u32>(rx.value);`,
+							`\tout[${workgroup * 3}u + l] = bitcast<u32>(rn.value);`,
+							`\tout[${workgroup * 4}u + l] = select(0u, 1u, rx.valid && rn.valid);`,
+						].join('\n'),
+					},
+					slots: {
+						headBuf: { access: 'read', element: 'u32' },
+						sumBuf: { access: 'read', element: 'u32' },
+						maxBuf: { access: 'read', element: 'u32' },
+						minBuf: { access: 'read', element: 'u32' },
+						out: { access: 'read_write', element: 'u32' },
+					},
+					uniform: { name: 'shape', struct: shape },
+					uses: [fSumExact, fSumReord, fMax, fMin],
+				})
+				const resF = await evaluateDawnProgram(
+					page,
+					{
+						program: progF,
+						options: { extensions: { subgroups } },
+						buffers: [
+							{ size: workgroup * 4, words: headWords },
+							{ size: workgroup * 4, words: computeWGSLWords(sumF32Vals) },
+							{ size: workgroup * 4, words: maxF32Words },
+							{ size: workgroup * 4, words: minF32Words },
+							{ size: workgroup * 5 * 4, words: [] },
+						],
+						slots: {
+							headBuf: { buffer: 0, offset: 0, size: workgroup * 4 },
+							sumBuf: { buffer: 1, offset: 0, size: workgroup * 4 },
+							maxBuf: { buffer: 2, offset: 0, size: workgroup * 4 },
+							minBuf: { buffer: 3, offset: 0, size: workgroup * 4 },
+							out: { buffer: 4, offset: 0, size: workgroup * 5 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 4, offset: 0, count: workgroup * 5 }],
+							},
+						],
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(resF.failure).toBeUndefined()
+				expect(resF.error).toBeUndefined()
+				const outF = requireValue(resF.batches[0]?.reads[0])
+				const refFSum = computeSegmentedReduceReference(sumF32Vals, heads, (a, b) => a + b)
+				const refFMax = computeSegmentedReduceReference(
+					computeWGSLFloats(maxF32Words),
+					heads,
+					Math.max,
+				)
+				const refFMin = computeSegmentedReduceReference(
+					computeWGSLFloats(minF32Words),
+					heads,
+					Math.min,
+				)
+				expect(computeWGSLFloats(outF.slice(0, workgroup))).toStrictEqual(
+					refFSum.map((entry) => entry.value),
+				)
+				expect(computeWGSLFloats(outF.slice(workgroup, workgroup * 2))).toStrictEqual(
+					refFSum.map((entry) => entry.value),
+				)
+				expect(outF.slice(workgroup * 2, workgroup * 3)).toStrictEqual(
+					computeWGSLWords(refFMax.map((entry) => entry.value)),
+				)
+				expect(outF.slice(workgroup * 3, workgroup * 4)).toStrictEqual(
+					computeWGSLWords(refFMin.map((entry) => entry.value)),
+				)
+				expect(outF.slice(workgroup * 4, workgroup * 5)).toStrictEqual(
+					refFMax.map((entry) => (entry.valid ? 1 : 0)),
+				)
+				expect(outF[workgroup * 2 + 20]).toBe(0xff80_0000)
+				expect(outF[workgroup * 3 + 20]).toBe(0x7f80_0000)
+
+				// Part 3: vec2f sum + max (including -Infinity component).
+				const v2Sum = createWGSLSegmentedReduce({
+					workgroup,
+					operation: 'sum',
+					element: 'vec2f',
+					reordered: true,
+				})
+				const v2Max = createWGSLSegmentedReduce({ workgroup, operation: 'max', element: 'vec2f' })
+				const progV2 = createWGSLProgram({
+					name: `segRedV2_${workgroup}_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet h = headBuf[l] != 0u;',
+							'\tlet sv = vec2f(bitcast<f32>(sumBuf[l]), f32(l & 3u) * 0.5);',
+							'\tlet xv = vec2f(bitcast<f32>(maxBuf[l]), -bitcast<f32>(minBuf[l]));',
+							`\tlet rs = ${v2Sum.name}(invocation, dispatch, sv, h);`,
+							`\tlet rx = ${v2Max.name}(invocation, dispatch, xv, h);`,
+							'\tout[l * 2u] = bitcast<u32>(rs.value.x);',
+							'\tout[l * 2u + 1u] = bitcast<u32>(rs.value.y);',
+							`\tout[${workgroup * 2}u + l * 2u] = bitcast<u32>(rx.value.x);`,
+							`\tout[${workgroup * 2}u + l * 2u + 1u] = bitcast<u32>(rx.value.y);`,
+						].join('\n'),
+					},
+					slots: {
+						headBuf: { access: 'read', element: 'u32' },
+						sumBuf: { access: 'read', element: 'u32' },
+						maxBuf: { access: 'read', element: 'u32' },
+						minBuf: { access: 'read', element: 'u32' },
+						out: { access: 'read_write', element: 'u32' },
+					},
+					uniform: { name: 'shape', struct: shape },
+					uses: [v2Sum, v2Max],
+				})
+				const resV2 = await evaluateDawnProgram(
+					page,
+					{
+						program: progV2,
+						options: { extensions: { subgroups } },
+						buffers: [
+							{ size: workgroup * 4, words: headWords },
+							{ size: workgroup * 4, words: computeWGSLWords(sumF32Vals) },
+							{ size: workgroup * 4, words: maxF32Words },
+							{ size: workgroup * 4, words: minF32Words },
+							{ size: workgroup * 4 * 4, words: [] },
+						],
+						slots: {
+							headBuf: { buffer: 0, offset: 0, size: workgroup * 4 },
+							sumBuf: { buffer: 1, offset: 0, size: workgroup * 4 },
+							maxBuf: { buffer: 2, offset: 0, size: workgroup * 4 },
+							minBuf: { buffer: 3, offset: 0, size: workgroup * 4 },
+							out: { buffer: 4, offset: 0, size: workgroup * 4 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 4, offset: 0, count: workgroup * 4 }],
+							},
+						],
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(resV2.failure).toBeUndefined()
+				expect(resV2.error).toBeUndefined()
+				const outV2 = requireValue(resV2.batches[0]?.reads[0])
+				const v2SumInputs = sumF32Vals.map((x, l): readonly [number, number] => [x, (l & 3) * 0.5])
+				const refV2Sum = computeSegmentedReduceReference(
+					v2SumInputs,
+					heads,
+					(a, b): readonly [number, number] => [a[0] + b[0], a[1] + b[1]],
+				)
+				expect(computeWGSLFloats(outV2.slice(0, workgroup * 2))).toStrictEqual(
+					refV2Sum.flatMap((entry) => [...entry.value]),
+				)
+				const maxFlts = computeWGSLFloats(maxF32Words)
+				const minFlts = computeWGSLFloats(minF32Words)
+				const v2MaxInputs = maxFlts.map((x, l): readonly [number, number] => [
+					x,
+					-requireValue(minFlts[l]),
+				])
+				const refV2Max = computeSegmentedReduceReference(
+					v2MaxInputs,
+					heads,
+					(a, b): readonly [number, number] => [Math.max(a[0], b[0]), Math.max(a[1], b[1])],
+				)
+				expect(outV2.slice(workgroup * 2, workgroup * 4)).toStrictEqual(
+					computeWGSLWords(refV2Max.flatMap((entry) => [...entry.value])),
+				)
+
+				// Part 4: vec4f sum (reordered false) + min (including +Infinity component).
+				const v4Sum = createWGSLSegmentedReduce({
+					workgroup,
+					operation: 'sum',
+					element: 'vec4f',
+					reordered: false,
+				})
+				const v4Min = createWGSLSegmentedReduce({ workgroup, operation: 'min', element: 'vec4f' })
+				const progV4 = createWGSLProgram({
+					name: `segRedV4_${workgroup}_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet h = headBuf[l] != 0u;',
+							'\tlet sv = vec4f(bitcast<f32>(sumBuf[l]), 0.5, -0.25, f32(l & 1u));',
+							'\tlet nv = vec4f(bitcast<f32>(minBuf[l]), f32(l), -f32(l), bitcast<f32>(minBuf[l]));',
+							`\tlet rs = ${v4Sum.name}(invocation, dispatch, sv, h);`,
+							`\tlet rn = ${v4Min.name}(invocation, dispatch, nv, h);`,
+							'\tout[l * 4u] = bitcast<u32>(rs.value.x);',
+							'\tout[l * 4u + 1u] = bitcast<u32>(rs.value.y);',
+							'\tout[l * 4u + 2u] = bitcast<u32>(rs.value.z);',
+							'\tout[l * 4u + 3u] = bitcast<u32>(rs.value.w);',
+							`\tout[${workgroup * 4}u + l * 4u] = bitcast<u32>(rn.value.x);`,
+							`\tout[${workgroup * 4}u + l * 4u + 1u] = bitcast<u32>(rn.value.y);`,
+							`\tout[${workgroup * 4}u + l * 4u + 2u] = bitcast<u32>(rn.value.z);`,
+							`\tout[${workgroup * 4}u + l * 4u + 3u] = bitcast<u32>(rn.value.w);`,
+						].join('\n'),
+					},
+					slots: {
+						headBuf: { access: 'read', element: 'u32' },
+						sumBuf: { access: 'read', element: 'u32' },
+						minBuf: { access: 'read', element: 'u32' },
+						out: { access: 'read_write', element: 'u32' },
+					},
+					uniform: { name: 'shape', struct: shape },
+					uses: [v4Sum, v4Min],
+				})
+				const resV4 = await evaluateDawnProgram(
+					page,
+					{
+						program: progV4,
+						options: { extensions: { subgroups } },
+						buffers: [
+							{ size: workgroup * 4, words: headWords },
+							{ size: workgroup * 4, words: computeWGSLWords(sumF32Vals) },
+							{ size: workgroup * 4, words: minF32Words },
+							{ size: workgroup * 8 * 4, words: [] },
+						],
+						slots: {
+							headBuf: { buffer: 0, offset: 0, size: workgroup * 4 },
+							sumBuf: { buffer: 1, offset: 0, size: workgroup * 4 },
+							minBuf: { buffer: 2, offset: 0, size: workgroup * 4 },
+							out: { buffer: 3, offset: 0, size: workgroup * 8 * 4 },
+						},
+						batches: [
+							{
+								steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 3, offset: 0, count: workgroup * 8 }],
+							},
+						],
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(resV4.failure).toBeUndefined()
+				expect(resV4.error).toBeUndefined()
+				const outV4 = requireValue(resV4.batches[0]?.reads[0])
+				const v4SumInputs = sumF32Vals.map((x, l): readonly [number, number, number, number] => [
+					x,
+					0.5,
+					-0.25,
+					l & 1,
+				])
+				const refV4Sum = computeSegmentedReduceReference(
+					v4SumInputs,
+					heads,
+					(a, b): readonly [number, number, number, number] => [
+						a[0] + b[0],
+						a[1] + b[1],
+						a[2] + b[2],
+						a[3] + b[3],
+					],
+				)
+				expect(computeWGSLFloats(outV4.slice(0, workgroup * 4))).toStrictEqual(
+					refV4Sum.flatMap((entry) => [...entry.value]),
+				)
+				const v4MinInputs = minFlts.map((x, l): readonly [number, number, number, number] => [
+					x,
+					l,
+					-l,
+					x,
+				])
+				const refV4Min = computeSegmentedReduceReference(
+					v4MinInputs,
+					heads,
+					(a, b): readonly [number, number, number, number] => [
+						Math.min(a[0], b[0]),
+						Math.min(a[1], b[1]),
+						Math.min(a[2], b[2]),
+						Math.min(a[3], b[3]),
+					],
+				)
+				expect(outV4.slice(workgroup * 4, workgroup * 8)).toStrictEqual(
+					computeWGSLWords(refV4Min.flatMap((entry) => [...entry.value])),
+				)
+			}
+		})
+
+		it('executes createWGSLRadixRank across 1D WLMS ballot, 2D tile base, and base fallback on all 16 digits', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(
+				!adapter.subgroups.supported || !adapter.languages.includes('subgroup_id'),
+				'adapter lacks subgroups or subgroup_id support',
+			)
+			const shape = createWGSLStruct('Shape', { mode: 'u32' })
+			const slots = { out: { access: 'read_write', element: 'u32' } } as const
+			const configs = [
+				{ workgroup: 64 as const, size: [64, 1, 1] as const, subgroups: true },
+				{ workgroup: 64 as const, size: [64, 1, 1] as const, subgroups: false },
+				{ workgroup: 256 as const, size: [256, 1, 1] as const, subgroups: true },
+				{ workgroup: 256 as const, size: [16, 16, 1] as const, subgroups: true },
+				{ workgroup: 256 as const, size: [256, 1, 1] as const, subgroups: false },
+			] as const
+
+			for (const { workgroup, size, subgroups } of configs) {
+				const radix = createWGSLRadixRank({ workgroup })
+				const prog = createWGSLProgram({
+					name: `radixRank_${workgroup}_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: {
+						name: 'main',
+						size,
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tvar digit = 0xf7u;',
+							'\tif (shape.mode == 1u) {',
+							'\t\tdigit = l & 15u;',
+							'\t} else if (shape.mode == 2u) {',
+							'\t\tdigit = 15u - (l & 15u);',
+							'\t} else if (shape.mode == 3u) {',
+							'\t\tdigit = select((l * 7u + 3u) & 15u, 11u, l >= 48u && l < 110u);',
+							'\t}',
+							`\tlet r = ${radix.name}(invocation, dispatch, digit);`,
+							'\tout[l] = r.offset;',
+							`\tout[${workgroup}u + l] = r.rank;`,
+							`\tout[${workgroup * 2}u + l] = r.count;`,
+						].join('\n'),
+					},
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [radix],
+				})
+				const res = await evaluateDawnProgram(
+					page,
+					{
+						program: prog,
+						options: { extensions: { subgroups } },
+						buffers: [{ size: workgroup * 3 * 4, words: [] }],
+						slots: { out: { buffer: 0, offset: 0, size: workgroup * 3 * 4 } },
+						batches: [0, 1, 2, 3].map((mode) => ({
+							steps: [{ values: { mode }, grid: [1, 1, 1] as const }],
+							reads: [{ buffer: 0, offset: 0, count: workgroup * 3 }],
+						})),
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(res.failure).toBeUndefined()
+				expect(res.error).toBeUndefined()
+				for (const mode of [0, 1, 2, 3] as const) {
+					const out = requireValue(res.batches[mode]?.reads[0])
+					const digits = Array.from({ length: workgroup }, (_, l) =>
+						mode === 0
+							? 0xf7
+							: mode === 1
+								? l & 15
+								: mode === 2
+									? 15 - (l & 15)
+									: l >= 48 && l < 110
+										? 11
+										: (l * 7 + 3) & 15,
+					)
+					const expected = computeRadixRankReference(digits)
+					expect(out.slice(0, workgroup)).toStrictEqual(expected.map((entry) => entry.offset))
+					expect(out.slice(workgroup, workgroup * 2)).toStrictEqual(
+						expected.map((entry) => entry.rank),
+					)
+					expect(out.slice(workgroup * 2, workgroup * 3)).toStrictEqual(
+						expected.map((entry) => entry.count),
+					)
+				}
+			}
+		})
+
+		it('executes createWGSLPermute across u32, f32, and vec4f on 1D and 2D workgroups with clamping', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { mode: 'u32' })
+			const slots = { out: { access: 'read_write', element: 'u32' } } as const
+			const permU = createWGSLPermute({ workgroup: 64, element: 'u32' })
+			const permF = createWGSLPermute({ workgroup: 64, element: 'f32' })
+			const permV4 = createWGSLPermute({ workgroup: 64, element: 'vec4f' })
+			const entrySource = [
+				'\tlet l = invocation.local_invocation_index;',
+				'\tvar srcLane = 63u - l;',
+				'\tif (shape.mode == 1u) {',
+				'\t\tsrcLane = 17u;',
+				'\t} else if (shape.mode == 2u) {',
+				'\t\tsrcLane = (l * 13u + 7u) & 63u;',
+				'\t} else if (shape.mode == 3u) {',
+				'\t\tsrcLane = select(select(l, 64u + l * 10u, (l & 1u) == 1u), 0xffffffffu, l == 63u);',
+				'\t}',
+				'\tlet uVal = l * 100u + 7u;',
+				'\tlet fVal = f32(l) * 0.5 - 12.25;',
+				'\tlet v4Val = vec4f(f32(l), -f32(l), f32(l) * 0.25, 100.0 + f32(l));',
+				`\tlet pu = ${permU.name}(invocation, dispatch, uVal, srcLane);`,
+				`\tlet pf = ${permF.name}(invocation, dispatch, fVal, srcLane);`,
+				`\tlet pv = ${permV4.name}(invocation, dispatch, v4Val, srcLane);`,
+				'\tout[l] = pu;',
+				'\tout[64u + l] = bitcast<u32>(pf);',
+				'\tout[128u + l * 4u] = bitcast<u32>(pv.x);',
+				'\tout[128u + l * 4u + 1u] = bitcast<u32>(pv.y);',
+				'\tout[128u + l * 4u + 2u] = bitcast<u32>(pv.z);',
+				'\tout[128u + l * 4u + 3u] = bitcast<u32>(pv.w);',
+			].join('\n')
+			const configs = [
+				{ size: [64, 1, 1] as const, subgroups: true },
+				{ size: [8, 8, 1] as const, subgroups: true },
+				{ size: [64, 1, 1] as const, subgroups: false },
+			] as const
+
+			for (const { size, subgroups } of configs) {
+				const prog = createWGSLProgram({
+					name: `permute64_${size[0]}x${size[1]}_${subgroups ? 'sg' : 'base'}`,
+					entry: { name: 'main', size, source: entrySource },
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [permU, permF, permV4],
+				})
+				const res = await evaluateDawnProgram(
+					page,
+					{
+						program: prog,
+						options: { extensions: { subgroups } },
+						buffers: [{ size: 384 * 4, words: [] }],
+						slots: { out: { buffer: 0, offset: 0, size: 384 * 4 } },
+						batches: [0, 1, 2, 3].map((mode) => ({
+							steps: [{ values: { mode }, grid: [1, 1, 1] as const }],
+							reads: [{ buffer: 0, offset: 0, count: 384 }],
+						})),
+					},
+					subgroups ? ['subgroups'] : [],
+				)
+				expect(res.failure).toBeUndefined()
+				expect(res.error).toBeUndefined()
+				for (const mode of [0, 1, 2, 3] as const) {
+					const out = requireValue(res.batches[mode]?.reads[0])
+					const targets = Array.from({ length: 64 }, (_, l) =>
+						Math.min(
+							mode === 0
+								? 63 - l
+								: mode === 1
+									? 17
+									: mode === 2
+										? (l * 13 + 7) & 63
+										: l === 63
+											? 0xffff_ffff
+											: (l & 1) === 1
+												? 64 + l * 10
+												: l,
+							63,
+						),
+					)
+					expect(out.slice(0, 64)).toStrictEqual(targets.map((t) => t * 100 + 7))
+					expect(computeWGSLFloats(out.slice(64, 128))).toStrictEqual(
+						targets.map((t) => t * 0.5 - 12.25),
+					)
+					expect(computeWGSLFloats(out.slice(128, 384))).toStrictEqual(
+						targets.flatMap((t) => [t, -t, t * 0.25, 100 + t]),
+					)
+				}
+			}
 		})
 	})
 })

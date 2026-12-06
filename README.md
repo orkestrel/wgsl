@@ -30,15 +30,25 @@ The `@orkestrel/wgsl` entry is host-independent and reads no browser or Node glo
   uploads aligned uniforms through `WGSLSlab`, records ordered `write`, `copy`, `clear`, and
   coalesced `read(spans)` operations over pooled staging buffers, and traces passes and GPU
   timestamps when enabled.
-- **Math and compute canon.** Static Tier 1 and numerical fragments cover `WGSL_PLACE`, `WGSL_SUM`,
+- **Math and compute canon.** Static Tier 1 and Tier 2 fragments cover `WGSL_PLACE`, `WGSL_SUM`,
   `WGSL_PEAK`, `WGSL_HALF`, `WGSL_BYTES`, `WGSL_BFLOAT`, `WGSL_FLOAT`, `WGSL_MATH`, `WGSL_JOIN`,
-  `WGSL_WELFORD`, `WGSL_COMPENSATED`, `WGSL_HASH`, `WGSL_TILE`, `WGSL_ORDER`, `WGSL_EFT`, and
-  `WGSL_RANDOM`, paired with TypeScript host twins (`widenWGSLHalf`, `narrowWGSLHalf`,
-  `widenWGSLBFloat`, `narrowWGSLBFloat`, `unpackWGSLBytes`, `packWGSLBytes`, `encodeWGSLFloatOrder`,
-  `decodeWGSLFloatOrder`, and `computeWGSLPhilox`). Parameterized factories (`createWGSLReduce`,
-  `createWGSLArgReduce`, `createWGSLScan`, `createWGSLBroadcast`, `createWGSLSort`,
-  `createWGSLPairSort`, `createWGSLMonoidReduce`, and `createWGSLTranspose`) build exact-by-default
-  workgroup collectives with explicit opt-in subgroup reordering.
+  `WGSL_WELFORD`, `WGSL_COMPENSATED`, `WGSL_HASH`, `WGSL_TILE`, `WGSL_ORDER`, `WGSL_EFT`,
+  `WGSL_RANDOM`, `WGSL_DOUBLE`, `WGSL_SPECIAL`, `WGSL_COMPLEX`, `WGSL_QUATERNION`, `WGSL_DUAL`,
+  `WGSL_MATRIX`, `WGSL_MORTON`, `WGSL_FP8`, and `WGSL_QUASI`, all executing `0` `fma()` calls and
+  paired with TypeScript host twins (`widenWGSLHalf`, `narrowWGSLHalf`, `widenWGSLBFloat`,
+  `narrowWGSLBFloat`, `unpackWGSLBytes`, `packWGSLBytes`, `encodeWGSLFloatOrder`,
+  `decodeWGSLFloatOrder`, `computeWGSLPhilox`, `computeWGSLErf`, `computeWGSLErfc`,
+  `computeWGSLInverseErf`, `computeWGSLLogGamma`, `divideWGSLComplex`, `multiplyWGSLQuaternion`,
+  `rotateWGSLVector`, `invertWGSLMatrix3`, `encodeWGSLMorton2`, `decodeWGSLMorton2`,
+  `encodeWGSLMorton3`, `decodeWGSLMorton3`, `encodeWGSLDouble`, `decodeWGSLDouble`,
+  `widenWGSLE4M3`, `narrowWGSLE4M3`, `widenWGSLE5M2`, `narrowWGSLE5M2`, `sampleWGSLHalton`,
+  `sampleWGSLPlastic2`, and `sampleWGSLSobol2`) and the `isWGSLFloatPair` validator. Parameterized
+  factories (`createWGSLReduce`, `createWGSLArgReduce`, `createWGSLScan`, `createWGSLBroadcast`,
+  `createWGSLSort`, `createWGSLPairSort`, `createWGSLMonoidReduce`, `createWGSLTranspose`,
+  `createWGSLCompact`, `createWGSLPartition`, `createWGSLHistogram`, `createWGSLSegmentedScan`,
+  `createWGSLSegmentedReduce`, `createWGSLRadixRank`, and `createWGSLPermute`) build
+  exact-by-default workgroup, partitioned, and tile collectives with explicit opt-in subgroup
+  reordering.
 
 ## Guide
 

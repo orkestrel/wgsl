@@ -1,18 +1,25 @@
 import type {
 	WGSLArgReduceInput,
 	WGSLBroadcastInput,
+	WGSLCompactInput,
 	WGSLFieldMap,
 	WGSLFragment,
 	WGSLFragmentInput,
 	WGSLGrid,
+	WGSLHistogramInput,
 	WGSLMonoidReduceInput,
 	WGSLOverride,
 	WGSLOverrideMap,
 	WGSLPairSortInput,
+	WGSLPartitionInput,
+	WGSLPermuteInput,
 	WGSLProgram,
 	WGSLProgramInput,
+	WGSLRadixRankInput,
 	WGSLReduceInput,
 	WGSLScanInput,
+	WGSLSegmentedReduceInput,
+	WGSLSegmentedScanInput,
 	WGSLSessionInterface,
 	WGSLSessionOptions,
 	WGSLSlot,
@@ -43,6 +50,7 @@ import {
 import {
 	WGSL_ARG_REDUCE_OPERATIONS,
 	WGSL_COMPENSATED,
+	WGSL_HISTOGRAM_SIZES,
 	WGSL_MATH,
 	WGSL_MONOIDS,
 	WGSL_ORDER,
@@ -860,8 +868,11 @@ export function createWGSLReduce(input: WGSLReduceInput): WGSLFragment {
  * index: u32) -> {Stem}Result`. Ties always resolve to the lowest `index`, `f32` comparisons use
  * bit-level subnormal-safe total-order keys (`-0.0` ties `+0.0` by index while preserving original
  * bits, and finite or infinite values always beat `NaN`), and both the 2D-safe base and the
- * `linear: true` `subgroups` variant return through `workgroupUniformLoad`. Thrown with code `ARGUMENT`
- * for malformed options or an invalid `name`.
+ * `linear: true` `subgroups` variant return through `workgroupUniformLoad`. When padding inactive
+ * `f32` lanes with a `NaN` or `±Infinity` sentinel, mask the bit pattern with a runtime input such
+ * as `bitcast<f32>(0x7fc00000u | (invocation.local_invocation_index & 0u))` (`0xff800000u` for
+ * `-Infinity`, `0x7f800000u` for `+Infinity`), because Tint rejects const-expression `NaN` and
+ * `Infinity` bitcasts. Thrown with code `ARGUMENT` for malformed options or an invalid `name`.
  *
  * @param input - The arg-reduction's workgroup count, selecting operation, element type, and optional name
  * @returns The frozen arg-reduction fragment
@@ -1405,17 +1416,24 @@ export function createWGSLBroadcast(input: WGSLBroadcastInput): WGSLFragment {
 }
 
 /**
- * Creates a frozen workgroup bitonic sort fragment in `'ascending'` or `'descending'` order.
+ * Creates a frozen workgroup or partitioned bitonic sort fragment in `'ascending'` or `'descending'` order.
  *
  * @remarks
  * Declares one 4-byte-per-lane shared array `var<workgroup> {stem}Shared` and
- * `fn {stem}(invocation: Invocation, dispatch: Dispatch, value: {element}) -> {element}`. For
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, value: {element}) -> {element}`. `width`
+ * defaults to `workgroup` and must not exceed `workgroup`; when `width < workgroup`, each
+ * contiguous `width`-lane partition sorts independently using `lane = local & (width - 1)`. For
  * `'f32'`, links `WGSL_ORDER` and sorts invertible total-order `u32` keys so `-0.0` stays distinct
  * from `+0.0` and `NaN` always lands at the end of both `'ascending'` and `'descending'` outputs.
- * Attaches a `linear: true` `subgroups` variant running all strides `< subgroup_size` in registers
- * through `subgroupShuffleXor`. Thrown with code `ARGUMENT` for malformed options or an invalid `name`.
+ * When padding inactive `f32` lanes with a `NaN` or `±Infinity` sentinel, mask the bit pattern with
+ * a runtime input such as `bitcast<f32>(0x7fc00000u | (invocation.local_invocation_index & 0u))`
+ * (`0xff800000u` for `-Infinity`, `0x7f800000u` for `+Infinity`), because Tint rejects
+ * const-expression `NaN` and `Infinity` bitcasts. Attaches a `linear: true` `subgroups` variant
+ * running all strides `< subgroup_size` in registers through `subgroupShuffleXor` (`0` barriers
+ * when `subgroup_size >= width`). Thrown with code `ARGUMENT` for malformed options, an invalid
+ * `name`, or `width > workgroup`.
  *
- * @param input - The sort's workgroup count, direction, element type, and optional name
+ * @param input - The sort's workgroup count, optional partition width, direction, element type, and optional name
  * @returns The frozen sort fragment
  *
  * @example
@@ -1429,6 +1447,7 @@ export function createWGSLSort(input: WGSLSortInput): WGSLFragment {
 		{
 			name: optionalOption(isString),
 			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			width: optionalOption(literalOf(WGSL_REDUCE_WIDTHS)),
 			order: requiredOption(literalOf(WGSL_SORT_ORDERS)),
 			element: requiredOption(literalOf(WGSL_SCALARS)),
 		} satisfies OptionFieldsFor<WGSLSortInput>,
@@ -1441,21 +1460,35 @@ export function createWGSLSort(input: WGSLSortInput): WGSLFragment {
 					cause,
 				})
 			},
-			check: ({ name }) => {
+			check: ({ name, workgroup, width }) => {
 				if (name !== undefined && !isWGSLIdentifier(name)) {
 					throw new WGSLError(
 						`A sort fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
 						{ code: 'ARGUMENT', context: { name } },
 					)
 				}
+				if (width !== undefined && width > workgroup) {
+					throw new WGSLError(
+						`A sort partition width (${width}) must not exceed its workgroup (${workgroup}).`,
+						{ code: 'ARGUMENT', context: { workgroup, width } },
+					)
+				}
 			},
 		},
 	)
-	const { name, workgroup, order, element } = resolved
+	const { name, workgroup, width, order, element } = resolved
+	const effectiveWidth = width ?? workgroup
+	const partitioned = effectiveWidth < workgroup
 	const orderTag = order === 'ascending' ? 'Ascending' : 'Descending'
-	const stem = name ?? `sort${orderTag}${element.toUpperCase()}${workgroup}`
+	const stem =
+		name ??
+		(partitioned
+			? `sort${orderTag}${element.toUpperCase()}${workgroup}Width${effectiveWidth}`
+			: `sort${orderTag}${element.toUpperCase()}${workgroup}`)
 	const sharedType = element === 'f32' ? 'u32' : element
-	const wantAscending = order === 'ascending' ? '(local & size) == 0u' : '(local & size) != 0u'
+	const laneExpr = partitioned ? 'lane' : 'local'
+	const wantAscending =
+		order === 'ascending' ? `(${laneExpr} & size) == 0u` : `(${laneExpr} & size) != 0u`
 	const encodeLines =
 		element === 'f32'
 			? order === 'ascending'
@@ -1483,10 +1516,11 @@ export function createWGSLSort(input: WGSLSortInput): WGSLFragment {
 		'',
 		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}) -> ${element} {`,
 		'\tlet local = invocation.local_invocation_index;',
+		...(partitioned ? [`\tlet lane = local & ${effectiveWidth - 1}u;`] : []),
 		...encodeLines,
 		`\t${stem}Shared[local] = ${initialKey};`,
 		'\tworkgroupBarrier();',
-		`\tfor (var size = 2u; size <= ${workgroup}u; size = size << 1u) {`,
+		`\tfor (var size = 2u; size <= ${effectiveWidth}u; size = size << 1u) {`,
 		`\t\tlet dir = ${wantAscending};`,
 		'\t\tfor (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {',
 		'\t\t\tlet partner = local ^ stride;',
@@ -1510,10 +1544,24 @@ export function createWGSLSort(input: WGSLSortInput): WGSLFragment {
 		'',
 		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}) -> ${element} {`,
 		'\tlet local = invocation.local_invocation_index;',
+		...(partitioned ? [`\tlet lane = local & ${effectiveWidth - 1}u;`] : []),
 		'\tlet sgSize = dispatch.subgroup_size;',
 		...encodeLines,
 		`\tvar cur = ${initialKey};`,
-		`\tfor (var size = 2u; size <= ${workgroup}u; size = size << 1u) {`,
+		`\tif (sgSize >= ${effectiveWidth}u) {`,
+		`\t\tfor (var size = 2u; size <= ${effectiveWidth}u; size = size << 1u) {`,
+		`\t\t\tlet dir = ${wantAscending};`,
+		'\t\t\tfor (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {',
+		'\t\t\t\tlet other = subgroupShuffleXor(cur, stride);',
+		'\t\t\t\tlet isUpper = (local & stride) != 0u;',
+		'\t\t\t\tlet wantMax = dir == isUpper;',
+		'\t\t\t\tlet takeOther = select((other < cur), (other > cur), wantMax);',
+		'\t\t\t\tcur = select(cur, other, takeOther);',
+		'\t\t\t}',
+		'\t\t}',
+		`\t\treturn ${decodeCur};`,
+		'\t}',
+		`\tfor (var size = 2u; size <= ${effectiveWidth}u; size = size << 1u) {`,
 		`\t\tlet dir = ${wantAscending};`,
 		'\t\tvar stride = size >> 1u;',
 		'\t\tif (stride >= sgSize) {',
@@ -1554,19 +1602,26 @@ export function createWGSLSort(input: WGSLSortInput): WGSLFragment {
 }
 
 /**
- * Creates a frozen workgroup key-index pair sort fragment with deterministic ascending-index tie-breaking.
+ * Creates a frozen workgroup or partitioned key-index pair sort fragment with deterministic ascending-index tie-breaking.
  *
  * @remarks
  * Declares `struct {Stem}Result { value: {element}, index: u32 }`, one workgroup scratch variable
  * `{stem}Shared`, and
  * `fn {stem}(invocation: Invocation, dispatch: Dispatch, value: {element}, index: u32) -> {Stem}Result`.
- * Equal keys always break ties by ascending `u32` index in both `'ascending'` and `'descending'`
- * orders. For `'f32'`, links `WGSL_ORDER`, treats `-0.0` and `+0.0` as equal keys while preserving
- * each element's original bits in `result.value`, and places `NaN` at the end in both orders.
- * Attaches a `linear: true` `subgroups` variant running strides `< subgroup_size` in registers through
- * `subgroupShuffleXor`. Thrown with code `ARGUMENT` for malformed options or an invalid `name`.
+ * `width` defaults to `workgroup` and must not exceed `workgroup`; when `width < workgroup`, each
+ * contiguous `width`-lane partition sorts independently using `lane = local & (width - 1)`. Equal
+ * keys always break ties by ascending `u32` index in both `'ascending'` and `'descending'` orders.
+ * For `'f32'`, links `WGSL_ORDER`, treats `-0.0` and `+0.0` as equal keys while preserving each
+ * element's original bits in `result.value`, and places `NaN` at the end in both orders. When
+ * padding inactive `f32` lanes with a `NaN` or `±Infinity` sentinel, mask the bit pattern with a
+ * runtime input such as `bitcast<f32>(0x7fc00000u | (invocation.local_invocation_index & 0u))`
+ * (`0xff800000u` for `-Infinity`, `0x7f800000u` for `+Infinity`), because Tint rejects
+ * const-expression `NaN` and `Infinity` bitcasts. Attaches a `linear: true` `subgroups` variant
+ * running strides `< subgroup_size` in registers through `subgroupShuffleXor` (`0` barriers when
+ * `subgroup_size >= width`). Thrown with code `ARGUMENT` for malformed options, an invalid `name`,
+ * or `width > workgroup`.
  *
- * @param input - The pair sort's workgroup count, direction, key element type, and optional name
+ * @param input - The pair sort's workgroup count, optional partition width, direction, key element type, and optional name
  * @returns The frozen key-index pair sort fragment
  *
  * @example
@@ -1580,6 +1635,7 @@ export function createWGSLPairSort(input: WGSLPairSortInput): WGSLFragment {
 		{
 			name: optionalOption(isString),
 			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			width: optionalOption(literalOf(WGSL_REDUCE_WIDTHS)),
 			order: requiredOption(literalOf(WGSL_SORT_ORDERS)),
 			element: requiredOption(literalOf(WGSL_SCALARS)),
 		} satisfies OptionFieldsFor<WGSLPairSortInput>,
@@ -1592,23 +1648,36 @@ export function createWGSLPairSort(input: WGSLPairSortInput): WGSLFragment {
 					cause,
 				})
 			},
-			check: ({ name }) => {
+			check: ({ name, workgroup, width }) => {
 				if (name !== undefined && !isWGSLIdentifier(name)) {
 					throw new WGSLError(
 						`A pair sort fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
 						{ code: 'ARGUMENT', context: { name } },
 					)
 				}
+				if (width !== undefined && width > workgroup) {
+					throw new WGSLError(
+						`A pair sort partition width (${width}) must not exceed its workgroup (${workgroup}).`,
+						{ code: 'ARGUMENT', context: { workgroup, width } },
+					)
+				}
 			},
 		},
 	)
-	const { name, workgroup, order, element } = resolved
+	const { name, workgroup, width, order, element } = resolved
+	const effectiveWidth = width ?? workgroup
+	const partitioned = effectiveWidth < workgroup
 	const orderTag = order === 'ascending' ? 'Ascending' : 'Descending'
-	const stem = name ?? `pairSort${orderTag}${element.toUpperCase()}${workgroup}`
+	const stem =
+		name ??
+		(partitioned
+			? `pairSort${orderTag}${element.toUpperCase()}${workgroup}Width${effectiveWidth}`
+			: `pairSort${orderTag}${element.toUpperCase()}${workgroup}`)
 	const pascal = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}`
 	const resultType = `${pascal}Result`
 	const scratchType = `${pascal}Scratch`
 	const isFloat = element === 'f32'
+	const laneExpr = partitioned ? 'lane' : 'local'
 	const beforeOp = order === 'ascending' ? '<' : '>'
 	const afterOp = order === 'ascending' ? '>' : '<'
 	const encodeLines = isFloat
@@ -1663,80 +1732,7 @@ export function createWGSLPairSort(input: WGSLPairSortInput): WGSLFragment {
 				`\t\t\t\t${stem}Shared.indices[local] = select(li, ri, swap);`,
 				`\t\t\t\t${stem}Shared.indices[partner] = select(ri, li, swap);`,
 			]
-	const source = [
-		`struct ${resultType} {`,
-		`\tvalue: ${element},`,
-		'\tindex: u32,',
-		'}',
-		'',
-		`struct ${scratchType} {`,
-		...scratchFields,
-		'}',
-		'',
-		`var<workgroup> ${stem}Shared: ${scratchType};`,
-		'',
-		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, index: u32) -> ${resultType} {`,
-		'\tlet local = invocation.local_invocation_index;',
-		...encodeLines,
-		...(isFloat ? [`\t${stem}Shared.keys[local] = encoded;`] : []),
-		`\t${stem}Shared.values[local] = value;`,
-		`\t${stem}Shared.indices[local] = index;`,
-		'\tworkgroupBarrier();',
-		`\tfor (var size = 2u; size <= ${workgroup}u; size = size << 1u) {`,
-		'\t\tlet forward = (local & size) == 0u;',
-		'\t\tfor (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {',
-		'\t\t\tlet partner = local ^ stride;',
-		'\t\t\tif (partner > local) {',
-		...ldsLoadSwap,
-		'\t\t\t}',
-		'\t\t\tworkgroupBarrier();',
-		'\t\t}',
-		'\t}',
-		`\tlet result = ${resultType}(${stem}Shared.values[local], ${stem}Shared.indices[local]);`,
-		'\tworkgroupBarrier();',
-		'\treturn result;',
-		'}',
-	].join('\n')
-	const variantLdsSwap = ldsLoadSwap.map((line) => `\t${line}`)
-	const variantSource = [
-		`struct ${resultType} {`,
-		`\tvalue: ${element},`,
-		'\tindex: u32,',
-		'}',
-		'',
-		`struct ${scratchType} {`,
-		...scratchFields,
-		'}',
-		'',
-		`var<workgroup> ${stem}Shared: ${scratchType};`,
-		'',
-		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, index: u32) -> ${resultType} {`,
-		'\tlet local = invocation.local_invocation_index;',
-		'\tlet sgSize = dispatch.subgroup_size;',
-		...encodeLines,
-		...(isFloat ? ['\tvar curKey = encoded;'] : []),
-		'\tvar curVal = value;',
-		'\tvar curIdx = index;',
-		`\tfor (var size = 2u; size <= ${workgroup}u; size = size << 1u) {`,
-		'\t\tlet forward = (local & size) == 0u;',
-		'\t\tvar stride = size >> 1u;',
-		'\t\tif (stride >= sgSize) {',
-		...(isFloat ? [`\t\t\t${stem}Shared.keys[local] = curKey;`] : []),
-		`\t\t\t${stem}Shared.values[local] = curVal;`,
-		`\t\t\t${stem}Shared.indices[local] = curIdx;`,
-		'\t\t\tworkgroupBarrier();',
-		'\t\t\tfor (; stride >= sgSize; stride = stride >> 1u) {',
-		'\t\t\t\tlet partner = local ^ stride;',
-		'\t\t\t\tif (partner > local) {',
-		...variantLdsSwap,
-		'\t\t\t\t}',
-		'\t\t\t\tworkgroupBarrier();',
-		'\t\t\t}',
-		...(isFloat ? [`\t\t\tcurKey = ${stem}Shared.keys[local];`] : []),
-		`\t\t\tcurVal = ${stem}Shared.values[local];`,
-		`\t\t\tcurIdx = ${stem}Shared.indices[local];`,
-		'\t\t}',
-		'\t\tfor (; stride > 0u; stride = stride >> 1u) {',
+	const shuffleStepLines = [
 		...(isFloat ? ['\t\t\tlet ok = subgroupShuffleXor(curKey, stride);'] : []),
 		'\t\t\tlet ov = subgroupShuffleXor(curVal, stride);',
 		'\t\t\tlet oi = subgroupShuffleXor(curIdx, stride);',
@@ -1756,6 +1752,94 @@ export function createWGSLPairSort(input: WGSLPairSortInput): WGSLFragment {
 				]),
 		'\t\t\tcurVal = select(curVal, ov, takeOther);',
 		'\t\t\tcurIdx = select(curIdx, oi, takeOther);',
+	]
+	const source = [
+		`struct ${resultType} {`,
+		`\tvalue: ${element},`,
+		'\tindex: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		...scratchFields,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, index: u32) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		...(partitioned ? [`\tlet lane = local & ${effectiveWidth - 1}u;`] : []),
+		...encodeLines,
+		...(isFloat ? [`\t${stem}Shared.keys[local] = encoded;`] : []),
+		`\t${stem}Shared.values[local] = value;`,
+		`\t${stem}Shared.indices[local] = index;`,
+		'\tworkgroupBarrier();',
+		`\tfor (var size = 2u; size <= ${effectiveWidth}u; size = size << 1u) {`,
+		`\t\tlet forward = (${laneExpr} & size) == 0u;`,
+		'\t\tfor (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {',
+		'\t\t\tlet partner = local ^ stride;',
+		'\t\t\tif (partner > local) {',
+		...ldsLoadSwap,
+		'\t\t\t}',
+		'\t\t\tworkgroupBarrier();',
+		'\t\t}',
+		'\t}',
+		`\tlet result = ${resultType}(${stem}Shared.values[local], ${stem}Shared.indices[local]);`,
+		'\tworkgroupBarrier();',
+		'\treturn result;',
+		'}',
+	].join('\n')
+	const variantLdsSwap = ldsLoadSwap.map((line) => `\t${line}`)
+	const fastShuffleLines = shuffleStepLines.map((line) => `\t${line}`)
+	const variantSource = [
+		`struct ${resultType} {`,
+		`\tvalue: ${element},`,
+		'\tindex: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		...scratchFields,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, index: u32) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		...(partitioned ? [`\tlet lane = local & ${effectiveWidth - 1}u;`] : []),
+		'\tlet sgSize = dispatch.subgroup_size;',
+		...encodeLines,
+		...(isFloat ? ['\tvar curKey = encoded;'] : []),
+		'\tvar curVal = value;',
+		'\tvar curIdx = index;',
+		`\tif (sgSize >= ${effectiveWidth}u) {`,
+		`\t\tfor (var size = 2u; size <= ${effectiveWidth}u; size = size << 1u) {`,
+		`\t\t\tlet forward = (${laneExpr} & size) == 0u;`,
+		'\t\t\tfor (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {',
+		...fastShuffleLines,
+		'\t\t\t}',
+		'\t\t}',
+		`\t\treturn ${resultType}(curVal, curIdx);`,
+		'\t}',
+		`\tfor (var size = 2u; size <= ${effectiveWidth}u; size = size << 1u) {`,
+		`\t\tlet forward = (${laneExpr} & size) == 0u;`,
+		'\t\tvar stride = size >> 1u;',
+		'\t\tif (stride >= sgSize) {',
+		...(isFloat ? [`\t\t\t${stem}Shared.keys[local] = curKey;`] : []),
+		`\t\t\t${stem}Shared.values[local] = curVal;`,
+		`\t\t\t${stem}Shared.indices[local] = curIdx;`,
+		'\t\t\tworkgroupBarrier();',
+		'\t\t\tfor (; stride >= sgSize; stride = stride >> 1u) {',
+		'\t\t\t\tlet partner = local ^ stride;',
+		'\t\t\t\tif (partner > local) {',
+		...variantLdsSwap,
+		'\t\t\t\t}',
+		'\t\t\t\tworkgroupBarrier();',
+		'\t\t\t}',
+		...(isFloat ? [`\t\t\tcurKey = ${stem}Shared.keys[local];`] : []),
+		`\t\t\tcurVal = ${stem}Shared.values[local];`,
+		`\t\t\tcurIdx = ${stem}Shared.indices[local];`,
+		'\t\t}',
+		'\t\tfor (; stride > 0u; stride = stride >> 1u) {',
+		...shuffleStepLines,
 		'\t\t}',
 		'\t}',
 		'\tworkgroupBarrier();',
@@ -2040,4 +2124,1560 @@ export function createWGSLTranspose(input: WGSLTransposeInput): WGSLFragment {
 					'}',
 				].join('\n')
 	return createWGSLFragment({ name: stem, source, uses: [WGSL_TILE], workgroup: 256 })
+}
+
+/**
+ * Creates a frozen workgroup stream-compaction fragment returning each lane's exclusive kept offset and workgroup-wide total.
+ *
+ * @remarks
+ * Declares `struct {Stem}Result { offset: u32, total: u32 }`, one workgroup scratch variable
+ * `{stem}Shared`, and `fn {stem}(invocation: Invocation, dispatch: Dispatch, keep: bool) -> {Stem}Result`.
+ * `offset` holds the `0`-based count of preceding lanes with `keep == true`, and every lane
+ * receives the same workgroup-wide `total` count of kept lanes (`sgCount` when `num_subgroups == 1`
+ * on the 1D ballot path, `workgroupUniformLoad` otherwise). Because WGSL static uniformity analysis
+ * taints a returned `struct` carrying per-lane `offset`, callers branching before a barrier must
+ * reload `total` through `workgroupUniformLoad`, or pair with `WGSL_JOIN` or `createWGSLBroadcast`.
+ * Attaches both a 1D `linear: true` direct `subgroupBallot` variant (`0` barriers when
+ * `num_subgroups == 1`) and a 2D-safe remapped `subgroupBallot` variant requiring `subgroup_id`,
+ * clamping every ballot mask to `activeSg = min(dispatch.subgroup_size, workgroup)` across
+ * `subgroup_size <= 32` and `vec4u` paths. Thrown with code `ARGUMENT` for malformed options or an
+ * invalid `name`.
+ *
+ * @param input - The compaction's workgroup count and optional name
+ * @returns The frozen stream-compaction fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLCompact({ workgroup: 256 }).name // 'compact256'
+ * ```
+ */
+export function createWGSLCompact(input: WGSLCompactInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+		} satisfies OptionFieldsFor<WGSLCompactInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLCompact')
+				return new WGSLError(`The compaction options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A compaction fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup } = resolved
+	const stem = name ?? `compact${workgroup}`
+	const pascal = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}`
+	const resultType = `${pascal}Result`
+	const scratchType = `${pascal}Scratch`
+	const ballotCountLines = [
+		'\tvar sgCount = 0u;',
+		'\tvar sgRank = 0u;',
+		'\tif (sgSize <= 32u) {',
+		'\t\tlet activeMask = 0xffffffffu >> ((32u - activeSg) & 31u);',
+		'\t\tlet lowerMask = (1u << sgLane) - 1u;',
+		'\t\tlet masked = ballot.x & activeMask;',
+		'\t\tsgCount = countOneBits(masked);',
+		'\t\tsgRank = countOneBits(masked & lowerMask);',
+		'\t} else {',
+		'\t\tlet a0 = select(0u, 0xffffffffu >> ((32u - min(activeSg, 32u)) & 31u), activeSg > 0u);',
+		'\t\tlet a1 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 32u, 32u)) & 31u), activeSg > 32u);',
+		'\t\tlet a2 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 64u, 32u)) & 31u), activeSg > 64u);',
+		'\t\tlet a3 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 96u, 32u)) & 31u), activeSg > 96u);',
+		'\t\tlet l0 = select(0u, 0xffffffffu >> ((32u - min(sgLane, 32u)) & 31u), sgLane > 0u);',
+		'\t\tlet l1 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 32u, 32u)) & 31u), sgLane > 32u);',
+		'\t\tlet l2 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 64u, 32u)) & 31u), sgLane > 64u);',
+		'\t\tlet l3 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 96u, 32u)) & 31u), sgLane > 96u);',
+		'\t\tlet masked = ballot & vec4u(a0, a1, a2, a3);',
+		'\t\tlet cVec = countOneBits(masked);',
+		'\t\tsgCount = cVec.x + cVec.y + cVec.z + cVec.w;',
+		'\t\tlet rVec = countOneBits(masked & vec4u(l0, l1, l2, l3));',
+		'\t\tsgRank = rVec.x + rVec.y + rVec.z + rVec.w;',
+		'\t}',
+	]
+	const spineScanLines = [
+		'\tif (numSg <= sgSize) {',
+		'\t\tlet isLive = sgId == 0u && sgLane < numSg;',
+		`\t\tlet sgVal = select(0u, ${stem}Shared.counts[select(0u, sgLane, isLive)], isLive);`,
+		'\t\tlet sgBase = subgroupExclusiveAdd(sgVal);',
+		'\t\tif (isLive) {',
+		`\t\t\t${stem}Shared.counts[sgLane] = sgBase;`,
+		'\t\t}',
+		'\t\tif (sgId == 0u && sgLane == numSg - 1u) {',
+		`\t\t\t${stem}Shared.total = sgBase + sgVal;`,
+		'\t\t}',
+		'\t} else {',
+		'\t\tif (local == 0u) {',
+		'\t\t\tvar carry = 0u;',
+		'\t\t\tfor (var i = 0u; i < numSg; i += 1u) {',
+		`\t\t\t\tlet current = ${stem}Shared.counts[i];`,
+		`\t\t\t\t${stem}Shared.counts[i] = carry;`,
+		'\t\t\t\tcarry += current;',
+		'\t\t\t}',
+		`\t\t\t${stem}Shared.total = carry;`,
+		'\t\t}',
+		'\t}',
+	]
+	const source = [
+		`struct ${resultType} {`,
+		'\toffset: u32,',
+		'\ttotal: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tcounts: array<u32, ${workgroup}>,`,
+		'\ttotal: u32,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, keep: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet flag = select(0u, 1u, keep);',
+		`\t${stem}Shared.counts[local] = select(flag, 0u, local == ${workgroup - 1}u);`,
+		'\tworkgroupBarrier();',
+		`\tfor (var span = 1u; span < ${workgroup >> 1}u; span = span << 1u) {`,
+		'\t\tlet stride = span << 1u;',
+		`\t\tif (local < ${workgroup - 1}u && ((local + 1u) & (stride - 1u)) == 0u) {`,
+		`\t\t\t${stem}Shared.counts[local] = ${stem}Shared.counts[local - span] + ${stem}Shared.counts[local];`,
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		`\tfor (var span = ${workgroup >> 1}u; span > 0u; span = span >> 1u) {`,
+		'\t\tlet stride = span << 1u;',
+		'\t\tif (((local + 1u) & (stride - 1u)) == 0u) {',
+		`\t\t\tlet prior = ${stem}Shared.counts[local - span];`,
+		`\t\t\tlet carried = ${stem}Shared.counts[local];`,
+		`\t\t\t${stem}Shared.counts[local - span] = carried;`,
+		`\t\t\t${stem}Shared.counts[local] = carried + prior;`,
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		`\tlet offset = ${stem}Shared.counts[local];`,
+		`\tif (local == ${workgroup - 1}u) {`,
+		`\t\t${stem}Shared.total = offset + flag;`,
+		'\t}',
+		`\tlet total = workgroupUniformLoad(&${stem}Shared.total);`,
+		`\treturn ${resultType}(offset, total);`,
+		'}',
+	].join('\n')
+	const directSource = [
+		`struct ${resultType} {`,
+		'\toffset: u32,',
+		'\ttotal: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tcounts: array<u32, ${workgroup >> 2}>,`,
+		'\ttotal: u32,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, keep: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		'\tlet ballot = subgroupBallot(keep);',
+		...ballotCountLines,
+		'\tif (numSg == 1u) {',
+		`\t\treturn ${resultType}(sgRank, sgCount);`,
+		'\t}',
+		'\tif (sgLane == 0u) {',
+		`\t\t${stem}Shared.counts[sgId] = sgCount;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		...spineScanLines,
+		`\tlet total = workgroupUniformLoad(&${stem}Shared.total);`,
+		`\tlet offset = ${stem}Shared.counts[sgId] + sgRank;`,
+		'\tworkgroupBarrier();',
+		`\treturn ${resultType}(offset, total);`,
+		'}',
+	].join('\n')
+	const remappedSource = [
+		`struct ${resultType} {`,
+		'\toffset: u32,',
+		'\ttotal: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tflags: array<u32, ${workgroup}>,`,
+		`\tcounts: array<u32, ${workgroup >> 2}>,`,
+		'\ttotal: u32,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, keep: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		`\t${stem}Shared.flags[local] = select(0u, 1u, keep);`,
+		'\tworkgroupBarrier();',
+		'\tlet lin = sgId * sgSize + sgLane;',
+		`\tlet sgKeep = ${stem}Shared.flags[lin] != 0u;`,
+		'\tlet ballot = subgroupBallot(sgKeep);',
+		...ballotCountLines,
+		'\tif (numSg == 1u) {',
+		`\t\t${stem}Shared.flags[lin] = sgRank;`,
+		'\t\tif (sgLane == 0u) {',
+		`\t\t\t${stem}Shared.total = sgCount;`,
+		'\t\t}',
+		`\t\tlet total = workgroupUniformLoad(&${stem}Shared.total);`,
+		`\t\tlet offset = ${stem}Shared.flags[local];`,
+		'\t\tworkgroupBarrier();',
+		`\t\treturn ${resultType}(offset, total);`,
+		'\t}',
+		'\tif (sgLane == 0u) {',
+		`\t\t${stem}Shared.counts[sgId] = sgCount;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		...spineScanLines,
+		`\tlet total = workgroupUniformLoad(&${stem}Shared.total);`,
+		`\t${stem}Shared.flags[lin] = ${stem}Shared.counts[sgId] + sgRank;`,
+		'\tworkgroupBarrier();',
+		`\tlet offset = ${stem}Shared.flags[local];`,
+		'\tworkgroupBarrier();',
+		`\treturn ${resultType}(offset, total);`,
+		'}',
+	].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		variants: [
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				linear: true,
+				source: directSource,
+			},
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				source: remappedSource,
+			},
+		],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup stable-partition fragment returning each lane's output offset and workgroup-wide pivot.
+ *
+ * @remarks
+ * Declares `struct {Stem}Result { offset: u32, pivot: u32 }`, one workgroup scratch variable
+ * `{stem}Shared`, and `fn {stem}(invocation: Invocation, dispatch: Dispatch, keep: bool) -> {Stem}Result`.
+ * Every lane receives the same workgroup-wide `pivot` count of kept lanes (`sgCount` when
+ * `num_subgroups == 1` on the 1D ballot path, `workgroupUniformLoad` otherwise), and `offset` maps
+ * `keep == true` lanes stably into `0 .. pivot - 1` and `keep == false` lanes stably into
+ * `pivot .. workgroup - 1`. Because WGSL static uniformity analysis taints a returned `struct`
+ * carrying per-lane `offset`, callers branching before a barrier must reload `pivot` through
+ * `workgroupUniformLoad`, or pair with `WGSL_JOIN` or `createWGSLBroadcast`. Attaches both a 1D
+ * `linear: true` direct `subgroupBallot` variant (`0` barriers when `num_subgroups == 1`) and a
+ * 2D-safe remapped `subgroupBallot` variant requiring `subgroup_id`, clamping every ballot mask to
+ * `activeSg = min(dispatch.subgroup_size, workgroup)` across `subgroup_size <= 32` and `vec4u`
+ * paths. Thrown with code `ARGUMENT` for malformed options or an invalid `name`.
+ *
+ * @param input - The partition's workgroup count and optional name
+ * @returns The frozen stable-partition fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLPartition({ workgroup: 256 }).name // 'partition256'
+ * ```
+ */
+export function createWGSLPartition(input: WGSLPartitionInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+		} satisfies OptionFieldsFor<WGSLPartitionInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLPartition')
+				return new WGSLError(`The partition options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A partition fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup } = resolved
+	const stem = name ?? `partition${workgroup}`
+	const pascal = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}`
+	const resultType = `${pascal}Result`
+	const scratchType = `${pascal}Scratch`
+	const ballotCountLines = [
+		'\tvar sgCount = 0u;',
+		'\tvar sgRank = 0u;',
+		'\tif (sgSize <= 32u) {',
+		'\t\tlet activeMask = 0xffffffffu >> ((32u - activeSg) & 31u);',
+		'\t\tlet lowerMask = (1u << sgLane) - 1u;',
+		'\t\tlet masked = ballot.x & activeMask;',
+		'\t\tsgCount = countOneBits(masked);',
+		'\t\tsgRank = countOneBits(masked & lowerMask);',
+		'\t} else {',
+		'\t\tlet a0 = select(0u, 0xffffffffu >> ((32u - min(activeSg, 32u)) & 31u), activeSg > 0u);',
+		'\t\tlet a1 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 32u, 32u)) & 31u), activeSg > 32u);',
+		'\t\tlet a2 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 64u, 32u)) & 31u), activeSg > 64u);',
+		'\t\tlet a3 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 96u, 32u)) & 31u), activeSg > 96u);',
+		'\t\tlet l0 = select(0u, 0xffffffffu >> ((32u - min(sgLane, 32u)) & 31u), sgLane > 0u);',
+		'\t\tlet l1 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 32u, 32u)) & 31u), sgLane > 32u);',
+		'\t\tlet l2 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 64u, 32u)) & 31u), sgLane > 64u);',
+		'\t\tlet l3 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 96u, 32u)) & 31u), sgLane > 96u);',
+		'\t\tlet masked = ballot & vec4u(a0, a1, a2, a3);',
+		'\t\tlet cVec = countOneBits(masked);',
+		'\t\tsgCount = cVec.x + cVec.y + cVec.z + cVec.w;',
+		'\t\tlet rVec = countOneBits(masked & vec4u(l0, l1, l2, l3));',
+		'\t\tsgRank = rVec.x + rVec.y + rVec.z + rVec.w;',
+		'\t}',
+	]
+	const spineScanLines = [
+		'\tif (numSg <= sgSize) {',
+		'\t\tlet isLive = sgId == 0u && sgLane < numSg;',
+		`\t\tlet sgVal = select(0u, ${stem}Shared.counts[select(0u, sgLane, isLive)], isLive);`,
+		'\t\tlet sgBase = subgroupExclusiveAdd(sgVal);',
+		'\t\tif (isLive) {',
+		`\t\t\t${stem}Shared.counts[sgLane] = sgBase;`,
+		'\t\t}',
+		'\t\tif (sgId == 0u && sgLane == numSg - 1u) {',
+		`\t\t\t${stem}Shared.pivot = sgBase + sgVal;`,
+		'\t\t}',
+		'\t} else {',
+		'\t\tif (local == 0u) {',
+		'\t\t\tvar carry = 0u;',
+		'\t\t\tfor (var i = 0u; i < numSg; i += 1u) {',
+		`\t\t\t\tlet current = ${stem}Shared.counts[i];`,
+		`\t\t\t\t${stem}Shared.counts[i] = carry;`,
+		'\t\t\t\tcarry += current;',
+		'\t\t\t}',
+		`\t\t\t${stem}Shared.pivot = carry;`,
+		'\t\t}',
+		'\t}',
+	]
+	const source = [
+		`struct ${resultType} {`,
+		'\toffset: u32,',
+		'\tpivot: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tcounts: array<u32, ${workgroup}>,`,
+		'\tpivot: u32,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, keep: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet flag = select(0u, 1u, keep);',
+		`\t${stem}Shared.counts[local] = select(flag, 0u, local == ${workgroup - 1}u);`,
+		'\tworkgroupBarrier();',
+		`\tfor (var span = 1u; span < ${workgroup >> 1}u; span = span << 1u) {`,
+		'\t\tlet stride = span << 1u;',
+		`\t\tif (local < ${workgroup - 1}u && ((local + 1u) & (stride - 1u)) == 0u) {`,
+		`\t\t\t${stem}Shared.counts[local] = ${stem}Shared.counts[local - span] + ${stem}Shared.counts[local];`,
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		`\tfor (var span = ${workgroup >> 1}u; span > 0u; span = span >> 1u) {`,
+		'\t\tlet stride = span << 1u;',
+		'\t\tif (((local + 1u) & (stride - 1u)) == 0u) {',
+		`\t\t\tlet prior = ${stem}Shared.counts[local - span];`,
+		`\t\t\tlet carried = ${stem}Shared.counts[local];`,
+		`\t\t\t${stem}Shared.counts[local - span] = carried;`,
+		`\t\t\t${stem}Shared.counts[local] = carried + prior;`,
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		`\tlet rank = ${stem}Shared.counts[local];`,
+		`\tif (local == ${workgroup - 1}u) {`,
+		`\t\t${stem}Shared.pivot = rank + flag;`,
+		'\t}',
+		`\tlet pivot = workgroupUniformLoad(&${stem}Shared.pivot);`,
+		'\tlet offset = select(pivot + (local - rank), rank, keep);',
+		`\treturn ${resultType}(offset, pivot);`,
+		'}',
+	].join('\n')
+	const directSource = [
+		`struct ${resultType} {`,
+		'\toffset: u32,',
+		'\tpivot: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tcounts: array<u32, ${workgroup >> 2}>,`,
+		'\tpivot: u32,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, keep: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		'\tlet ballot = subgroupBallot(keep);',
+		...ballotCountLines,
+		'\tif (numSg == 1u) {',
+		'\t\tlet offset = select(sgCount + (local - sgRank), sgRank, keep);',
+		`\t\treturn ${resultType}(offset, sgCount);`,
+		'\t}',
+		'\tif (sgLane == 0u) {',
+		`\t\t${stem}Shared.counts[sgId] = sgCount;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		...spineScanLines,
+		`\tlet pivot = workgroupUniformLoad(&${stem}Shared.pivot);`,
+		`\tlet rank = ${stem}Shared.counts[sgId] + sgRank;`,
+		'\tlet offset = select(pivot + (local - rank), rank, keep);',
+		'\tworkgroupBarrier();',
+		`\treturn ${resultType}(offset, pivot);`,
+		'}',
+	].join('\n')
+	const remappedSource = [
+		`struct ${resultType} {`,
+		'\toffset: u32,',
+		'\tpivot: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tflags: array<u32, ${workgroup}>,`,
+		`\tcounts: array<u32, ${workgroup >> 2}>,`,
+		'\tpivot: u32,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, keep: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		`\t${stem}Shared.flags[local] = select(0u, 1u, keep);`,
+		'\tworkgroupBarrier();',
+		'\tlet lin = sgId * sgSize + sgLane;',
+		`\tlet sgKeep = ${stem}Shared.flags[lin] != 0u;`,
+		'\tlet ballot = subgroupBallot(sgKeep);',
+		...ballotCountLines,
+		'\tif (numSg == 1u) {',
+		`\t\t${stem}Shared.flags[lin] = sgRank;`,
+		'\t\tif (sgLane == 0u) {',
+		`\t\t\t${stem}Shared.pivot = sgCount;`,
+		'\t\t}',
+		`\t\tlet pivot = workgroupUniformLoad(&${stem}Shared.pivot);`,
+		`\t\tlet rank = ${stem}Shared.flags[local];`,
+		'\t\tlet offset = select(pivot + (local - rank), rank, keep);',
+		'\t\tworkgroupBarrier();',
+		`\t\treturn ${resultType}(offset, pivot);`,
+		'\t}',
+		'\tif (sgLane == 0u) {',
+		`\t\t${stem}Shared.counts[sgId] = sgCount;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		...spineScanLines,
+		`\tlet pivot = workgroupUniformLoad(&${stem}Shared.pivot);`,
+		`\t${stem}Shared.flags[lin] = ${stem}Shared.counts[sgId] + sgRank;`,
+		'\tworkgroupBarrier();',
+		`\tlet rank = ${stem}Shared.flags[local];`,
+		'\tlet offset = select(pivot + (local - rank), rank, keep);',
+		'\tworkgroupBarrier();',
+		`\treturn ${resultType}(offset, pivot);`,
+		'}',
+	].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		variants: [
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				linear: true,
+				source: directSource,
+			},
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				source: remappedSource,
+			},
+		],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup atomic histogram fragment with strided clear, weighted tally, bounds-checked read, and single-call convenience collective.
+ *
+ * @remarks
+ * Declares `var<workgroup> {stem}Shared: array<atomic<u32>, {bins}>` and four functions:
+ * `clear{Stem}(invocation)`, `record{Stem}(bin, weight)`, `read{Stem}(bin)`, and
+ * `{stem}(invocation, dispatch, bin, valid)`. Supports `bins` independent of `workgroup`, including
+ * `bins > workgroup`, and uses direct `atomicAdd` without subgroup coalescing. The single-call
+ * `{stem}` function returns bin `local` for `local < bins` (`0u` for `local >= bins`), so when
+ * `bins > workgroup`, bins `workgroup .. bins - 1` are read through `clear{Stem}`, `record{Stem}`,
+ * and `read{Stem}`. Thrown with code `ARGUMENT` for malformed options or an invalid `name`.
+ *
+ * @param input - The histogram's workgroup count, bin count, and optional name
+ * @returns The frozen histogram fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLHistogram({ workgroup: 64, bins: 256 }).name // 'histogram256W64'
+ * ```
+ */
+export function createWGSLHistogram(input: WGSLHistogramInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			bins: requiredOption(literalOf(WGSL_HISTOGRAM_SIZES)),
+		} satisfies OptionFieldsFor<WGSLHistogramInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLHistogram')
+				return new WGSLError(`The histogram options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A histogram fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup, bins } = resolved
+	const stem = name ?? `histogram${bins}W${workgroup}`
+	const pascal = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}`
+	const source = [
+		`var<workgroup> ${stem}Shared: array<atomic<u32>, ${bins}>;`,
+		'',
+		`fn clear${pascal}(invocation: Invocation) {`,
+		'\tlet local = invocation.local_invocation_index;',
+		`\tfor (var b = local; b < ${bins}u; b += ${workgroup}u) {`,
+		`\t\tatomicStore(&${stem}Shared[b], 0u);`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		'}',
+		'',
+		`fn record${pascal}(bin: u32, weight: u32) {`,
+		`\tif (bin < ${bins}u && weight != 0u) {`,
+		`\t\tatomicAdd(&${stem}Shared[bin], weight);`,
+		'\t}',
+		'}',
+		'',
+		`fn read${pascal}(bin: u32) -> u32 {`,
+		`\treturn select(0u, atomicLoad(&${stem}Shared[min(bin, ${bins - 1}u)]), bin < ${bins}u);`,
+		'}',
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, bin: u32, valid: bool) -> u32 {`,
+		'\tlet local = invocation.local_invocation_index;',
+		`\tclear${pascal}(invocation);`,
+		`\tif (valid && bin < ${bins}u) {`,
+		`\t\tatomicAdd(&${stem}Shared[bin], 1u);`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\tlet total = select(0u, atomicLoad(&${stem}Shared[min(local, ${bins - 1}u)]), local < ${bins}u);`,
+		'\tworkgroupBarrier();',
+		'\treturn total;',
+		'}',
+	].join('\n')
+	return createWGSLFragment({ name: stem, source, workgroup })
+}
+
+/**
+ * Creates a frozen workgroup segmented prefix scan fragment for any reduction operation.
+ *
+ * @remarks
+ * Declares one workgroup scratch variable `{stem}Shared` and
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, value: {element}, head: bool) -> {element}`.
+ * Lane `0` always starts a segment (`local == 0u || head`). When `exclusive` is `true`, every
+ * segment head returns its finite identity from `WGSL_REDUCE_IDENTITIES` (finite `±FLT_MAX`,
+ * `±3.4028234663852886e38`, for `f32` `max` and `min`), while internal neutral carry slots use
+ * runtime `±Infinity` across reductions so all-`±Infinity` segments remain exact. When padding
+ * inactive `f32` lanes with a `NaN` or `±Infinity` sentinel, mask the bit pattern with a runtime
+ * input such as `bitcast<f32>(0x7fc00000u | (invocation.local_invocation_index & 0u))`
+ * (`0xff800000u` for `-Infinity`, `0x7f800000u` for `+Infinity`), because Tint rejects
+ * const-expression `NaN` and `Infinity` bitcasts. For associative exact operations (`u32` and `i32`
+ * on all operations, `f32` on `max`/`min`), attaches both a 1D `linear: true` direct subgroup
+ * variant and a 2D-safe remapped subgroup variant requiring `subgroup_id`; for floating-point `sum`
+ * and `mul`, attaches those variants only when `reordered: true`. Thrown with code `ARGUMENT` for
+ * malformed options, an invalid `name`, or bitwise operations (`and`, `or`, `xor`) paired with
+ * `'f32'`.
+ *
+ * @param input - The segmented scan's workgroup count, element type, and optional operation, exclusivity, reordering, and name
+ * @returns The frozen segmented scan fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLSegmentedScan({ workgroup: 256, element: 'f32', exclusive: true }).name // 'segmentedScanExclusiveF32256'
+ * ```
+ */
+export function createWGSLSegmentedScan(input: WGSLSegmentedScanInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			operation: defaultOption(literalOf(WGSL_REDUCE_OPERATIONS), 'sum'),
+			element: requiredOption(literalOf(WGSL_SCALARS)),
+			exclusive: defaultOption(isBoolean, false),
+			reordered: defaultOption(isBoolean, false),
+		} satisfies OptionFieldsFor<WGSLSegmentedScanInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLSegmentedScan')
+				return new WGSLError(`The segmented scan options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name, operation, element }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A segmented scan fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+				if (
+					element === 'f32' &&
+					(operation === 'and' || operation === 'or' || operation === 'xor')
+				) {
+					throw new WGSLError(
+						`Bitwise segmented scan operation ${preview(operation)} requires 'u32' or 'i32', never 'f32'.`,
+						{ code: 'ARGUMENT', context: { operation, element } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup, operation, element, exclusive, reordered } = resolved
+	const exclusiveTag = exclusive ? 'Exclusive' : 'Inclusive'
+	const operationTag =
+		operation === 'sum' ? '' : operation.slice(0, 1).toUpperCase() + operation.slice(1)
+	const elementTag = element.toUpperCase()
+	const stem = name ?? `segmentedScan${exclusiveTag}${operationTag}${elementTag}${workgroup}`
+	const scratchType = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}Scratch`
+	const identity =
+		element === 'f32'
+			? operation === 'and' || operation === 'or' || operation === 'xor'
+				? ''
+				: WGSL_REDUCE_IDENTITIES[operation].f32
+			: WGSL_REDUCE_IDENTITIES[operation][element]
+	const floatExtremum = element === 'f32' && (operation === 'max' || operation === 'min')
+	const carryIdentity = floatExtremum
+		? operation === 'max'
+			? 'bitcast<f32>(0xff800000u | (local & 0u))'
+			: 'bitcast<f32>(0x7f800000u | (local & 0u))'
+		: identity
+	const [opPrefix, opInfix, opSuffix] =
+		operation === 'sum'
+			? ['', ' + ', '']
+			: operation === 'mul'
+				? ['', ' * ', '']
+				: operation === 'max'
+					? ['max(', ', ', ')']
+					: operation === 'min'
+						? ['min(', ', ', ')']
+						: operation === 'and'
+							? ['', ' & ', '']
+							: operation === 'or'
+								? ['', ' | ', '']
+								: ['', ' ^ ', '']
+	const baseLoopWriteLines = exclusive
+		? [
+				'\t\tworkgroupBarrier();',
+				`\t\t${stem}Shared.values[local] = val;`,
+				`\t\t${stem}Shared.heads[local] = flag;`,
+				'\t\tworkgroupBarrier();',
+			]
+		: [
+				`\t\tif (span < ${workgroup >> 1}u) {`,
+				'\t\t\tworkgroupBarrier();',
+				`\t\t\t${stem}Shared.values[local] = val;`,
+				`\t\t\t${stem}Shared.heads[local] = flag;`,
+				'\t\t\tworkgroupBarrier();',
+				'\t\t}',
+			]
+	const baseTailLines = exclusive
+		? [
+				`\tlet prev = select(${carryIdentity}, ${stem}Shared.values[select(0u, local - 1u, local > 0u)], !segHead);`,
+				`\tlet result = select(prev, ${identity}, segHead);`,
+				'\tworkgroupBarrier();',
+				'\treturn result;',
+			]
+		: ['\tworkgroupBarrier();', '\treturn val;']
+	const source = [
+		`struct ${scratchType} {`,
+		`\tvalues: array<${element}, ${workgroup}>,`,
+		`\theads: array<u32, ${workgroup}>,`,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, head: bool) -> ${element} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet segHead = local == 0u || head;',
+		'\tvar val = value;',
+		'\tvar flag = select(0u, 1u, segHead);',
+		`\t${stem}Shared.values[local] = val;`,
+		`\t${stem}Shared.heads[local] = flag;`,
+		'\tworkgroupBarrier();',
+		`\tfor (var span = 1u; span < ${workgroup}u; span = span << 1u) {`,
+		'\t\tif (local >= span && flag == 0u) {',
+		`\t\t\tlet left = ${stem}Shared.values[local - span];`,
+		`\t\t\tlet leftFlag = ${stem}Shared.heads[local - span];`,
+		`\t\t\tval = ${opPrefix}left${opInfix}val${opSuffix};`,
+		'\t\t\tflag = leftFlag;',
+		'\t\t}',
+		...baseLoopWriteLines,
+		'\t}',
+		...baseTailLines,
+		'}',
+	].join('\n')
+	const attachSubgroup =
+		reordered || element !== 'f32' || operation === 'max' || operation === 'min'
+	if (!attachSubgroup) {
+		return createWGSLFragment({ name: stem, source, workgroup })
+	}
+	const intraScanLines = [
+		'\tvar sgVal = sgInput;',
+		'\tvar sgFlag = select(0u, 1u, sgSegHead);',
+		'\tfor (var delta = 1u; delta < activeSg; delta = delta << 1u) {',
+		'\t\tlet upVal = subgroupShuffleUp(sgVal, delta);',
+		'\t\tlet upFlag = subgroupShuffleUp(sgFlag, delta);',
+		'\t\tif (sgLane >= delta && sgFlag == 0u) {',
+		`\t\t\tsgVal = ${opPrefix}upVal${opInfix}sgVal${opSuffix};`,
+		'\t\t\tsgFlag = upFlag;',
+		'\t\t}',
+		'\t}',
+	]
+	const spineLines = [
+		'\tif (numSg <= sgSize) {',
+		'\t\tlet isLive = sgId == 0u && sgLane < numSg;',
+		`\t\tvar spVal = select(${carryIdentity}, ${stem}Shared.totals[select(0u, sgLane, isLive)], isLive);`,
+		`\t\tvar spFlag = select(1u, ${stem}Shared.flags[select(0u, sgLane, isLive)], isLive);`,
+		'\t\tfor (var delta = 1u; delta < activeSg; delta = delta << 1u) {',
+		'\t\t\tlet upVal = subgroupShuffleUp(spVal, delta);',
+		'\t\t\tlet upFlag = subgroupShuffleUp(spFlag, delta);',
+		'\t\t\tif (sgLane >= delta && spFlag == 0u) {',
+		`\t\t\t\tspVal = ${opPrefix}upVal${opInfix}spVal${opSuffix};`,
+		'\t\t\t\tspFlag = upFlag;',
+		'\t\t\t}',
+		'\t\t}',
+		'\t\tif (isLive) {',
+		`\t\t\t${stem}Shared.totals[sgLane] = spVal;`,
+		'\t\t}',
+		'\t} else {',
+		'\t\tif (local == 0u) {',
+		`\t\t\tvar carry = ${stem}Shared.totals[0u];`,
+		'\t\t\tfor (var i = 1u; i < numSg; i += 1u) {',
+		`\t\t\t\tlet current = ${stem}Shared.totals[i];`,
+		`\t\t\t\tlet hasHead = ${stem}Shared.flags[i] != 0u;`,
+		`\t\t\t\tcarry = select(${opPrefix}carry${opInfix}current${opSuffix}, current, hasHead);`,
+		`\t\t\t\t${stem}Shared.totals[i] = carry;`,
+		'\t\t\t}',
+		'\t\t}',
+		'\t}',
+	]
+	const directSingleLines = exclusive
+		? [
+				'\t\tlet prevInSg = subgroupShuffleUp(sgVal, 1u);',
+				`\t\treturn select(prevInSg, ${identity}, segHead);`,
+			]
+		: ['\t\treturn sgVal;']
+	const directTailLines = exclusive
+		? [
+				'\tlet prevInSg = subgroupShuffleUp(incl, 1u);',
+				`\tlet prevFromSpine = select(${carryIdentity}, ${stem}Shared.totals[select(0u, sgId - 1u, sgId > 0u)], sgId > 0u);`,
+				'\tlet prev = select(prevFromSpine, prevInSg, sgLane > 0u);',
+				`\tlet result = select(prev, ${identity}, segHead);`,
+				'\tworkgroupBarrier();',
+				'\treturn result;',
+			]
+		: ['\tworkgroupBarrier();', '\treturn incl;']
+	const directSource = [
+		`struct ${scratchType} {`,
+		`\ttotals: array<${element}, ${workgroup >> 2}>,`,
+		`\tflags: array<u32, ${workgroup >> 2}>,`,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, head: bool) -> ${element} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet segHead = local == 0u || head;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		'\tlet sgInput = value;',
+		'\tlet sgSegHead = segHead;',
+		...intraScanLines,
+		'\tif (numSg == 1u) {',
+		...directSingleLines,
+		'\t}',
+		'\tif (sgLane == activeSg - 1u) {',
+		`\t\t${stem}Shared.totals[sgId] = sgVal;`,
+		`\t\t${stem}Shared.flags[sgId] = sgFlag;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		...spineLines,
+		'\tworkgroupBarrier();',
+		'\tvar incl = sgVal;',
+		'\tif (sgId > 0u && sgFlag == 0u) {',
+		`\t\tlet prefix = ${stem}Shared.totals[sgId - 1u];`,
+		`\t\tincl = ${opPrefix}prefix${opInfix}sgVal${opSuffix};`,
+		'\t}',
+		...directTailLines,
+		'}',
+	].join('\n')
+	const remappedSingleLines = exclusive
+		? [
+				'\t\tlet prevInSg = subgroupShuffleUp(sgVal, 1u);',
+				`\t\t${stem}Shared.values[lin] = select(prevInSg, ${identity}, sgSegHead);`,
+				'\t\tworkgroupBarrier();',
+				`\t\tlet result = ${stem}Shared.values[local];`,
+				'\t\tworkgroupBarrier();',
+				'\t\treturn result;',
+			]
+		: [
+				`\t\t${stem}Shared.values[lin] = sgVal;`,
+				'\t\tworkgroupBarrier();',
+				`\t\tlet result = ${stem}Shared.values[local];`,
+				'\t\tworkgroupBarrier();',
+				'\t\treturn result;',
+			]
+	const remappedTailLines = exclusive
+		? [
+				'\tlet prevInSg = subgroupShuffleUp(incl, 1u);',
+				`\tlet prevFromSpine = select(${carryIdentity}, ${stem}Shared.totals[select(0u, sgId - 1u, sgId > 0u)], sgId > 0u);`,
+				'\tlet prev = select(prevFromSpine, prevInSg, sgLane > 0u);',
+				`\tlet exclLin = select(prev, ${identity}, sgSegHead);`,
+				`\t${stem}Shared.values[lin] = exclLin;`,
+				'\tworkgroupBarrier();',
+				`\tlet result = ${stem}Shared.values[local];`,
+				'\tworkgroupBarrier();',
+				'\treturn result;',
+			]
+		: [
+				`\t${stem}Shared.values[lin] = incl;`,
+				'\tworkgroupBarrier();',
+				`\tlet result = ${stem}Shared.values[local];`,
+				'\tworkgroupBarrier();',
+				'\treturn result;',
+			]
+	const remappedSource = [
+		`struct ${scratchType} {`,
+		`\tvalues: array<${element}, ${workgroup}>,`,
+		`\theads: array<u32, ${workgroup}>,`,
+		`\ttotals: array<${element}, ${workgroup >> 2}>,`,
+		`\tflags: array<u32, ${workgroup >> 2}>,`,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, head: bool) -> ${element} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet segHead = local == 0u || head;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		`\t${stem}Shared.values[local] = value;`,
+		`\t${stem}Shared.heads[local] = select(0u, 1u, segHead);`,
+		'\tworkgroupBarrier();',
+		'\tlet lin = sgId * sgSize + sgLane;',
+		`\tlet sgInput = ${stem}Shared.values[lin];`,
+		`\tlet sgSegHead = ${stem}Shared.heads[lin] != 0u;`,
+		...intraScanLines,
+		'\tif (numSg == 1u) {',
+		...remappedSingleLines,
+		'\t}',
+		'\tif (sgLane == activeSg - 1u) {',
+		`\t\t${stem}Shared.totals[sgId] = sgVal;`,
+		`\t\t${stem}Shared.flags[sgId] = sgFlag;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		...spineLines,
+		'\tworkgroupBarrier();',
+		'\tvar incl = sgVal;',
+		'\tif (sgId > 0u && sgFlag == 0u) {',
+		`\t\tlet prefix = ${stem}Shared.totals[sgId - 1u];`,
+		`\t\tincl = ${opPrefix}prefix${opInfix}sgVal${opSuffix};`,
+		'\t}',
+		...remappedTailLines,
+		'}',
+	].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		variants: [
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				linear: true,
+				source: directSource,
+			},
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				source: remappedSource,
+			},
+		],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup segmented reduction fragment delivering each segment's total at its head lane.
+ *
+ * @remarks
+ * Declares `struct {Stem}Result { value: {element}, valid: bool }`, one workgroup scratch variable
+ * `{stem}Shared`, and
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, value: {element}, head: bool) -> {Stem}Result`.
+ * Lane `0` always starts a segment (`local == 0u || head`). Every segment head receives its full
+ * segment reduction with `valid: true`, and non-head lanes receive their own input with
+ * `valid: false`, using `0` synthetic identity constants so `±Infinity`, `-0.0`, `vec2f`, and
+ * `vec4f` remain exact. When padding inactive `f32` lanes with a `NaN` or `±Infinity` sentinel,
+ * mask the bit pattern with a runtime input such as
+ * `bitcast<f32>(0x7fc00000u | (invocation.local_invocation_index & 0u))` (`0xff800000u` for
+ * `-Infinity`, `0x7f800000u` for `+Infinity`), because Tint rejects const-expression `NaN` and
+ * `Infinity` bitcasts. For associative exact operations (`u32` and `i32` on all operations,
+ * floating-point elements on `max`/`min`), attaches both a 1D `linear: true` direct subgroup
+ * variant and a 2D-safe remapped subgroup variant requiring `subgroup_id`; for floating-point `sum`
+ * and `mul`, attaches those variants only when `reordered: true`. Thrown with code `ARGUMENT` for
+ * malformed options, an invalid `name`, or bitwise operations (`and`, `or`, `xor`) paired with
+ * floating-point elements (`f32`, `vec2f`, `vec4f`).
+ *
+ * @param input - The segmented reduction's workgroup count, operation, element type, and optional reordering and name
+ * @returns The frozen segmented reduction fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLSegmentedReduce({ workgroup: 256, operation: 'sum', element: 'f32' }).name // 'segmentedReduceSumF32256'
+ * ```
+ */
+export function createWGSLSegmentedReduce(input: WGSLSegmentedReduceInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			operation: requiredOption(literalOf(WGSL_REDUCE_OPERATIONS)),
+			element: requiredOption(literalOf(WGSL_REDUCE_ELEMENTS)),
+			reordered: defaultOption(isBoolean, false),
+		} satisfies OptionFieldsFor<WGSLSegmentedReduceInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLSegmentedReduce')
+				return new WGSLError(`The segmented reduction options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name, operation, element }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A segmented reduction fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+				if (
+					(operation === 'and' || operation === 'or' || operation === 'xor') &&
+					(element === 'f32' || element === 'vec2f' || element === 'vec4f')
+				) {
+					throw new WGSLError(
+						`Bitwise segmented reduction operation ${preview(operation)} requires 'u32' or 'i32', never ${preview(element)}.`,
+						{ code: 'ARGUMENT', context: { operation, element } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup, operation, element, reordered } = resolved
+	const operationTag = operation.slice(0, 1).toUpperCase() + operation.slice(1)
+	const elementTag = element.toUpperCase()
+	const stem = name ?? `segmentedReduce${operationTag}${elementTag}${workgroup}`
+	const pascal = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}`
+	const resultType = `${pascal}Result`
+	const scratchType = `${pascal}Scratch`
+	const [opPrefix, opInfix, opSuffix] =
+		operation === 'sum'
+			? ['', ' + ', '']
+			: operation === 'mul'
+				? ['', ' * ', '']
+				: operation === 'max'
+					? ['max(', ', ', ')']
+					: operation === 'min'
+						? ['min(', ', ', ')']
+						: operation === 'and'
+							? ['', ' & ', '']
+							: operation === 'or'
+								? ['', ' | ', '']
+								: ['', ' ^ ', '']
+	const source = [
+		`struct ${resultType} {`,
+		`\tvalue: ${element},`,
+		'\tvalid: bool,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tvalues: array<${element}, ${workgroup}>,`,
+		`\theads: array<u32, ${workgroup}>,`,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, head: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet segHead = local == 0u || head;',
+		`\t${stem}Shared.values[local] = value;`,
+		`\t${stem}Shared.heads[local] = select(0u, 1u, segHead);`,
+		'\tworkgroupBarrier();',
+		'\tvar val = value;',
+		`\tvar closed = select(${stem}Shared.heads[min(local + 1u, ${workgroup - 1}u)], 1u, local == ${workgroup - 1}u);`,
+		'\tworkgroupBarrier();',
+		`\t${stem}Shared.heads[local] = closed;`,
+		'\tworkgroupBarrier();',
+		`\tfor (var span = 1u; span < ${workgroup}u; span = span << 1u) {`,
+		`\t\tif (local + span < ${workgroup}u && closed == 0u) {`,
+		`\t\t\tlet right = ${stem}Shared.values[local + span];`,
+		`\t\t\tlet rightClosed = ${stem}Shared.heads[local + span];`,
+		`\t\t\tval = ${opPrefix}val${opInfix}right${opSuffix};`,
+		'\t\t\tclosed = rightClosed;',
+		'\t\t}',
+		`\t\tif (span < ${workgroup >> 1}u) {`,
+		'\t\t\tworkgroupBarrier();',
+		`\t\t\t${stem}Shared.values[local] = val;`,
+		`\t\t\t${stem}Shared.heads[local] = closed;`,
+		'\t\t\tworkgroupBarrier();',
+		'\t\t}',
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\treturn ${resultType}(select(value, val, segHead), segHead);`,
+		'}',
+	].join('\n')
+	const isFloat = element === 'f32' || element === 'vec2f' || element === 'vec4f'
+	const attachSubgroup = reordered || !isFloat || operation === 'max' || operation === 'min'
+	if (!attachSubgroup) {
+		return createWGSLFragment({ name: stem, source, workgroup })
+	}
+	const intraReduceLines = [
+		'\tlet nextHeadInSg = subgroupShuffleDown(headBit, 1u);',
+		'\tvar sgVal = sgInput;',
+		'\tvar sgClosed = select(0u, nextHeadInSg, sgLane < activeSg - 1u);',
+		'\tfor (var delta = 1u; delta < activeSg; delta = delta << 1u) {',
+		'\t\tlet downVal = subgroupShuffleDown(sgVal, delta);',
+		'\t\tlet downClosed = subgroupShuffleDown(sgClosed, delta);',
+		'\t\tif (sgLane + delta < activeSg && sgClosed == 0u) {',
+		`\t\t\tsgVal = ${opPrefix}sgVal${opInfix}downVal${opSuffix};`,
+		'\t\t\tsgClosed = downClosed;',
+		'\t\t}',
+		'\t}',
+	]
+	const spineLines = [
+		'\tif (numSg <= sgSize) {',
+		'\t\tlet isLive = sgId == 0u && sgLane < numSg;',
+		`\t\tvar spVal = ${stem}Shared.totals[select(0u, sgLane, isLive)];`,
+		`\t\tlet spFlags = ${stem}Shared.flags[select(0u, sgLane, isLive)];`,
+		`\t\tlet nextFlags = ${stem}Shared.flags[select(0u, min(sgLane + 1u, numSg - 1u), isLive)];`,
+		'\t\tvar spEnd = select(',
+		'\t\t\t1u,',
+		'\t\t\tselect(0u, 1u, (spFlags & 1u) != 0u || sgLane == numSg - 1u || (nextFlags & 2u) != 0u),',
+		'\t\t\tisLive,',
+		'\t\t);',
+		'\t\tfor (var delta = 1u; delta < activeSg; delta = delta << 1u) {',
+		'\t\t\tlet downVal = subgroupShuffleDown(spVal, delta);',
+		'\t\t\tlet downEnd = subgroupShuffleDown(spEnd, delta);',
+		'\t\t\tif (sgLane + delta < numSg && spEnd == 0u) {',
+		`\t\t\t\tspVal = ${opPrefix}spVal${opInfix}downVal${opSuffix};`,
+		'\t\t\t\tspEnd = downEnd;',
+		'\t\t\t}',
+		'\t\t}',
+		'\t\tif (isLive) {',
+		`\t\t\t${stem}Shared.totals[sgLane] = spVal;`,
+		'\t\t}',
+		'\t} else {',
+		'\t\tif (local == 0u) {',
+		`\t\t\tvar carry = ${stem}Shared.totals[numSg - 1u];`,
+		'\t\t\tfor (var k = 1u; k < numSg; k += 1u) {',
+		'\t\t\t\tlet i = (numSg - 1u) - k;',
+		`\t\t\t\tlet curVal = ${stem}Shared.totals[i];`,
+		`\t\t\t\tlet curClosed = (${stem}Shared.flags[i] & 1u) != 0u || (${stem}Shared.flags[i + 1u] & 2u) != 0u;`,
+		`\t\t\t\tcarry = select(${opPrefix}curVal${opInfix}carry${opSuffix}, curVal, curClosed);`,
+		`\t\t\t\t${stem}Shared.totals[i] = carry;`,
+		'\t\t\t}',
+		'\t\t}',
+		'\t}',
+	]
+	const directSource = [
+		`struct ${resultType} {`,
+		`\tvalue: ${element},`,
+		'\tvalid: bool,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\ttotals: array<${element}, ${workgroup >> 2}>,`,
+		`\tflags: array<u32, ${workgroup >> 2}>,`,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, head: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet segHead = local == 0u || head;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		'\tlet sgInput = value;',
+		'\tlet headBit = select(0u, 1u, segHead);',
+		...intraReduceLines,
+		'\tif (numSg == 1u) {',
+		`\t\treturn ${resultType}(select(value, sgVal, segHead), segHead);`,
+		'\t}',
+		'\tif (sgLane == 0u) {',
+		`\t\t${stem}Shared.totals[sgId] = sgVal;`,
+		`\t\t${stem}Shared.flags[sgId] = (headBit << 1u) | sgClosed;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		...spineLines,
+		'\tworkgroupBarrier();',
+		'\tvar outVal = sgVal;',
+		'\tif (sgClosed == 0u && sgId + 1u < numSg) {',
+		`\t\tif ((${stem}Shared.flags[sgId + 1u] & 2u) == 0u) {`,
+		`\t\t\tlet suffix = ${stem}Shared.totals[sgId + 1u];`,
+		`\t\t\toutVal = ${opPrefix}sgVal${opInfix}suffix${opSuffix};`,
+		'\t\t}',
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\treturn ${resultType}(select(value, outVal, segHead), segHead);`,
+		'}',
+	].join('\n')
+	const remappedSource = [
+		`struct ${resultType} {`,
+		`\tvalue: ${element},`,
+		'\tvalid: bool,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tvalues: array<${element}, ${workgroup}>,`,
+		`\theads: array<u32, ${workgroup}>,`,
+		`\ttotals: array<${element}, ${workgroup >> 2}>,`,
+		`\tflags: array<u32, ${workgroup >> 2}>,`,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, head: bool) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet segHead = local == 0u || head;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		`\t${stem}Shared.values[local] = value;`,
+		`\t${stem}Shared.heads[local] = select(0u, 1u, segHead);`,
+		'\tworkgroupBarrier();',
+		'\tlet lin = sgId * sgSize + sgLane;',
+		`\tlet sgInput = ${stem}Shared.values[lin];`,
+		`\tlet headBit = ${stem}Shared.heads[lin];`,
+		...intraReduceLines,
+		'\tif (numSg == 1u) {',
+		`\t\t${stem}Shared.values[lin] = sgVal;`,
+		'\t\tworkgroupBarrier();',
+		`\t\tlet total = ${stem}Shared.values[local];`,
+		'\t\tworkgroupBarrier();',
+		`\t\treturn ${resultType}(select(value, total, segHead), segHead);`,
+		'\t}',
+		'\tif (sgLane == 0u) {',
+		`\t\t${stem}Shared.totals[sgId] = sgVal;`,
+		`\t\t${stem}Shared.flags[sgId] = (headBit << 1u) | sgClosed;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		...spineLines,
+		'\tworkgroupBarrier();',
+		'\tvar outVal = sgVal;',
+		'\tif (sgClosed == 0u && sgId + 1u < numSg) {',
+		`\t\tif ((${stem}Shared.flags[sgId + 1u] & 2u) == 0u) {`,
+		`\t\t\tlet suffix = ${stem}Shared.totals[sgId + 1u];`,
+		`\t\t\toutVal = ${opPrefix}sgVal${opInfix}suffix${opSuffix};`,
+		'\t\t}',
+		'\t}',
+		`\t${stem}Shared.values[lin] = outVal;`,
+		'\tworkgroupBarrier();',
+		`\tlet total = ${stem}Shared.values[local];`,
+		'\tworkgroupBarrier();',
+		`\treturn ${resultType}(select(value, total, segHead), segHead);`,
+		'}',
+	].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		variants: [
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				linear: true,
+				source: directSource,
+			},
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				source: remappedSource,
+			},
+		],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup 4-bit radix-rank fragment returning each lane's sorted offset, in-digit rank, and per-digit count.
+ *
+ * @remarks
+ * Declares `struct {Stem}Result { offset: u32, rank: u32, count: u32 }`, one workgroup scratch
+ * variable `{stem}Shared`, and
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, digit: u32) -> {Stem}Result`. Masks
+ * `digit` with `& 15u`; `offset` and `rank` belong to the lane's own masked digit, while `count`
+ * holds the workgroup's total count for digit `local & 15u` (giving lanes `0..15` the 16-bin
+ * histogram directly). The 2D-safe base runs a deterministic `16`-lane tile scan (`4` barriers, `0`
+ * atomics); the `linear: true` `subgroups` + `subgroup_id` variant uses 4-bit `subgroupBallot`
+ * warp-level multi-split (WLMS) peer masks clamped to `activeSg = min(dispatch.subgroup_size, workgroup)`
+ * across `subgroup_size <= 32` and `vec4u` paths. Thrown with code `ARGUMENT` for malformed options
+ * or an invalid `name`.
+ *
+ * @param input - The radix rank's workgroup count and optional name
+ * @returns The frozen 4-bit radix-rank fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLRadixRank({ workgroup: 256 }).name // 'radixRank256'
+ * ```
+ */
+export function createWGSLRadixRank(input: WGSLRadixRankInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+		} satisfies OptionFieldsFor<WGSLRadixRankInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLRadixRank')
+				return new WGSLError(`The radix rank options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A radix rank fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup } = resolved
+	const stem = name ?? `radixRank${workgroup}`
+	const pascal = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}`
+	const resultType = `${pascal}Result`
+	const scratchType = `${pascal}Scratch`
+	const tiles = workgroup >> 4
+	const source = [
+		`struct ${resultType} {`,
+		'\toffset: u32,',
+		'\trank: u32,',
+		'\tcount: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tdigits: array<u32, ${workgroup}>,`,
+		`\ttiles: array<u32, ${tiles * 16}>,`,
+		'\ttotals: array<u32, 16>,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, digit: u32) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet d = digit & 15u;',
+		'\tlet tile = local >> 4u;',
+		'\tlet tileLane = local & 15u;',
+		`\t${stem}Shared.digits[local] = d;`,
+		'\tworkgroupBarrier();',
+		'\tlet tileBase = tile << 4u;',
+		'\tvar tileCount = 0u;',
+		'\tvar inTileRank = 0u;',
+		'\tfor (var k = 0u; k < 16u; k += 1u) {',
+		`\t\tlet otherDigit = ${stem}Shared.digits[tileBase + k];`,
+		'\t\ttileCount += select(0u, 1u, otherDigit == tileLane);',
+		'\t\tinTileRank += select(0u, 1u, k < tileLane && otherDigit == d);',
+		'\t}',
+		`\t${stem}Shared.tiles[tile * 16u + tileLane] = tileCount;`,
+		'\tworkgroupBarrier();',
+		'\tif (local < 16u) {',
+		'\t\tvar carry = 0u;',
+		`\t\tfor (var t = 0u; t < ${tiles}u; t += 1u) {`,
+		'\t\t\tlet idx = t * 16u + local;',
+		`\t\t\tlet c = ${stem}Shared.tiles[idx];`,
+		`\t\t\t${stem}Shared.tiles[idx] = carry;`,
+		'\t\t\tcarry += c;',
+		'\t\t}',
+		`\t\t${stem}Shared.totals[local] = carry;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\tlet tilePrefix = ${stem}Shared.tiles[tile * 16u + d];`,
+		`\tlet count = ${stem}Shared.totals[tileLane];`,
+		'\tvar binBase = 0u;',
+		'\tfor (var b = 0u; b < d; b += 1u) {',
+		`\t\tbinBase += ${stem}Shared.totals[b];`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		'\tlet rank = tilePrefix + inTileRank;',
+		`\treturn ${resultType}(binBase + rank, rank, count);`,
+		'}',
+	].join('\n')
+	const variantSource = [
+		`struct ${resultType} {`,
+		'\toffset: u32,',
+		'\trank: u32,',
+		'\tcount: u32,',
+		'}',
+		'',
+		`struct ${scratchType} {`,
+		`\tcounts: array<u32, ${(workgroup >> 2) * 16}>,`,
+		'\ttotals: array<u32, 16>,',
+		'\tbases: array<u32, 16>,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, digit: u32) -> ${resultType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		'\tlet d = digit & 15u;',
+		'\tlet b0 = subgroupBallot((d & 1u) != 0u);',
+		'\tlet b1 = subgroupBallot((d & 2u) != 0u);',
+		'\tlet b2 = subgroupBallot((d & 4u) != 0u);',
+		'\tlet b3 = subgroupBallot((d & 8u) != 0u);',
+		'\tvar sgPeerCount = 0u;',
+		'\tvar sgPeerRank = 0u;',
+		'\tif (sgSize <= 32u) {',
+		'\t\tlet activeMask = 0xffffffffu >> ((32u - activeSg) & 31u);',
+		'\t\tlet lowerMask = (1u << sgLane) - 1u;',
+		'\t\tlet m0 = select(~b0.x, b0.x, (d & 1u) != 0u);',
+		'\t\tlet m1 = select(~b1.x, b1.x, (d & 2u) != 0u);',
+		'\t\tlet m2 = select(~b2.x, b2.x, (d & 4u) != 0u);',
+		'\t\tlet m3 = select(~b3.x, b3.x, (d & 8u) != 0u);',
+		'\t\tlet peers = m0 & m1 & m2 & m3 & activeMask;',
+		'\t\tsgPeerCount = countOneBits(peers);',
+		'\t\tsgPeerRank = countOneBits(peers & lowerMask);',
+		'\t} else {',
+		'\t\tlet a0 = select(0u, 0xffffffffu >> ((32u - min(activeSg, 32u)) & 31u), activeSg > 0u);',
+		'\t\tlet a1 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 32u, 32u)) & 31u), activeSg > 32u);',
+		'\t\tlet a2 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 64u, 32u)) & 31u), activeSg > 64u);',
+		'\t\tlet a3 = select(0u, 0xffffffffu >> ((32u - min(activeSg - 96u, 32u)) & 31u), activeSg > 96u);',
+		'\t\tlet l0 = select(0u, 0xffffffffu >> ((32u - min(sgLane, 32u)) & 31u), sgLane > 0u);',
+		'\t\tlet l1 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 32u, 32u)) & 31u), sgLane > 32u);',
+		'\t\tlet l2 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 64u, 32u)) & 31u), sgLane > 64u);',
+		'\t\tlet l3 = select(0u, 0xffffffffu >> ((32u - min(sgLane - 96u, 32u)) & 31u), sgLane > 96u);',
+		'\t\tlet m0 = select(~b0, b0, (d & 1u) != 0u);',
+		'\t\tlet m1 = select(~b1, b1, (d & 2u) != 0u);',
+		'\t\tlet m2 = select(~b2, b2, (d & 4u) != 0u);',
+		'\t\tlet m3 = select(~b3, b3, (d & 8u) != 0u);',
+		'\t\tlet peers = m0 & m1 & m2 & m3 & vec4u(a0, a1, a2, a3);',
+		'\t\tlet cVec = countOneBits(peers);',
+		'\t\tsgPeerCount = cVec.x + cVec.y + cVec.z + cVec.w;',
+		'\t\tlet rVec = countOneBits(peers & vec4u(l0, l1, l2, l3));',
+		'\t\tsgPeerRank = rVec.x + rVec.y + rVec.z + rVec.w;',
+		'\t}',
+		'\tlet totalSlots = numSg * 16u;',
+		`\tfor (var slot = local; slot < totalSlots; slot += ${workgroup}u) {`,
+		`\t\t${stem}Shared.counts[slot] = 0u;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		'\tif (sgPeerRank == 0u) {',
+		`\t\t${stem}Shared.counts[sgId * 16u + d] = sgPeerCount;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		'\tvar binTotal = 0u;',
+		'\tif (local < 16u) {',
+		'\t\tfor (var s = 0u; s < numSg; s += 1u) {',
+		'\t\t\tlet idx = s * 16u + local;',
+		`\t\t\tlet c = ${stem}Shared.counts[idx];`,
+		`\t\t\t${stem}Shared.counts[idx] = binTotal;`,
+		'\t\t\tbinTotal += c;',
+		'\t\t}',
+		`\t\t${stem}Shared.totals[local] = binTotal;`,
+		'\t}',
+		'\tif (sgSize >= 16u) {',
+		'\t\tlet binBaseScan = subgroupExclusiveAdd(select(0u, binTotal, local < 16u));',
+		'\t\tif (local < 16u) {',
+		`\t\t\t${stem}Shared.bases[local] = binBaseScan;`,
+		'\t\t}',
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\tlet rank = ${stem}Shared.counts[sgId * 16u + d] + sgPeerRank;`,
+		`\tlet count = ${stem}Shared.totals[local & 15u];`,
+		'\tvar binBase = 0u;',
+		'\tif (sgSize >= 16u) {',
+		`\t\tbinBase = ${stem}Shared.bases[d];`,
+		'\t} else {',
+		'\t\tfor (var b = 0u; b < d; b += 1u) {',
+		`\t\t\tbinBase += ${stem}Shared.totals[b];`,
+		'\t\t}',
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\treturn ${resultType}(binBase + rank, rank, count);`,
+		'}',
+	].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		variants: [
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				linear: true,
+				source: variantSource,
+			},
+		],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup lane-gather permutation fragment.
+ *
+ * @remarks
+ * Declares `var<workgroup> {stem}Shared: array<{element}, {workgroup}>` and
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, value: {element}, index: u32) -> {element}`.
+ * Clamps `index` with `min(index, workgroup - 1)`. Attaches a `linear: true` `subgroups` variant
+ * returning `subgroupShuffle(value, min(index, workgroup - 1))` in `0` barriers when
+ * `dispatch.subgroup_size >= workgroup` and falling back to a 2-barrier shared-memory gather
+ * otherwise. Thrown with code `ARGUMENT` for malformed options or an invalid `name`.
+ *
+ * @param input - The permutation's workgroup count, element type, and optional name
+ * @returns The frozen lane-gather fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLPermute({ workgroup: 128, element: 'f32' }).name // 'permuteF32128'
+ * ```
+ */
+export function createWGSLPermute(input: WGSLPermuteInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			element: requiredOption(literalOf(WGSL_REDUCE_ELEMENTS)),
+		} satisfies OptionFieldsFor<WGSLPermuteInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLPermute')
+				return new WGSLError(`The permute options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A permute fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup, element } = resolved
+	const stem = name ?? `permute${element.toUpperCase()}${workgroup}`
+	const source = [
+		`var<workgroup> ${stem}Shared: array<${element}, ${workgroup}>;`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, index: u32) -> ${element} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		`\t${stem}Shared[local] = value;`,
+		'\tworkgroupBarrier();',
+		`\tlet result = ${stem}Shared[min(index, ${workgroup - 1}u)];`,
+		'\tworkgroupBarrier();',
+		'\treturn result;',
+		'}',
+	].join('\n')
+	const variantSource = [
+		`var<workgroup> ${stem}Shared: array<${element}, ${workgroup}>;`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, index: u32) -> ${element} {`,
+		`\tlet clamped = min(index, ${workgroup - 1}u);`,
+		`\tif (dispatch.subgroup_size >= ${workgroup}u) {`,
+		'\t\treturn subgroupShuffle(value, clamped);',
+		'\t}',
+		'\tlet local = invocation.local_invocation_index;',
+		`\t${stem}Shared[local] = value;`,
+		'\tworkgroupBarrier();',
+		`\tlet result = ${stem}Shared[clamped];`,
+		'\tworkgroupBarrier();',
+		'\treturn result;',
+		'}',
+	].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		variants: [{ extensions: ['subgroups'], linear: true, source: variantSource }],
+		workgroup,
+	})
 }

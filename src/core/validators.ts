@@ -1,13 +1,14 @@
 import type {
 	WGSLAccess,
 	WGSLExtension,
+	WGSLFloatPair,
 	WGSLGrid,
 	WGSLLanguage,
 	WGSLOverrideScalar,
 	WGSLScalar,
 	WGSLStorageElement,
 } from './types.js'
-import { holds, isArray, isSafeInteger, isString } from '@orkestrel/contract'
+import { holds, isArray, isNumber, isRecord, isSafeInteger, isString } from '@orkestrel/contract'
 import {
 	WGSL_ACCESSES,
 	WGSL_EXTENSIONS,
@@ -168,4 +169,47 @@ export function isWGSLIdentifier(value: unknown): value is string {
 		/^[A-Za-z][A-Za-z0-9_]*$/u.test(value) &&
 		!WGSL_RESERVED_WORDS.includes(value)
 	)
+}
+
+/**
+ * Checks whether a value is a plain float-pair record whose `head` and `tail` members lie within IEEE-754 `f32` bounds.
+ *
+ * @remarks
+ * Requires a plain record whose only own keys are the enumerable numeric properties `head` and
+ * `tail`. Finite components must satisfy `Math.abs(component) <= 3.4028234663852886e38` (the
+ * largest finite `f32`); `±Infinity` and `NaN` pass as valid IEEE-754 `f32` patterns, while finite
+ * `f64` values past `±3.4028234663852886e38`, missing keys, non-enumerable `head`/`tail`, extra
+ * string or symbol own keys, throwing accessors, and revoked proxies return `false`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a `WGSLFloatPair`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isWGSLFloatPair({ head: 1, tail: 0 }) // true
+ * isWGSLFloatPair({ head: 1e39, tail: 0 }) // false
+ * ```
+ */
+export function isWGSLFloatPair(value: unknown): value is WGSLFloatPair {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		if (
+			!Object.hasOwn(value, 'head') ||
+			!Object.hasOwn(value, 'tail') ||
+			!Object.prototype.propertyIsEnumerable.call(value, 'head') ||
+			!Object.prototype.propertyIsEnumerable.call(value, 'tail') ||
+			Reflect.ownKeys(value).length !== 2
+		) {
+			return false
+		}
+		const MAX_F32 = 3.402_823_466_385_288_6e38
+		const head: unknown = value.head
+		const tail: unknown = value.tail
+		return (
+			isNumber(head) &&
+			isNumber(tail) &&
+			(!Number.isFinite(head) || Math.abs(head) <= MAX_F32) &&
+			(!Number.isFinite(tail) || Math.abs(tail) <= MAX_F32)
+		)
+	})
 }

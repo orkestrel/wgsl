@@ -1,4 +1,5 @@
 import type {
+	WGSLFloatPair,
 	WGSLFragment,
 	WGSLGrid,
 	WGSLProgram,
@@ -16,6 +17,7 @@ import {
 } from '@orkestrel/contract'
 import { WGSL_EXTENSIONS, WGSL_LANGUAGES } from './constants.js'
 import { WGSLError } from './errors.js'
+import { isWGSLFloatPair } from './validators.js'
 
 /**
  * Collects every fragment the roots reach, each once, in dependency order.
@@ -751,4 +753,1034 @@ export function computeWGSLOffset(offset: number, alignment: number): number {
 		)
 	}
 	return Math.ceil(offset / alignment) * alignment
+}
+
+/**
+ * Computes the Gauss error function `erf(value)` to IEEE-754 `f64` accuracy, pairing with `computeErf` in `WGSL_SPECIAL`.
+ *
+ * @remarks
+ * Uses Cody's rational Chebyshev approximation directly for `|value| <= 0.46875` and delegates
+ * larger magnitudes to `computeWGSLErfc` so `erf(x)` keeps full double precision and preserves `-0`,
+ * `±Infinity`, and `NaN`. Thrown with code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The real input
+ * @returns The value of `erf(value)` in `[-1, 1]`
+ *
+ * @example
+ * ```ts
+ * computeWGSLErf(0) // 0
+ * ```
+ */
+export function computeWGSLErf(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(`An error-function input must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	if (Number.isNaN(value) || value === 0) return value
+	const ax = Math.abs(value)
+	if (ax > 0.468_75) {
+		return (value < 0 ? -1 : 1) * (1 - computeWGSLErfc(ax))
+	}
+	const y = value * value
+	const num =
+		(((1.857_777_061_846_031_5e-1 * y + 3.161_123_743_870_565_5) * y + 1.138_641_541_510_501_6e2) *
+			y +
+			3.774_852_376_853_02e2) *
+			y +
+		3209.377_589_138_469_4
+	const den =
+		(((y + 2.360_129_095_234_412e1) * y + 2.440_246_379_344_441_7e2) * y +
+			1.282_616_526_077_372_3e3) *
+			y +
+		2844.236_833_439_171
+	return (value * num) / den
+}
+
+/**
+ * Computes the complementary error function `erfc(value)` without tail cancellation, pairing with `computeErfc` in `WGSL_SPECIAL`.
+ *
+ * @remarks
+ * Uses Cody's rational Chebyshev approximation with exact `1/16` exponential range splitting so
+ * `erfc(value)` stays accurate into the subnormal tail (`value <= 27.3`), returns `1` at `±0`, `0`
+ * at `+Infinity`, `2` at `-Infinity`, and `NaN` for `NaN`. Thrown with code `ARGUMENT` when `value`
+ * is not a number.
+ *
+ * @param value - The real input
+ * @returns The value of `erfc(value)` in `[0, 2]`
+ *
+ * @example
+ * ```ts
+ * computeWGSLErfc(0) // 1
+ * ```
+ */
+export function computeWGSLErfc(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(
+			`A complementary error-function input must be a number; received ${preview(value)}.`,
+			{ code: 'ARGUMENT', context: { value } },
+		)
+	}
+	if (Number.isNaN(value)) return Number.NaN
+	if (value === 0) return 1
+	const ax = Math.abs(value)
+	if (ax <= 0.468_75) return 1 - computeWGSLErf(value)
+	if (ax >= 27.3) return value > 0 ? 0 : 2
+	const xsq = Math.trunc(ax * 16) / 16
+	const del = (ax - xsq) * (ax + xsq)
+	const scale = Math.exp(-xsq * xsq) * Math.exp(-del)
+	const invSq = 1 / (ax * ax)
+	const pos =
+		ax <= 4
+			? (scale *
+					((((((((2.153_115_354_744_038_3e-8 * ax + 5.641_884_969_886_701e-1) * ax +
+						8.883_149_794_388_377) *
+						ax +
+						6.611_919_063_714_163e1) *
+						ax +
+						298.635_138_197_400_1) *
+						ax +
+						8.819_522_212_417_691e2) *
+						ax +
+						1712.047_612_634_070_7) *
+						ax +
+						2051.078_377_826_071_6) *
+						ax +
+						1230.339_354_797_997_2)) /
+				((((((((ax + 1.574_492_611_070_983_5e1) * ax + 1.176_939_508_913_125e2) * ax +
+					5.371_811_018_620_099e2) *
+					ax +
+					1621.389_574_566_690_3) *
+					ax +
+					3290.799_235_733_459_7) *
+					ax +
+					4.362_619_090_143_247e3) *
+					ax +
+					3.439_367_674_143_721_6e3) *
+					ax +
+					1230.339_354_803_749_3)
+			: (scale *
+					(0.564_189_583_547_756_3 -
+						(invSq *
+							(((((0.016_315_387_137_302_097 * invSq + 0.305_326_634_961_232_36) * invSq +
+								0.360_344_899_949_804_45) *
+								invSq +
+								0.125_781_726_111_229_26) *
+								invSq +
+								0.016_083_785_148_742_28) *
+								invSq +
+								6.587_491_615_298_378e-4)) /
+							(((((invSq + 2.568_520_192_289_822) * invSq + 1.872_952_849_923_460_4) * invSq +
+								0.527_905_102_951_428_5) *
+								invSq +
+								6.051_834_131_244_132e-2) *
+								invSq +
+								2.335_204_976_268_692e-3))) /
+				ax
+	return value < 0 ? 2 - pos : pos
+}
+
+/**
+ * Computes the inverse Gauss error function `erfinv(value)` to IEEE-754 `f64` accuracy, pairing with `computeInverseErf` in `WGSL_SPECIAL`.
+ *
+ * @remarks
+ * Seeds with Giles's minimax approximation and polishes with two cubic Halley steps using
+ * `computeWGSLErf` and `computeWGSLErfc`. Preserves `-0`, returns `±Infinity` at `±1`, and returns
+ * `NaN` for `|value| > 1` or `NaN`. Thrown with code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The probability-domain input in `[-1, 1]`
+ * @returns The real value `x` satisfying `erf(x) = value`
+ *
+ * @example
+ * ```ts
+ * computeWGSLInverseErf(0) // 0
+ * ```
+ */
+export function computeWGSLInverseErf(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(
+			`An inverse error-function input must be a number; received ${preview(value)}.`,
+			{ code: 'ARGUMENT', context: { value } },
+		)
+	}
+	if (Number.isNaN(value) || value === 0) return value
+	const ay = Math.abs(value)
+	if (ay > 1) return Number.NaN
+	if (ay === 1) return value > 0 ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY
+	if (ay < 1e-8) return value * 0.886_226_925_452_758
+	const w = -Math.log((1 - ay) * (1 + ay))
+	const t = w < 5 ? w - 2.5 : Math.sqrt(w) - 3
+	const initial =
+		w < 5
+			? ay *
+				((((((((2.810_226_36e-8 * t + 3.432_739_39e-7) * t - 3.523_387_7e-6) * t -
+					4.391_506_54e-6) *
+					t +
+					0.000_218_580_87) *
+					t -
+					0.001_253_725_03) *
+					t -
+					0.004_177_681_64) *
+					t +
+					0.246_640_727) *
+					t +
+					1.501_409_41)
+			: ay *
+				((((((((-0.000_200_214_257 * t + 0.000_100_950_558) * t + 0.001_349_343_22) * t -
+					0.003_673_428_44) *
+					t +
+					0.005_739_507_73) *
+					t -
+					0.007_622_461_3) *
+					t +
+					0.009_438_870_47) *
+					t +
+					1.001_674_06) *
+					t +
+					2.832_976_82)
+	const refined = [0, 1].reduce((current) => {
+		const error = ay > 0.5 ? 1 - ay - computeWGSLErfc(current) : computeWGSLErf(current) - ay
+		const step = error / (1.128_379_167_095_512_6 * Math.exp(-current * current))
+		return current - step / (1 + current * step)
+	}, initial)
+	return value < 0 ? -refined : refined
+}
+
+/**
+ * Computes `ln(|Gamma(value)|)` to IEEE-754 `f64` accuracy, pairing with `computeLogGamma` in `WGSL_SPECIAL`.
+ *
+ * @remarks
+ * Uses a zeta-series expansion near the zeros `1` and `2`, Lanczos `g = 7` on moderate positive
+ * values, Stirling's asymptotic series above `1e8`, and Euler's reflection formula on negative
+ * non-integers. Returns `+Infinity` at `±Infinity`, `±0`, and negative integers, `0` at `1` and
+ * `2`, and `NaN` for `NaN`. Thrown with code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The real input
+ * @returns The natural logarithm of `|Gamma(value)|`
+ *
+ * @example
+ * ```ts
+ * computeWGSLLogGamma(1) // 0
+ * ```
+ */
+export function computeWGSLLogGamma(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(`A log-gamma input must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	if (Number.isNaN(value)) return Number.NaN
+	if (!Number.isFinite(value)) return Number.POSITIVE_INFINITY
+	if (value <= 0 && Math.floor(value) === value) return Number.POSITIVE_INFINITY
+	if (value === 1 || value === 2) return 0
+	if (value < 0) {
+		const reduced = Math.abs(value - Math.round(value))
+		return (
+			Math.log(Math.PI) - Math.log(Math.sin(Math.PI * reduced)) - computeWGSLLogGamma(1 - value)
+		)
+	}
+	if (Math.abs(value - 1) < 1e-4) {
+		const u = value - 1
+		return (
+			u *
+			(-0.577_215_664_901_532_9 +
+				u *
+					(0.822_467_033_424_113_2 + u * (-0.400_685_634_386_531_4 + u * 0.270_580_808_427_784_5)))
+		)
+	}
+	if (Math.abs(value - 2) < 1e-4) {
+		const u = value - 2
+		return computeWGSLLogGamma(1 + u) + Math.log1p(u)
+	}
+	if (value > 1e8) {
+		return (value - 0.5) * Math.log(value) - value + 0.918_938_533_204_672_7 + 1 / (12 * value)
+	}
+	if (value < 0.5) {
+		return computeWGSLLogGamma(value + 1) - Math.log(value)
+	}
+	const z = value - 1
+	const sum =
+		0.999_999_999_999_809_9 +
+		676.520_368_121_885_1 / (z + 1) -
+		1259.139_216_722_402_8 / (z + 2) +
+		771.323_428_777_653_1 / (z + 3) -
+		176.615_029_162_140_6 / (z + 4) +
+		12.507_343_278_686_905 / (z + 5) -
+		0.138_571_095_265_720_12 / (z + 6) +
+		9.984_369_578_019_572e-6 / (z + 7) +
+		1.505_632_735_149_311_6e-7 / (z + 8)
+	const t = z + 7.5
+	return 0.918_938_533_204_672_7 + (z + 0.5) * Math.log(t) - t + Math.log(sum)
+}
+
+/**
+ * Divides two complex numbers using overflow-safe Smith division, as `divideComplex` in `WGSL_COMPLEX` does.
+ *
+ * @remarks
+ * Prescales operands near the `f64` overflow threshold so finite quotients up to `±Number.MAX_VALUE`
+ * avoid intermediate overflow. Thrown with code `ARGUMENT` when `left` or `right` is not a dense
+ * 2-tuple of numbers.
+ *
+ * @param left - The dividend `(real, imaginary)`
+ * @param right - The divisor `(real, imaginary)`
+ * @returns The quotient `(real, imaginary)`, frozen
+ *
+ * @example
+ * ```ts
+ * divideWGSLComplex([4, 2], [1, 1]) // [3, -1]
+ * ```
+ */
+export function divideWGSLComplex(
+	left: readonly [number, number],
+	right: readonly [number, number],
+): readonly [number, number] {
+	if (
+		!isArray(left) ||
+		left.length !== 2 ||
+		!Object.hasOwn(left, 0) ||
+		!Object.hasOwn(left, 1) ||
+		!isNumber(left[0]) ||
+		!isNumber(left[1])
+	) {
+		throw new WGSLError(
+			`A complex dividend must be a dense 2-tuple of numbers; received ${preview(left)}.`,
+			{ code: 'ARGUMENT', context: { left } },
+		)
+	}
+	if (
+		!isArray(right) ||
+		right.length !== 2 ||
+		!Object.hasOwn(right, 0) ||
+		!Object.hasOwn(right, 1) ||
+		!isNumber(right[0]) ||
+		!isNumber(right[1])
+	) {
+		throw new WGSLError(
+			`A complex divisor must be a dense 2-tuple of numbers; received ${preview(right)}.`,
+			{ code: 'ARGUMENT', context: { right } },
+		)
+	}
+	const [rawA, rawB] = left
+	const [rawC, rawD] = right
+	const denomMax = Math.max(Math.abs(rawC), Math.abs(rawD))
+	if (denomMax === 0) {
+		const zeroResult: readonly [number, number] = [rawA / rawC, rawB / rawC]
+		return Object.freeze(zeroResult)
+	}
+	const numMax = Math.max(Math.abs(rawA), Math.abs(rawB))
+	if (!Number.isFinite(rawC) && !Number.isFinite(rawD) && Number.isFinite(numMax)) {
+		const finiteOverInf: readonly [number, number] = [0, 0]
+		return Object.freeze(finiteOverInf)
+	}
+	const scaleDenom = Number.isFinite(denomMax) && denomMax > 1e300
+	const scaleNumOnly = !scaleDenom && Number.isFinite(numMax) && numMax > 1e300
+	const a = scaleDenom || scaleNumOnly ? rawA * 0.25 : rawA
+	const b = scaleDenom || scaleNumOnly ? rawB * 0.25 : rawB
+	const c = scaleDenom ? rawC * 0.25 : rawC
+	const d = scaleDenom ? rawD * 0.25 : rawD
+	const post = scaleNumOnly ? 4 : 1
+	if (Math.abs(c) >= Math.abs(d)) {
+		const ratio = d / c
+		const denom = c + d * ratio
+		const result: readonly [number, number] = [
+			((a + b * ratio) / denom) * post,
+			((b - a * ratio) / denom) * post,
+		]
+		return Object.freeze(result)
+	}
+	const ratio = c / d
+	const denom = d + c * ratio
+	const result: readonly [number, number] = [
+		((a * ratio + b) / denom) * post,
+		((b * ratio - a) / denom) * post,
+	]
+	return Object.freeze(result)
+}
+
+/**
+ * Multiplies two scalar-last (`xyzw`) Hamilton quaternions, as `multiplyQuaternion` in `WGSL_QUATERNION` does.
+ *
+ * @remarks
+ * Thrown with code `ARGUMENT` when `left` or `right` is not a dense 4-tuple of numbers.
+ *
+ * @param left - The left quaternion `[x, y, z, w]`
+ * @param right - The right quaternion `[x, y, z, w]`
+ * @returns The product quaternion `[x, y, z, w]`, frozen
+ *
+ * @example
+ * ```ts
+ * multiplyWGSLQuaternion([1, 0, 0, 0], [0, 1, 0, 0]) // [0, 0, 1, 0]
+ * ```
+ */
+export function multiplyWGSLQuaternion(
+	left: readonly [number, number, number, number],
+	right: readonly [number, number, number, number],
+): readonly [number, number, number, number] {
+	if (
+		!isArray(left) ||
+		left.length !== 4 ||
+		![0, 1, 2, 3].every((index) => Object.hasOwn(left, index) && isNumber(left[index]))
+	) {
+		throw new WGSLError(
+			`A left quaternion must be a dense 4-tuple of numbers; received ${preview(left)}.`,
+			{ code: 'ARGUMENT', context: { left } },
+		)
+	}
+	if (
+		!isArray(right) ||
+		right.length !== 4 ||
+		![0, 1, 2, 3].every((index) => Object.hasOwn(right, index) && isNumber(right[index]))
+	) {
+		throw new WGSLError(
+			`A right quaternion must be a dense 4-tuple of numbers; received ${preview(right)}.`,
+			{ code: 'ARGUMENT', context: { right } },
+		)
+	}
+	const [lx, ly, lz, lw] = left
+	const [rx, ry, rz, rw] = right
+	const result: readonly [number, number, number, number] = [
+		lw * rx + lx * rw + ly * rz - lz * ry,
+		lw * ry - lx * rz + ly * rw + lz * rx,
+		lw * rz + lx * ry - ly * rx + lz * rw,
+		lw * rw - lx * rx - ly * ry - lz * rz,
+	]
+	return Object.freeze(result)
+}
+
+/**
+ * Rotates a 3D vector by a scalar-last (`xyzw`) unit quaternion, as `rotateVector` in `WGSL_QUATERNION` does.
+ *
+ * @remarks
+ * Evaluates `vector + w * t + cross(q.xyz, t)` with `t = 2 * cross(q.xyz, vector)`. Thrown with
+ * code `ARGUMENT` when `rotation` is not a dense 4-tuple of numbers or `vector` is not a dense
+ * 3-tuple of numbers.
+ *
+ * @param rotation - The unit quaternion `[x, y, z, w]`
+ * @param vector - The 3D vector `[x, y, z]`
+ * @returns The rotated 3D vector `[x, y, z]`, frozen
+ *
+ * @example
+ * ```ts
+ * rotateWGSLVector([0, 0, 0, 1], [1, 2, 3]) // [1, 2, 3]
+ * ```
+ */
+export function rotateWGSLVector(
+	rotation: readonly [number, number, number, number],
+	vector: readonly [number, number, number],
+): readonly [number, number, number] {
+	if (
+		!isArray(rotation) ||
+		rotation.length !== 4 ||
+		![0, 1, 2, 3].every((index) => Object.hasOwn(rotation, index) && isNumber(rotation[index]))
+	) {
+		throw new WGSLError(
+			`A rotation quaternion must be a dense 4-tuple of numbers; received ${preview(rotation)}.`,
+			{ code: 'ARGUMENT', context: { rotation } },
+		)
+	}
+	if (
+		!isArray(vector) ||
+		vector.length !== 3 ||
+		![0, 1, 2].every((index) => Object.hasOwn(vector, index) && isNumber(vector[index]))
+	) {
+		throw new WGSLError(
+			`A vector to rotate must be a dense 3-tuple of numbers; received ${preview(vector)}.`,
+			{ code: 'ARGUMENT', context: { vector } },
+		)
+	}
+	const [qx, qy, qz, qw] = rotation
+	const [vx, vy, vz] = vector
+	const tx = 2 * (qy * vz - qz * vy)
+	const ty = 2 * (qz * vx - qx * vz)
+	const tz = 2 * (qx * vy - qy * vx)
+	const result: readonly [number, number, number] = [
+		vx + qw * tx + (qy * tz - qz * ty),
+		vy + qw * ty + (qz * tx - qx * tz),
+		vz + qw * tz + (qx * ty - qy * tx),
+	]
+	return Object.freeze(result)
+}
+
+/**
+ * Inverts a column-major `3x3` matrix, as `invertMatrix3` in `WGSL_MATRIX` does.
+ *
+ * @remarks
+ * Reads the 9-tuple in WGSL `mat3x3f` column-major order (`[c0.x, c0.y, c0.z, c1.x, c1.y, c1.z,
+ * c2.x, c2.y, c2.z]`). Singular inputs produce non-finite components from division by zero,
+ * matching `invertMatrix3`. Thrown with code `ARGUMENT` when `elements` is not a dense 9-tuple of
+ * numbers.
+ *
+ * @param elements - The column-major 9-tuple of matrix entries
+ * @returns The column-major 9-tuple of inverse matrix entries, frozen
+ *
+ * @example
+ * ```ts
+ * invertWGSLMatrix3([2, 0, 0, 0, 4, 0, 0, 0, 8])[0] // 0.5
+ * ```
+ */
+export function invertWGSLMatrix3(
+	elements: readonly [number, number, number, number, number, number, number, number, number],
+): readonly [number, number, number, number, number, number, number, number, number] {
+	if (
+		!isArray(elements) ||
+		elements.length !== 9 ||
+		![0, 1, 2, 3, 4, 5, 6, 7, 8].every(
+			(index) => Object.hasOwn(elements, index) && isNumber(elements[index]),
+		)
+	) {
+		throw new WGSLError(
+			`A 3x3 matrix must be a dense 9-tuple of numbers; received ${preview(elements)}.`,
+			{ code: 'ARGUMENT', context: { elements } },
+		)
+	}
+	const [m0, m1, m2, m3, m4, m5, m6, m7, m8] = elements
+	const r0x = m4 * m8 - m5 * m7
+	const r0y = m5 * m6 - m3 * m8
+	const r0z = m3 * m7 - m4 * m6
+	const r1x = m7 * m2 - m8 * m1
+	const r1y = m8 * m0 - m6 * m2
+	const r1z = m6 * m1 - m7 * m0
+	const r2x = m1 * m5 - m2 * m4
+	const r2y = m2 * m3 - m0 * m5
+	const r2z = m0 * m4 - m1 * m3
+	const invDet = 1 / (m0 * r0x + m1 * r0y + m2 * r0z)
+	const result: readonly [number, number, number, number, number, number, number, number, number] =
+		[
+			r0x * invDet,
+			r1x * invDet,
+			r2x * invDet,
+			r0y * invDet,
+			r1y * invDet,
+			r2y * invDet,
+			r0z * invDet,
+			r1z * invDet,
+			r2z * invDet,
+		]
+	return Object.freeze(result)
+}
+
+/**
+ * Encodes a 16-bit 2D grid coordinate into a 32-bit Morton Z-order code, as `encodeMorton2` in `WGSL_MORTON` does.
+ *
+ * @remarks
+ * Interleaves `x` into even bits and `y` into odd bits. Thrown with code `ARGUMENT` when `x` or
+ * `y` is not a non-negative integer from `0` to `65535`, `-0` included.
+ *
+ * @param x - The 16-bit unsigned x coordinate
+ * @param y - The 16-bit unsigned y coordinate
+ * @returns The 32-bit unsigned Morton code
+ *
+ * @example
+ * ```ts
+ * encodeWGSLMorton2(1, 2) // 9
+ * ```
+ */
+export function encodeWGSLMorton2(x: number, y: number): number {
+	if (!isNonNegativeInteger(x) || x > 0xffff) {
+		throw new WGSLError(
+			`A 2D Morton x coordinate must be an integer from 0 to 65535; received ${preview(x)}.`,
+			{ code: 'ARGUMENT', context: { x } },
+		)
+	}
+	if (!isNonNegativeInteger(y) || y > 0xffff) {
+		throw new WGSLError(
+			`A 2D Morton y coordinate must be an integer from 0 to 65535; received ${preview(y)}.`,
+			{ code: 'ARGUMENT', context: { y } },
+		)
+	}
+	const x1 = (x | (x << 8)) & 0x00ff_00ff
+	const x2 = (x1 | (x1 << 4)) & 0x0f0f_0f0f
+	const x3 = (x2 | (x2 << 2)) & 0x3333_3333
+	const sx = (x3 | (x3 << 1)) & 0x5555_5555
+	const y1 = (y | (y << 8)) & 0x00ff_00ff
+	const y2 = (y1 | (y1 << 4)) & 0x0f0f_0f0f
+	const y3 = (y2 | (y2 << 2)) & 0x3333_3333
+	const sy = (y3 | (y3 << 1)) & 0x5555_5555
+	return (sx | (sy << 1)) >>> 0
+}
+
+/**
+ * Decodes a 32-bit Morton Z-order code into 16-bit 2D grid coordinates, as `decodeMorton2` in `WGSL_MORTON` does.
+ *
+ * @remarks
+ * Inverts `encodeWGSLMorton2` across all 32-bit codes. Thrown with code `ARGUMENT` when `code` is
+ * not an unsigned 32-bit integer from `0` to `0xffffffff`, `-0` included.
+ *
+ * @param code - The 32-bit unsigned Morton code
+ * @returns The decoded `[x, y]` coordinate pair, frozen
+ *
+ * @example
+ * ```ts
+ * decodeWGSLMorton2(9) // [1, 2]
+ * ```
+ */
+export function decodeWGSLMorton2(code: number): readonly [number, number] {
+	if (!isNonNegativeInteger(code) || code > 0xffff_ffff) {
+		throw new WGSLError(
+			`A Morton code must be an integer from 0 to 0xffffffff; received ${preview(code)}.`,
+			{ code: 'ARGUMENT', context: { code } },
+		)
+	}
+	const x0 = code & 0x5555_5555
+	const x1 = (x0 | (x0 >>> 1)) & 0x3333_3333
+	const x2 = (x1 | (x1 >>> 2)) & 0x0f0f_0f0f
+	const x3 = (x2 | (x2 >>> 4)) & 0x00ff_00ff
+	const x = (x3 | (x3 >>> 8)) & 0x0000_ffff
+	const y0 = (code >>> 1) & 0x5555_5555
+	const y1 = (y0 | (y0 >>> 1)) & 0x3333_3333
+	const y2 = (y1 | (y1 >>> 2)) & 0x0f0f_0f0f
+	const y3 = (y2 | (y2 >>> 4)) & 0x00ff_00ff
+	const y = (y3 | (y3 >>> 8)) & 0x0000_ffff
+	const point: readonly [number, number] = [x, y]
+	return Object.freeze(point)
+}
+
+/**
+ * Encodes a 10-bit 3D grid coordinate into a 30-bit Morton Z-order code, as `encodeMorton3` in `WGSL_MORTON` does.
+ *
+ * @remarks
+ * Interleaves `x`, `y`, and `z` into bit lanes `3k`, `3k + 1`, and `3k + 2`. Thrown with code
+ * `ARGUMENT` when `x`, `y`, or `z` is not a non-negative integer from `0` to `1023`, `-0` included.
+ *
+ * @param x - The 10-bit unsigned x coordinate
+ * @param y - The 10-bit unsigned y coordinate
+ * @param z - The 10-bit unsigned z coordinate
+ * @returns The 30-bit unsigned Morton code
+ *
+ * @example
+ * ```ts
+ * encodeWGSLMorton3(1, 2, 3) // 53
+ * ```
+ */
+export function encodeWGSLMorton3(x: number, y: number, z: number): number {
+	if (!isNonNegativeInteger(x) || x > 0x3ff) {
+		throw new WGSLError(
+			`A 3D Morton x coordinate must be an integer from 0 to 1023; received ${preview(x)}.`,
+			{ code: 'ARGUMENT', context: { x } },
+		)
+	}
+	if (!isNonNegativeInteger(y) || y > 0x3ff) {
+		throw new WGSLError(
+			`A 3D Morton y coordinate must be an integer from 0 to 1023; received ${preview(y)}.`,
+			{ code: 'ARGUMENT', context: { y } },
+		)
+	}
+	if (!isNonNegativeInteger(z) || z > 0x3ff) {
+		throw new WGSLError(
+			`A 3D Morton z coordinate must be an integer from 0 to 1023; received ${preview(z)}.`,
+			{ code: 'ARGUMENT', context: { z } },
+		)
+	}
+	const x1 = (x | (x << 16)) & 0x0300_00ff
+	const x2 = (x1 | (x1 << 8)) & 0x0300_f00f
+	const x3 = (x2 | (x2 << 4)) & 0x030c_30c3
+	const sx = (x3 | (x3 << 2)) & 0x0924_9249
+	const y1 = (y | (y << 16)) & 0x0300_00ff
+	const y2 = (y1 | (y1 << 8)) & 0x0300_f00f
+	const y3 = (y2 | (y2 << 4)) & 0x030c_30c3
+	const sy = (y3 | (y3 << 2)) & 0x0924_9249
+	const z1 = (z | (z << 16)) & 0x0300_00ff
+	const z2 = (z1 | (z1 << 8)) & 0x0300_f00f
+	const z3 = (z2 | (z2 << 4)) & 0x030c_30c3
+	const sz = (z3 | (z3 << 2)) & 0x0924_9249
+	return (sx | (sy << 1) | (sz << 2)) >>> 0
+}
+
+/**
+ * Decodes a 32-bit Morton Z-order code into 10-bit 3D grid coordinates, as `decodeMorton3` in `WGSL_MORTON` does.
+ *
+ * @remarks
+ * Reads the low 30 interleaved bits into `[x, y, z]`, inverting `encodeWGSLMorton3`. Thrown with
+ * code `ARGUMENT` when `code` is not an unsigned 32-bit integer from `0` to `0xffffffff`, `-0`
+ * included.
+ *
+ * @param code - The 32-bit unsigned Morton code
+ * @returns The decoded `[x, y, z]` coordinate triple, frozen
+ *
+ * @example
+ * ```ts
+ * decodeWGSLMorton3(53) // [1, 2, 3]
+ * ```
+ */
+export function decodeWGSLMorton3(code: number): readonly [number, number, number] {
+	if (!isNonNegativeInteger(code) || code > 0xffff_ffff) {
+		throw new WGSLError(
+			`A Morton code must be an integer from 0 to 0xffffffff; received ${preview(code)}.`,
+			{ code: 'ARGUMENT', context: { code } },
+		)
+	}
+	const x0 = code & 0x0924_9249
+	const x1 = (x0 | (x0 >>> 2)) & 0x030c_30c3
+	const x2 = (x1 | (x1 >>> 4)) & 0x0300_f00f
+	const x3 = (x2 | (x2 >>> 8)) & 0x0300_00ff
+	const x = (x3 | (x3 >>> 16)) & 0x0000_03ff
+	const y0 = (code >>> 1) & 0x0924_9249
+	const y1 = (y0 | (y0 >>> 2)) & 0x030c_30c3
+	const y2 = (y1 | (y1 >>> 4)) & 0x0300_f00f
+	const y3 = (y2 | (y2 >>> 8)) & 0x0300_00ff
+	const y = (y3 | (y3 >>> 16)) & 0x0000_03ff
+	const z0 = (code >>> 2) & 0x0924_9249
+	const z1 = (z0 | (z0 >>> 2)) & 0x030c_30c3
+	const z2 = (z1 | (z1 >>> 4)) & 0x0300_f00f
+	const z3 = (z2 | (z2 >>> 8)) & 0x0300_00ff
+	const z = (z3 | (z3 >>> 16)) & 0x0000_03ff
+	const point: readonly [number, number, number] = [x, y, z]
+	return Object.freeze(point)
+}
+
+/**
+ * Encodes an IEEE-754 `f64` number into a frozen `WGSLFloatPair` (`head`, `tail`) for `WGSL_DOUBLE`.
+ *
+ * @remarks
+ * Sets `head = Math.fround(value)` and `tail = Math.fround(value - head)` for finite `f32` heads.
+ * Non-finite heads (`±Infinity`, `NaN`, and finite values past the `f32` overflow threshold) set
+ * `tail` to `0` so `decodeWGSLDouble` recovers `head` without `Infinity - Infinity` cancellation;
+ * `-0` encodes as `{ head: -0, tail: -0 }` so `-0` round-trips through `decodeWGSLDouble`. Thrown
+ * with code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The double-precision number to split
+ * @returns The frozen `{ head, tail }` pair
+ *
+ * @example
+ * ```ts
+ * encodeWGSLDouble(1.5) // { head: 1.5, tail: 0 }
+ * ```
+ */
+export function encodeWGSLDouble(value: number): WGSLFloatPair {
+	if (!isNumber(value)) {
+		throw new WGSLError(`A double value to encode must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	if (Object.is(value, -0)) {
+		return Object.freeze({ head: -0, tail: -0 })
+	}
+	const head = Math.fround(value)
+	if (!Number.isFinite(head)) {
+		return Object.freeze({ head, tail: 0 })
+	}
+	const tail = Math.fround(value - head)
+	return Object.freeze({ head, tail })
+}
+
+/**
+ * Decodes a `WGSLFloatPair` back into an IEEE-754 `f64` number as `pair.head + pair.tail`.
+ *
+ * @remarks
+ * Validates `pair` with `isWGSLFloatPair` so non-records, missing or extra keys, non-numbers, and
+ * finite values past `±3.4028234663852886e38` throw with code `ARGUMENT`.
+ *
+ * @param pair - The float pair to sum
+ * @returns The combined `f64` value
+ *
+ * @example
+ * ```ts
+ * decodeWGSLDouble(encodeWGSLDouble(Math.PI)) // 3.1415926535897967
+ * ```
+ */
+export function decodeWGSLDouble(pair: WGSLFloatPair): number {
+	if (!isWGSLFloatPair(pair)) {
+		throw new WGSLError(
+			`A float pair must have f32-bounded numeric head and tail fields; received ${preview(pair)}.`,
+			{ code: 'ARGUMENT', context: { pair } },
+		)
+	}
+	return pair.head + pair.tail
+}
+
+/**
+ * Widens OCP FP8 `E4M3FN` bits to the `f32` value they hold, as `widenE4M3` in `WGSL_FP8` does.
+ *
+ * @remarks
+ * Decodes signed zeros (`0x00`/`0x80`), subnormals (`2^-9` to `7 * 2^-9`), normals up to `±448`,
+ * and `NaN` (`0x7f`/`0xff`). Thrown with code `ARGUMENT` when `bits` is not a non-negative integer
+ * from `0` to `255`, `-0` included.
+ *
+ * @param bits - The 8-bit `E4M3FN` pattern
+ * @returns The widened numeric value
+ *
+ * @example
+ * ```ts
+ * widenWGSLE4M3(0x38) // 1
+ * ```
+ */
+export function widenWGSLE4M3(bits: number): number {
+	if (!isNonNegativeInteger(bits) || bits > 0xff) {
+		throw new WGSLError(
+			`E4M3FN bits must be an integer from 0 to 255; received ${preview(bits)}.`,
+			{ code: 'ARGUMENT', context: { bits } },
+		)
+	}
+	const signBit = (bits & 0x80) << 24
+	const exponent = (bits >>> 3) & 0x0f
+	const fraction = bits & 0x07
+	if (exponent === 0x0f && fraction === 0x07) return Number.NaN
+	const top = 31 - Math.clz32(fraction)
+	const word =
+		exponent !== 0
+			? signBit | ((exponent + 120) << 23) | (fraction << 20)
+			: fraction === 0
+				? signBit
+				: signBit | ((top + 118) << 23) | ((fraction << (23 - top)) & 0x7f_ffff)
+	const view = new DataView(new ArrayBuffer(4))
+	view.setUint32(0, word >>> 0)
+	return view.getFloat32(0)
+}
+
+/**
+ * Narrows a number to OCP FP8 `E4M3FN` bits with round-to-nearest-even and finite saturation, as `narrowE4M3` in `WGSL_FP8` does.
+ *
+ * @remarks
+ * Rounds first to `f32`, then rounds ties to even into `E4M3FN`: `-0` maps to `0x80`, magnitudes
+ * at or above `448` (including `±Infinity`) saturate to `0x7e`/`0xfe`, and `NaN` maps to `0x7f`.
+ * Thrown with code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The value to narrow
+ * @returns The 8-bit `E4M3FN` pattern, from `0` to `255`
+ *
+ * @example
+ * ```ts
+ * narrowWGSLE4M3(448) // 0x7e
+ * ```
+ */
+export function narrowWGSLE4M3(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(`A value to narrow must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	const view = new DataView(new ArrayBuffer(4))
+	view.setFloat32(0, value)
+	const bits = Number.isNaN(value) ? 0x7fc0_0000 : view.getUint32(0)
+	const signBit = (bits >>> 24) & 0x80
+	const magnitude = bits & 0x7fff_ffff
+	if (magnitude > 0x7f80_0000) return signBit | 0x7f
+	if (magnitude >= 0x43e0_0000) return signBit | 0x7e
+	if (magnitude >= 0x3c80_0000) {
+		return signBit | ((magnitude + 0x7_ffff + ((magnitude >>> 20) & 1) - 0x3c00_0000) >>> 20)
+	}
+	if (magnitude <= 0x3a80_0000) return signBit
+	const shift = 141 - (magnitude >>> 23)
+	const mantissa = (magnitude & 0x7f_ffff) | 0x80_0000
+	const kept = mantissa >>> shift
+	const rest = mantissa & ((1 << shift) - 1)
+	const midpoint = 1 << (shift - 1)
+	const up = rest > midpoint || (rest === midpoint && (kept & 1) === 1)
+	return signBit | (kept + (up ? 1 : 0))
+}
+
+/**
+ * Widens OCP FP8 `E5M2` bits to the `f32` value they hold, as `widenE5M2` in `WGSL_FP8` does.
+ *
+ * @remarks
+ * Decodes signed zeros (`0x00`/`0x80`), subnormals (`2^-16` to `3 * 2^-16`), normals up to
+ * `±57344`, `±Infinity` (`0x7c`/`0xfc`), and `NaN` (`0x7d..0x7f`, `0xfd..0xff`). Thrown with code
+ * `ARGUMENT` when `bits` is not a non-negative integer from `0` to `255`, `-0` included.
+ *
+ * @param bits - The 8-bit `E5M2` pattern
+ * @returns The widened numeric value
+ *
+ * @example
+ * ```ts
+ * widenWGSLE5M2(0x3c) // 1
+ * ```
+ */
+export function widenWGSLE5M2(bits: number): number {
+	if (!isNonNegativeInteger(bits) || bits > 0xff) {
+		throw new WGSLError(`E5M2 bits must be an integer from 0 to 255; received ${preview(bits)}.`, {
+			code: 'ARGUMENT',
+			context: { bits },
+		})
+	}
+	const signBit = (bits & 0x80) << 24
+	const exponent = (bits >>> 2) & 0x1f
+	const fraction = bits & 0x03
+	const top = 31 - Math.clz32(fraction)
+	const word =
+		exponent === 0x1f
+			? signBit | 0x7f80_0000 | (fraction << 21)
+			: exponent !== 0
+				? signBit | ((exponent + 112) << 23) | (fraction << 21)
+				: fraction === 0
+					? signBit
+					: signBit | ((top + 111) << 23) | ((fraction << (23 - top)) & 0x7f_ffff)
+	const view = new DataView(new ArrayBuffer(4))
+	view.setUint32(0, word >>> 0)
+	return view.getFloat32(0)
+}
+
+/**
+ * Narrows a number to OCP FP8 `E5M2` bits with IEEE-754 round-to-nearest-even, as `narrowE5M2` in `WGSL_FP8` does.
+ *
+ * @remarks
+ * Rounds first to `f32`, then rounds ties to even into `E5M2`: `-0` maps to `0x80`, magnitudes at
+ * or above `61440` overflow to `±Infinity` (`0x7c`/`0xfc`), and `NaN` maps to `0x7e`. Thrown with
+ * code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The value to narrow
+ * @returns The 8-bit `E5M2` pattern, from `0` to `255`
+ *
+ * @example
+ * ```ts
+ * narrowWGSLE5M2(61_440) // 0x7c
+ * ```
+ */
+export function narrowWGSLE5M2(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(`A value to narrow must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	const view = new DataView(new ArrayBuffer(4))
+	view.setFloat32(0, value)
+	const bits = Number.isNaN(value) ? 0x7fc0_0000 : view.getUint32(0)
+	const signBit = (bits >>> 24) & 0x80
+	const magnitude = bits & 0x7fff_ffff
+	if (magnitude > 0x7f80_0000) return signBit | 0x7e | ((magnitude >>> 21) & 0x03)
+	if (magnitude >= 0x4770_0000) return signBit | 0x7c
+	if (magnitude >= 0x3880_0000) {
+		return signBit | ((magnitude + 0xf_ffff + ((magnitude >>> 21) & 1) - 0x3800_0000) >>> 21)
+	}
+	if (magnitude <= 0x3700_0000) return signBit
+	const shift = 134 - (magnitude >>> 23)
+	const mantissa = (magnitude & 0x7f_ffff) | 0x80_0000
+	const kept = mantissa >>> shift
+	const rest = mantissa & ((1 << shift) - 1)
+	const midpoint = 1 << (shift - 1)
+	const up = rest > midpoint || (rest === midpoint && (kept & 1) === 1)
+	return signBit | (kept + (up ? 1 : 0))
+}
+
+/**
+ * Samples one radical-inverse Halton coordinate strictly in `[0, 1)`, as `sampleHalton` in `WGSL_QUASI` does.
+ *
+ * @remarks
+ * Base `2` takes the top 24 reversed bits scaled by `2^-24`, matching `sampleVanDerCorput`
+ * bit-for-bit; larger bases clamp at `1 - 2^-24` (`0.9999999403953552`) so rounding never reaches
+ * `1.0`. Thrown with code `ARGUMENT` when `index` is not an unsigned 32-bit integer (`-0` refused)
+ * or `base` is not an integer from `2` to `0xffffffff` (`-0` refused).
+ *
+ * @param index - The 0-based sequence index (`0` to `0xffffffff`)
+ * @param base - The integer radix (`2` to `0xffffffff`)
+ * @returns The sample strictly in `[0, 1)`
+ *
+ * @example
+ * ```ts
+ * sampleWGSLHalton(1, 2) // 0.5
+ * ```
+ */
+export function sampleWGSLHalton(index: number, base: number): number {
+	if (!isNonNegativeInteger(index) || index > 0xffff_ffff) {
+		throw new WGSLError(
+			`A Halton index must be an integer from 0 to 0xffffffff; received ${preview(index)}.`,
+			{ code: 'ARGUMENT', context: { index } },
+		)
+	}
+	if (!isNonNegativeInteger(base) || base < 2 || base > 0xffff_ffff) {
+		throw new WGSLError(
+			`A Halton base must be an integer from 2 to 0xffffffff; received ${preview(base)}.`,
+			{ code: 'ARGUMENT', context: { base } },
+		)
+	}
+	if (index === 0) return 0
+	if (base === 2) {
+		const b1 = ((index >>> 1) & 0x5555_5555) | ((index & 0x5555_5555) << 1)
+		const b2 = ((b1 >>> 2) & 0x3333_3333) | ((b1 & 0x3333_3333) << 2)
+		const b4 = ((b2 >>> 4) & 0x0f0f_0f0f) | ((b2 & 0x0f0f_0f0f) << 4)
+		const b8 = ((b4 >>> 8) & 0x00ff_00ff) | ((b4 & 0x00ff_00ff) << 8)
+		const reversed = ((b8 >>> 16) | (b8 << 16)) >>> 0
+		return (reversed >>> 8) * 5.960_464_477_539_063e-8
+	}
+	const [sum] = Array.from({ length: 21 }).reduce<
+		readonly [acc: number, rem: number, factor: number]
+	>(
+		([acc, rem, factor]) => {
+			if (rem === 0) return [acc, 0, factor]
+			const nextFactor = factor / base
+			return [acc + (rem % base) * nextFactor, Math.floor(rem / base), nextFactor]
+		},
+		[0, index, 1],
+	)
+	return Math.min(sum, 0.999_999_940_395_355_2)
+}
+
+/**
+ * Samples one 2D plastic-constant (`R2`) quasi-random point strictly in `[0, 1)^2`, as `samplePlastic2` in `WGSL_QUASI` does.
+ *
+ * @remarks
+ * Uses 32-bit fixed-point Weyl recurrence (`0x80000000 + index * 0xc13fa9a9`,
+ * `0x80000000 + index * 0x91e10da5`) truncated to the top 24 bits and scaled by `2^-24`, matching
+ * `samplePlastic2` bit-for-bit up to `index = 0xffffffff`. Thrown with code `ARGUMENT` when `index`
+ * is not an unsigned 32-bit integer, `-0` included.
+ *
+ * @param index - The 0-based sequence index (`0` to `0xffffffff`)
+ * @returns The 2D sample strictly in `[0, 1)^2`, frozen
+ *
+ * @example
+ * ```ts
+ * sampleWGSLPlastic2(0) // [0.5, 0.5]
+ * ```
+ */
+export function sampleWGSLPlastic2(index: number): readonly [number, number] {
+	if (!isNonNegativeInteger(index) || index > 0xffff_ffff) {
+		throw new WGSLError(
+			`A Plastic2 index must be an integer from 0 to 0xffffffff; received ${preview(index)}.`,
+			{ code: 'ARGUMENT', context: { index } },
+		)
+	}
+	const x = ((0x8000_0000 + Math.imul(index, 0xc13f_a9a9)) >>> 8) * 5.960_464_477_539_063e-8
+	const y = ((0x8000_0000 + Math.imul(index, 0x91e1_0da5)) >>> 8) * 5.960_464_477_539_063e-8
+	const point: readonly [number, number] = [x, y]
+	return Object.freeze(point)
+}
+
+/**
+ * Samples one 2D Sobol quasi-random point strictly in `[0, 1)^2`, as `sampleSobol2` in `WGSL_QUASI` does.
+ *
+ * @remarks
+ * Computes dimension 0 from reversed index bits and dimension 1 from the Sobol primitive-polynomial
+ * direction recurrence `v = v ^ (v >> 1)`, truncating both to the top 24 bits scaled by `2^-24` so
+ * every output matches `sampleSobol2` bit-for-bit and stays strictly in `[0, 1)`. Thrown with code
+ * `ARGUMENT` when `index` is not an unsigned 32-bit integer, `-0` included.
+ *
+ * @param index - The 0-based sequence index (`0` to `0xffffffff`)
+ * @returns The 2D sample strictly in `[0, 1)^2`, frozen
+ *
+ * @example
+ * ```ts
+ * sampleWGSLSobol2(1) // [0.5, 0.5]
+ * ```
+ */
+export function sampleWGSLSobol2(index: number): readonly [number, number] {
+	if (!isNonNegativeInteger(index) || index > 0xffff_ffff) {
+		throw new WGSLError(
+			`A Sobol2 index must be an integer from 0 to 0xffffffff; received ${preview(index)}.`,
+			{ code: 'ARGUMENT', context: { index } },
+		)
+	}
+	const b1 = ((index >>> 1) & 0x5555_5555) | ((index & 0x5555_5555) << 1)
+	const b2 = ((b1 >>> 2) & 0x3333_3333) | ((b1 & 0x3333_3333) << 2)
+	const b4 = ((b2 >>> 4) & 0x0f0f_0f0f) | ((b2 & 0x0f0f_0f0f) << 4)
+	const b8 = ((b4 >>> 8) & 0x00ff_00ff) | ((b4 & 0x00ff_00ff) << 8)
+	const bits0 = ((b8 >>> 16) | (b8 << 16)) >>> 0
+	const bitCount = index === 0 ? 0 : 32 - Math.clz32(index)
+	const [bits1] = Array.from({ length: bitCount }).reduce<
+		readonly [acc: number, direction: number, rem: number]
+	>(
+		([acc, direction, rem]) => [
+			(rem & 1) !== 0 ? (acc ^ direction) >>> 0 : acc,
+			(direction ^ (direction >>> 1)) >>> 0,
+			rem >>> 1,
+		],
+		[0, 0x8000_0000, index],
+	)
+	const x = (bits0 >>> 8) * 5.960_464_477_539_063e-8
+	const y = (bits1 >>> 8) * 5.960_464_477_539_063e-8
+	const point: readonly [number, number] = [x, y]
+	return Object.freeze(point)
 }

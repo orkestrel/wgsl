@@ -1,6 +1,8 @@
 import {
+	decodeWGSLDouble,
 	isWGSLAccess,
 	isWGSLExtension,
+	isWGSLFloatPair,
 	isWGSLGrid,
 	isWGSLIdentifier,
 	isWGSLLanguage,
@@ -10,6 +12,7 @@ import {
 	WGSL_LANGUAGES,
 	WGSL_OVERRIDE_SCALARS,
 	WGSL_STORAGE_ELEMENTS,
+	WGSLError,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 
@@ -202,5 +205,113 @@ describe('isWGSLIdentifier', () => {
 			false,
 			false,
 		])
+	})
+})
+
+describe('isWGSLFloatPair', () => {
+	it('accepts f32-bounded plain and null-prototype pairs, including signed zeros, subnormals, infinities, and NaN', () => {
+		const nullProto = Object.assign(Object.create(null), { head: 1.5, tail: -1e-8 })
+		expect(
+			[
+				{ head: 0, tail: 0 },
+				{ head: -0, tail: -0 },
+				{ head: 3.141_592_741_012_573_2, tail: -8.742_277_657_347_586e-8 },
+				{ head: 3.402_823_466_385_288_6e38, tail: 0 },
+				{ head: -3.402_823_466_385_288_6e38, tail: 2 ** -149 },
+				{ head: Number.POSITIVE_INFINITY, tail: 0 },
+				{ head: Number.NEGATIVE_INFINITY, tail: 0 },
+				{ head: Number.NaN, tail: 0 },
+				{ head: 0, tail: Number.NaN },
+				Object.freeze({ head: 2, tail: -0.25 }),
+				nullProto,
+			].map(isWGSLFloatPair),
+		).toStrictEqual([true, true, true, true, true, true, true, true, true, true, true])
+	})
+
+	it('refuses finite f64 values past f32 bounds, missing or extra keys, inherited keys, non-numbers, and non-records', () => {
+		const inherited = Object.create({ head: 1, tail: 0 })
+		expect(
+			[
+				{ head: 3.402_823_5e38, tail: 0 },
+				{ head: -3.402_823_5e38, tail: 0 },
+				{ head: 1e39, tail: 0 },
+				{ head: 0, tail: 1e39 },
+				{ head: 0, tail: -1e308 },
+				{ head: 1 },
+				{ tail: 0 },
+				{ head: 1, tail: 0, extra: 2 },
+				{ head: '1', tail: 0 },
+				{ head: 1, tail: null },
+				{ head: 1, tail: undefined },
+				[1, 0],
+				null,
+				undefined,
+				42,
+				new Date(),
+				inherited,
+			].map(isWGSLFloatPair),
+		).toStrictEqual([
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+		])
+	})
+
+	it('refuses non-enumerable head or tail, extra non-enumerable keys, and extra symbol own keys', () => {
+		const hiddenHeadWithExtra = { head: 1, tail: 0, extra: 'sneaky' }
+		Object.defineProperty(hiddenHeadWithExtra, 'head', { value: 1, enumerable: false })
+		const hiddenHeadOnly = { head: 1, tail: 0 }
+		Object.defineProperty(hiddenHeadOnly, 'head', { value: 1, enumerable: false })
+		const hiddenTailOnly = { head: 1, tail: 0 }
+		Object.defineProperty(hiddenTailOnly, 'tail', { value: 0, enumerable: false })
+		const extraNonEnumerable = { head: 1, tail: 0 }
+		Object.defineProperty(extraNonEnumerable, 'extra', { value: 2, enumerable: false })
+		const extraSymbol = { head: 1, tail: 0, [Symbol('extra')]: 2 }
+		expect(
+			[hiddenHeadWithExtra, hiddenHeadOnly, hiddenTailOnly, extraNonEnumerable, extraSymbol].map(
+				isWGSLFloatPair,
+			),
+		).toStrictEqual([false, false, false, false, false])
+		for (const bad of [
+			hiddenHeadWithExtra,
+			hiddenHeadOnly,
+			hiddenTailOnly,
+			extraNonEnumerable,
+			extraSymbol,
+		]) {
+			expect(() => decodeWGSLDouble(bad)).toThrow(WGSLError)
+			expect(() => decodeWGSLDouble(bad)).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+	})
+
+	it('never throws on a throwing getter or a revoked Proxy', () => {
+		const throwing = {}
+		Object.defineProperty(throwing, 'head', {
+			enumerable: true,
+			get: () => {
+				throw new Error('boom')
+			},
+		})
+		Object.defineProperty(throwing, 'tail', { enumerable: true, value: 0 })
+		const { proxy, revoke } = Proxy.revocable({ head: 1, tail: 0 }, {})
+		revoke()
+		expect(isWGSLFloatPair(throwing)).toBe(false)
+		expect(isWGSLFloatPair(proxy)).toBe(false)
 	})
 })

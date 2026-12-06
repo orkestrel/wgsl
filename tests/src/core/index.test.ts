@@ -15,22 +15,31 @@ describe('src core entry', () => {
 			'WGSL_BFLOAT',
 			'WGSL_BYTES',
 			'WGSL_COMPENSATED',
+			'WGSL_COMPLEX',
+			'WGSL_DOUBLE',
+			'WGSL_DUAL',
 			'WGSL_EFT',
 			'WGSL_ERROR_BRAND',
 			'WGSL_ERROR_CODES',
 			'WGSL_EXTENSIONS',
 			'WGSL_FLOAT',
+			'WGSL_FP8',
 			'WGSL_HALF',
 			'WGSL_HASH',
+			'WGSL_HISTOGRAM_SIZES',
 			'WGSL_JOIN',
 			'WGSL_LANGUAGES',
 			'WGSL_MAP',
 			'WGSL_MATH',
+			'WGSL_MATRIX',
 			'WGSL_MONOIDS',
+			'WGSL_MORTON',
 			'WGSL_ORDER',
 			'WGSL_OVERRIDE_SCALARS',
 			'WGSL_PEAK',
 			'WGSL_PLACE',
+			'WGSL_QUASI',
+			'WGSL_QUATERNION',
 			'WGSL_RANDOM',
 			'WGSL_REDUCE_ELEMENTS',
 			'WGSL_REDUCE_IDENTITIES',
@@ -40,6 +49,7 @@ describe('src core entry', () => {
 			'WGSL_SCALARS',
 			'WGSL_SECTION_ROLES',
 			'WGSL_SORT_ORDERS',
+			'WGSL_SPECIAL',
 			'WGSL_STAGE',
 			'WGSL_STORAGE_ELEMENTS',
 			'WGSL_STORAGE_STRIDES',
@@ -55,40 +65,69 @@ describe('src core entry', () => {
 			'WGSL_WORKGROUPS',
 			'collectWGSLFragments',
 			'collectWGSLSections',
+			'computeWGSLErf',
+			'computeWGSLErfc',
 			'computeWGSLGrid',
+			'computeWGSLInverseErf',
+			'computeWGSLLogGamma',
 			'computeWGSLOffset',
 			'computeWGSLPhilox',
 			'createWGSLArgReduce',
 			'createWGSLBroadcast',
+			'createWGSLCompact',
 			'createWGSLFragment',
+			'createWGSLHistogram',
 			'createWGSLMonoidReduce',
 			'createWGSLPairSort',
+			'createWGSLPartition',
+			'createWGSLPermute',
 			'createWGSLProgram',
+			'createWGSLRadixRank',
 			'createWGSLReduce',
 			'createWGSLScan',
+			'createWGSLSegmentedReduce',
+			'createWGSLSegmentedScan',
 			'createWGSLSession',
 			'createWGSLSort',
 			'createWGSLStruct',
 			'createWGSLTranspose',
+			'decodeWGSLDouble',
 			'decodeWGSLFloatOrder',
+			'decodeWGSLMorton2',
+			'decodeWGSLMorton3',
+			'divideWGSLComplex',
+			'encodeWGSLDouble',
 			'encodeWGSLFloatOrder',
+			'encodeWGSLMorton2',
+			'encodeWGSLMorton3',
+			'invertWGSLMatrix3',
 			'isWGSLAccess',
 			'isWGSLError',
 			'isWGSLExtension',
+			'isWGSLFloatPair',
 			'isWGSLGrid',
 			'isWGSLIdentifier',
 			'isWGSLLanguage',
 			'isWGSLOverrideScalar',
 			'isWGSLScalar',
 			'isWGSLStorageElement',
+			'multiplyWGSLQuaternion',
 			'narrowWGSLBFloat',
+			'narrowWGSLE4M3',
+			'narrowWGSLE5M2',
 			'narrowWGSLHalf',
 			'packWGSLBytes',
 			'renderWGSLFragment',
 			'renderWGSLProgram',
 			'resolveWGSLVariant',
+			'rotateWGSLVector',
+			'sampleWGSLHalton',
+			'sampleWGSLPlastic2',
+			'sampleWGSLSobol2',
 			'unpackWGSLBytes',
 			'widenWGSLBFloat',
+			'widenWGSLE4M3',
+			'widenWGSLE5M2',
 			'widenWGSLHalf',
 		])
 	})
@@ -136,11 +175,13 @@ describe('src core entry', () => {
 		])
 		expect(entry.WGSL_REDUCE_ELEMENTS).toStrictEqual(['u32', 'i32', 'f32', 'vec2f', 'vec4f'])
 		expect(entry.WGSL_REDUCE_WIDTHS).toStrictEqual([16, 32, 64, 128, 256])
+		expect(entry.WGSL_HISTOGRAM_SIZES).toStrictEqual([16, 32, 64, 128, 256])
 		expect(entry.WGSL_SORT_ORDERS).toStrictEqual(['ascending', 'descending'])
 		expect(entry.WGSL_MONOIDS).toStrictEqual(['exp', 'moments', 'compensated'])
 		expect(entry.WGSL_LANGUAGES).toStrictEqual(['packed_4x8_integer_dot_product', 'subgroup_id'])
 		expect(entry.WGSL_OVERRIDE_SCALARS).toStrictEqual(['bool', 'u32', 'i32', 'f32'])
 		expect(Object.isFrozen(entry.WGSL_REDUCE_OPERATIONS)).toBe(true)
+		expect(Object.isFrozen(entry.WGSL_HISTOGRAM_SIZES)).toBe(true)
 		expect(Object.isFrozen(entry.WGSL_SORT_ORDERS)).toBe(true)
 		expect(Object.isFrozen(entry.WGSL_MONOIDS)).toBe(true)
 		expect(Object.isFrozen(entry.WGSL_STORAGE_ELEMENTS)).toBe(true)
@@ -599,5 +640,173 @@ describe('src core entry', () => {
 		]) {
 			expect(entry.isWGSLIdentifier(invalid)).toBe(false)
 		}
+	})
+
+	it('freezes the 9 Tier 2 mathematical and numerical fragments with exact uses, ratified signatures, and zero fma calls', () => {
+		const tier2 = [
+			entry.WGSL_DOUBLE,
+			entry.WGSL_SPECIAL,
+			entry.WGSL_COMPLEX,
+			entry.WGSL_QUATERNION,
+			entry.WGSL_DUAL,
+			entry.WGSL_MATRIX,
+			entry.WGSL_MORTON,
+			entry.WGSL_FP8,
+			entry.WGSL_QUASI,
+		]
+		expect(tier2.map((fragment) => fragment.name)).toStrictEqual([
+			'double',
+			'special',
+			'complex',
+			'quaternion',
+			'dual',
+			'matrix',
+			'morton',
+			'fp8',
+			'quasi',
+		])
+		expect(
+			tier2.every(
+				(fragment) =>
+					Object.isFrozen(fragment) &&
+					Object.isFrozen(fragment.uses) &&
+					Object.isFrozen(fragment.variants) &&
+					fragment.variants.length === 0 &&
+					!Object.hasOwn(fragment, 'workgroup'),
+			),
+		).toBe(true)
+		expect(entry.WGSL_DOUBLE.uses).toStrictEqual([entry.WGSL_EFT])
+		expect(entry.WGSL_SPECIAL.uses).toStrictEqual([entry.WGSL_EFT, entry.WGSL_DOUBLE])
+		expect(entry.WGSL_COMPLEX.uses).toStrictEqual([entry.WGSL_MATH, entry.WGSL_SPECIAL])
+		expect(entry.WGSL_QUATERNION.uses).toStrictEqual([])
+		expect(entry.WGSL_DUAL.uses).toStrictEqual([entry.WGSL_MATH])
+		expect(entry.WGSL_MATRIX.uses).toStrictEqual([])
+		expect(entry.WGSL_MORTON.uses).toStrictEqual([])
+		expect(entry.WGSL_FP8.uses).toStrictEqual([])
+		expect(entry.WGSL_QUASI.uses).toStrictEqual([])
+
+		const signatures = [
+			[entry.WGSL_DOUBLE, 'fn normalizeDouble(pair: FloatPair) -> FloatPair {'],
+			[entry.WGSL_DOUBLE, 'fn negateDouble(value: FloatPair) -> FloatPair {'],
+			[entry.WGSL_DOUBLE, 'fn addDouble(left: FloatPair, right: FloatPair) -> FloatPair {'],
+			[entry.WGSL_DOUBLE, 'fn subtractDouble(left: FloatPair, right: FloatPair) -> FloatPair {'],
+			[entry.WGSL_DOUBLE, 'fn multiplyDouble(left: FloatPair, right: FloatPair) -> FloatPair {'],
+			[entry.WGSL_DOUBLE, 'fn divideDouble(left: FloatPair, right: FloatPair) -> FloatPair {'],
+			[entry.WGSL_DOUBLE, 'fn computeDoubleSqrt(value: FloatPair) -> FloatPair {'],
+			[entry.WGSL_DOUBLE, 'fn compareDouble(left: FloatPair, right: FloatPair) -> i32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeErf(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeErfc(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeInverseErf(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeLogGamma(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeGamma(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeLogBeta(left: f32, right: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeSinc(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeSinPi(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeCosPi(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeBesselZero(value: f32) -> f32 {'],
+			[entry.WGSL_SPECIAL, 'fn computeScaledBesselZero(value: f32) -> f32 {'],
+			[entry.WGSL_COMPLEX, 'struct ComplexPair {'],
+			[entry.WGSL_COMPLEX, 'fn conjugateComplex(value: vec2f) -> vec2f {'],
+			[entry.WGSL_COMPLEX, 'fn multiplyComplex(left: vec2f, right: vec2f) -> vec2f {'],
+			[entry.WGSL_COMPLEX, 'fn divideComplex(left: vec2f, right: vec2f) -> vec2f {'],
+			[entry.WGSL_COMPLEX, 'fn computeComplexSqrt(value: vec2f) -> vec2f {'],
+			[entry.WGSL_COMPLEX, 'fn computeComplexExp(value: vec2f) -> vec2f {'],
+			[entry.WGSL_COMPLEX, 'fn computeComplexLog(value: vec2f) -> vec2f {'],
+			[entry.WGSL_COMPLEX, 'fn computeTwiddle(index: u32, count: u32, inverse: bool) -> vec2f {'],
+			[
+				entry.WGSL_COMPLEX,
+				'fn computeRadixButterfly(even: vec2f, odd: vec2f, twiddle: vec2f) -> ComplexPair {',
+			],
+			[entry.WGSL_QUATERNION, 'fn conjugateQuaternion(value: vec4f) -> vec4f {'],
+			[entry.WGSL_QUATERNION, 'fn invertQuaternion(value: vec4f) -> vec4f {'],
+			[entry.WGSL_QUATERNION, 'fn multiplyQuaternion(left: vec4f, right: vec4f) -> vec4f {'],
+			[entry.WGSL_QUATERNION, 'fn rotateVector(rotation: vec4f, vector: vec3f) -> vec3f {'],
+			[entry.WGSL_QUATERNION, 'fn buildAxisQuaternion(axis: vec3f, angle: f32) -> vec4f {'],
+			[
+				entry.WGSL_QUATERNION,
+				'fn interpolateQuaternion(start: vec4f, end: vec4f, factor: f32) -> vec4f {',
+			],
+			[entry.WGSL_QUATERNION, 'fn computeRotationMatrix(rotation: vec4f) -> mat3x3f {'],
+			[entry.WGSL_DUAL, 'fn multiplyDual(left: vec2f, right: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn divideDual(left: vec2f, right: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualSqrt(value: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualExp(value: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualLog(value: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualPow(base: vec2f, exponent: f32) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualSin(value: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualCos(value: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualSigmoid(value: vec2f) -> vec2f {'],
+			[entry.WGSL_MATRIX, 'fn invertMatrix2(matrix: mat2x2f) -> mat2x2f {'],
+			[entry.WGSL_MATRIX, 'fn invertMatrix3(matrix: mat3x3f) -> mat3x3f {'],
+			[entry.WGSL_MATRIX, 'fn invertMatrix4(matrix: mat4x4f) -> mat4x4f {'],
+			[entry.WGSL_MATRIX, 'fn solveMatrix3(matrix: mat3x3f, vector: vec3f) -> vec3f {'],
+			[entry.WGSL_MATRIX, 'fn factorCholesky3(matrix: mat3x3f) -> mat3x3f {'],
+			[entry.WGSL_MORTON, 'fn encodeMorton2(point: vec2u) -> u32 {'],
+			[entry.WGSL_MORTON, 'fn decodeMorton2(code: u32) -> vec2u {'],
+			[entry.WGSL_MORTON, 'fn encodeMorton3(point: vec3u) -> u32 {'],
+			[entry.WGSL_MORTON, 'fn decodeMorton3(code: u32) -> vec3u {'],
+			[entry.WGSL_FP8, 'fn widenE4M3(bits: u32) -> f32 {'],
+			[entry.WGSL_FP8, 'fn narrowE4M3(value: f32) -> u32 {'],
+			[entry.WGSL_FP8, 'fn widenE4M3Quad(word: u32) -> vec4f {'],
+			[entry.WGSL_FP8, 'fn narrowE4M3Quad(values: vec4f) -> u32 {'],
+			[entry.WGSL_FP8, 'fn widenE5M2(bits: u32) -> f32 {'],
+			[entry.WGSL_FP8, 'fn narrowE5M2(value: f32) -> u32 {'],
+			[entry.WGSL_FP8, 'fn widenE5M2Quad(word: u32) -> vec4f {'],
+			[entry.WGSL_FP8, 'fn narrowE5M2Quad(values: vec4f) -> u32 {'],
+			[entry.WGSL_QUASI, 'fn sampleVanDerCorput(index: u32) -> f32 {'],
+			[entry.WGSL_QUASI, 'fn sampleHalton(index: u32, base: u32) -> f32 {'],
+			[entry.WGSL_QUASI, 'fn samplePlastic2(index: u32) -> vec2f {'],
+			[entry.WGSL_QUASI, 'fn samplePlastic3(index: u32) -> vec3f {'],
+			[entry.WGSL_QUASI, 'fn sampleSobol2(index: u32) -> vec2f {'],
+		] as const
+		expect(
+			signatures.filter(([fragment, signature]) => !fragment.source.includes(signature)),
+		).toStrictEqual([])
+		expect(entry.WGSL_COMPLEX.source).not.toContain('computeComplexMagnitude')
+		expect(entry.WGSL_SPECIAL.source).not.toContain('computeNormalizedSinc')
+		expect(entry.WGSL_RANDOM.source).toContain('f32(bits >> 8u) * 5.960464477539063e-8;')
+		expect(entry.WGSL_QUASI.source).toContain('>> 8u')
+		expect(entry.WGSL_QUASI.source).toContain('5.960464477539063e-8')
+		expect(entry.WGSL_QUASI.source).not.toContain('2.3283064')
+		expect(entry.WGSL_QUASI.source).toContain('min(sum, bitcast<f32>(0x3f7fffffu))')
+
+		const allShipped = [
+			entry.WGSL_PLACE,
+			entry.WGSL_SUM,
+			entry.WGSL_PEAK,
+			entry.WGSL_HALF,
+			entry.WGSL_BYTES,
+			entry.WGSL_BFLOAT,
+			entry.WGSL_FLOAT,
+			entry.WGSL_MATH,
+			entry.WGSL_JOIN,
+			entry.WGSL_WELFORD,
+			entry.WGSL_COMPENSATED,
+			entry.WGSL_HASH,
+			entry.WGSL_TILE,
+			entry.WGSL_ORDER,
+			entry.WGSL_EFT,
+			entry.WGSL_RANDOM,
+			...tier2,
+		]
+		const allBodies = allShipped.flatMap((fragment) => [
+			fragment.source,
+			...fragment.variants.map((variant) => variant.source),
+		])
+		expect(
+			allBodies.filter((body) =>
+				['@group', '@binding', 'shape.', 'scratch.', 'fma('].some((term) => body.includes(term)),
+			),
+		).toStrictEqual([])
+
+		const reserved = new Set(entry.WGSL_RESERVED_WORDS)
+		const collisions = tier2.flatMap((fragment) => [
+			...(reserved.has(fragment.name) ? [`${fragment.name}:fragment`] : []),
+			...[...fragment.source.matchAll(/\b(?:fn|struct|let|var)\s+([A-Za-z_]\w*)/gu)]
+				.map((match) => match[1] ?? '')
+				.filter((identifier) => reserved.has(identifier))
+				.map((identifier) => `${fragment.name}:${identifier}`),
+		])
+		expect(collisions).toStrictEqual([])
 	})
 })

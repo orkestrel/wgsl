@@ -75,14 +75,48 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	"createWGSLBroadcast({ workgroup: 64, element: 'f32' }).name // 'broadcastF3264'",
 	"createWGSLSort({ workgroup: 128, order: 'ascending', element: 'u32' }).name // 'sortAscendingU32128'",
 	"createWGSLPairSort({ workgroup: 128, order: 'descending', element: 'f32' }).name // 'pairSortDescendingF32128'",
+	"createWGSLPairSort({ workgroup: 256, width: 64, order: 'descending', element: 'f32' }).name // 'pairSortDescendingF32256Width64'",
 	"createWGSLMonoidReduce({ workgroup: 64, monoid: 'exp' }).name // 'monoidReduceExp64'",
 	"createWGSLTranspose({ tile: 32, element: 'f32' }).workgroup // 256",
+	"createWGSLCompact({ workgroup: 256 }).name // 'compact256'",
+	"createWGSLPartition({ workgroup: 256 }).name // 'partition256'",
+	"createWGSLHistogram({ workgroup: 64, bins: 256 }).name // 'histogram256W64'",
+	"createWGSLSegmentedScan({ workgroup: 256, element: 'f32', exclusive: true }).name // 'segmentedScanExclusiveF32256'",
+	"createWGSLSegmentedReduce({ workgroup: 256, operation: 'sum', element: 'f32' }).name // 'segmentedReduceSumF32256'",
+	"createWGSLRadixRank({ workgroup: 256 }).name // 'radixRank256'",
+	"createWGSLPermute({ workgroup: 128, element: 'f32' }).name // 'permuteF32128'",
 	"isWGSLIdentifier('reduceSum') // true",
 	"isWGSLIdentifier('class') // false",
 	"WGSL_WELFORD.name // 'welford'",
 	"WGSL_COMPENSATED.name // 'compensated'",
 	"WGSL_HASH.name // 'hash'",
 	"WGSL_TILE.name // 'tile'",
+	'isWGSLFloatPair({ head: 1, tail: 0 }) // true',
+	'decodeWGSLDouble(encodeWGSLDouble(1.5)) // 1.5',
+	'computeWGSLErf(0) // 0',
+	'computeWGSLErfc(0) // 1',
+	'computeWGSLInverseErf(0) // 0',
+	'computeWGSLLogGamma(1) // 0',
+	'divideWGSLComplex([4, 2], [1, 1]) // [3, -1]',
+	'multiplyWGSLQuaternion([1, 0, 0, 0], [0, 1, 0, 0]) // [0, 0, 1, 0]',
+	'rotateWGSLVector([0, 0, 0, 1], [1, 2, 3]) // [1, 2, 3]',
+	'invertWGSLMatrix3([2, 0, 0, 0, 4, 0, 0, 0, 8])[0] // 0.5',
+	'decodeWGSLMorton2(encodeWGSLMorton2(1, 2)) // [1, 2]',
+	'decodeWGSLMorton3(encodeWGSLMorton3(1, 2, 3)) // [1, 2, 3]',
+	'widenWGSLE4M3(narrowWGSLE4M3(448)) // 448',
+	'widenWGSLE5M2(narrowWGSLE5M2(61_440)) // Infinity',
+	'sampleWGSLHalton(1, 2) // 0.5',
+	'sampleWGSLPlastic2(0) // [0.5, 0.5]',
+	'sampleWGSLSobol2(1) // [0.5, 0.5]',
+	"WGSL_DOUBLE.name // 'double'",
+	"WGSL_SPECIAL.name // 'special'",
+	"WGSL_COMPLEX.name // 'complex'",
+	"WGSL_QUATERNION.name // 'quaternion'",
+	"WGSL_DUAL.name // 'dual'",
+	"WGSL_MATRIX.name // 'matrix'",
+	"WGSL_MORTON.name // 'morton'",
+	"WGSL_FP8.name // 'fp8'",
+	"WGSL_QUASI.name // 'quasi'",
 ])
 
 await new GuideCommand({
@@ -97,41 +131,79 @@ await new GuideCommand({
 	const { computeSymbolKey, createGuide, findMissingSymbols } = await import('@orkestrel/guide')
 	const { requireValue } = await import('@orkestrel/test')
 	const {
+		computeWGSLErf,
+		computeWGSLErfc,
 		computeWGSLGrid,
+		computeWGSLInverseErf,
+		computeWGSLLogGamma,
 		computeWGSLOffset,
 		computeWGSLPhilox,
 		createWGSLArgReduce,
 		createWGSLBroadcast,
+		createWGSLCompact,
 		createWGSLFragment,
+		createWGSLHistogram,
 		createWGSLMonoidReduce,
 		createWGSLPairSort,
+		createWGSLPartition,
+		createWGSLPermute,
 		createWGSLProgram,
+		createWGSLRadixRank,
 		createWGSLReduce,
 		createWGSLScan,
+		createWGSLSegmentedReduce,
+		createWGSLSegmentedScan,
 		createWGSLSession,
 		createWGSLSort,
 		createWGSLStruct,
 		createWGSLTranspose,
+		decodeWGSLDouble,
 		decodeWGSLFloatOrder,
+		decodeWGSLMorton2,
+		decodeWGSLMorton3,
+		divideWGSLComplex,
+		encodeWGSLDouble,
 		encodeWGSLFloatOrder,
+		encodeWGSLMorton2,
+		encodeWGSLMorton3,
+		invertWGSLMatrix3,
 		isWGSLError,
+		isWGSLFloatPair,
 		isWGSLIdentifier,
 		isWGSLLanguage,
 		isWGSLOverrideScalar,
 		isWGSLStorageElement,
+		multiplyWGSLQuaternion,
+		narrowWGSLE4M3,
+		narrowWGSLE5M2,
 		renderWGSLProgram,
 		resolveWGSLVariant,
+		rotateWGSLVector,
+		sampleWGSLHalton,
+		sampleWGSLPlastic2,
+		sampleWGSLSobol2,
 		WGSL_COMPENSATED,
+		WGSL_COMPLEX,
+		WGSL_DOUBLE,
+		WGSL_DUAL,
 		WGSL_EFT,
+		WGSL_FP8,
 		WGSL_HALF,
 		WGSL_HASH,
+		WGSL_MATRIX,
+		WGSL_MORTON,
 		WGSL_ORDER,
+		WGSL_QUASI,
+		WGSL_QUATERNION,
 		WGSL_RANDOM,
+		WGSL_SPECIAL,
 		WGSL_SUM,
 		WGSL_TILE,
 		WGSL_USAGE,
 		WGSL_WELFORD,
 		WGSLSlab,
+		widenWGSLE4M3,
+		widenWGSLE5M2,
 	} = await import('@src/core')
 	const { createWGSLRecorder, WGSLCounter } = await import('./setup.js')
 	const { describe, expect, it } = await import('vitest')
@@ -528,16 +600,56 @@ await new GuideCommand({
 			expect(createWGSLPairSort({ workgroup: 128, order: 'descending', element: 'f32' }).name).toBe(
 				'pairSortDescendingF32128',
 			)
+			expect(
+				createWGSLPairSort({ workgroup: 256, width: 64, order: 'descending', element: 'f32' }).name,
+			).toBe('pairSortDescendingF32256Width64')
 			expect(createWGSLMonoidReduce({ workgroup: 64, monoid: 'exp' }).name).toBe(
 				'monoidReduceExp64',
 			)
 			expect(createWGSLTranspose({ tile: 32, element: 'f32' }).workgroup).toBe(256)
+			expect(createWGSLCompact({ workgroup: 256 }).name).toBe('compact256')
+			expect(createWGSLPartition({ workgroup: 256 }).name).toBe('partition256')
+			expect(createWGSLHistogram({ workgroup: 64, bins: 256 }).name).toBe('histogram256W64')
+			expect(
+				createWGSLSegmentedScan({ workgroup: 256, element: 'f32', exclusive: true }).name,
+			).toBe('segmentedScanExclusiveF32256')
+			expect(
+				createWGSLSegmentedReduce({ workgroup: 256, operation: 'sum', element: 'f32' }).name,
+			).toBe('segmentedReduceSumF32256')
+			expect(createWGSLRadixRank({ workgroup: 256 }).name).toBe('radixRank256')
+			expect(createWGSLPermute({ workgroup: 128, element: 'f32' }).name).toBe('permuteF32128')
 			expect(isWGSLIdentifier('reduceSum')).toBe(true)
 			expect(isWGSLIdentifier('class')).toBe(false)
 			expect(WGSL_WELFORD.name).toBe('welford')
 			expect(WGSL_COMPENSATED.name).toBe('compensated')
 			expect(WGSL_HASH.name).toBe('hash')
 			expect(WGSL_TILE.name).toBe('tile')
+			expect(isWGSLFloatPair({ head: 1, tail: 0 })).toBe(true)
+			expect(decodeWGSLDouble(encodeWGSLDouble(1.5))).toBe(1.5)
+			expect(computeWGSLErf(0)).toBe(0)
+			expect(computeWGSLErfc(0)).toBe(1)
+			expect(computeWGSLInverseErf(0)).toBe(0)
+			expect(computeWGSLLogGamma(1)).toBe(0)
+			expect(divideWGSLComplex([4, 2], [1, 1])).toStrictEqual([3, -1])
+			expect(multiplyWGSLQuaternion([1, 0, 0, 0], [0, 1, 0, 0])).toStrictEqual([0, 0, 1, 0])
+			expect(rotateWGSLVector([0, 0, 0, 1], [1, 2, 3])).toStrictEqual([1, 2, 3])
+			expect(invertWGSLMatrix3([2, 0, 0, 0, 4, 0, 0, 0, 8])[0]).toBe(0.5)
+			expect(decodeWGSLMorton2(encodeWGSLMorton2(1, 2))).toStrictEqual([1, 2])
+			expect(decodeWGSLMorton3(encodeWGSLMorton3(1, 2, 3))).toStrictEqual([1, 2, 3])
+			expect(widenWGSLE4M3(narrowWGSLE4M3(448))).toBe(448)
+			expect(widenWGSLE5M2(narrowWGSLE5M2(61_440))).toBe(Number.POSITIVE_INFINITY)
+			expect(sampleWGSLHalton(1, 2)).toBe(0.5)
+			expect(sampleWGSLPlastic2(0)).toStrictEqual([0.5, 0.5])
+			expect(sampleWGSLSobol2(1)).toStrictEqual([0.5, 0.5])
+			expect(WGSL_DOUBLE.name).toBe('double')
+			expect(WGSL_SPECIAL.name).toBe('special')
+			expect(WGSL_COMPLEX.name).toBe('complex')
+			expect(WGSL_QUATERNION.name).toBe('quaternion')
+			expect(WGSL_DUAL.name).toBe('dual')
+			expect(WGSL_MATRIX.name).toBe('matrix')
+			expect(WGSL_MORTON.name).toBe('morton')
+			expect(WGSL_FP8.name).toBe('fp8')
+			expect(WGSL_QUASI.name).toBe('quasi')
 		})
 	})
 })

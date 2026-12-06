@@ -2,39 +2,70 @@ import type { WGSLFragment, WGSLProgram, WGSLRenderOptions } from '@src/core'
 import {
 	collectWGSLFragments,
 	collectWGSLSections,
+	computeWGSLErf,
+	computeWGSLErfc,
 	computeWGSLGrid,
+	computeWGSLInverseErf,
+	computeWGSLLogGamma,
 	computeWGSLOffset,
 	computeWGSLPhilox,
 	createWGSLFragment,
 	createWGSLProgram,
 	createWGSLStruct,
+	decodeWGSLDouble,
 	decodeWGSLFloatOrder,
+	decodeWGSLMorton2,
+	decodeWGSLMorton3,
+	divideWGSLComplex,
+	encodeWGSLDouble,
 	encodeWGSLFloatOrder,
+	encodeWGSLMorton2,
+	encodeWGSLMorton3,
+	invertWGSLMatrix3,
+	isWGSLFloatPair,
+	multiplyWGSLQuaternion,
 	narrowWGSLBFloat,
+	narrowWGSLE4M3,
+	narrowWGSLE5M2,
 	narrowWGSLHalf,
 	packWGSLBytes,
 	renderWGSLFragment,
 	renderWGSLProgram,
 	resolveWGSLVariant,
+	rotateWGSLVector,
+	sampleWGSLHalton,
+	sampleWGSLPlastic2,
+	sampleWGSLSobol2,
 	unpackWGSLBytes,
 	WGSL_BFLOAT,
 	WGSL_BYTES,
 	WGSL_COMPENSATED,
+	WGSL_COMPLEX,
+	WGSL_DOUBLE,
+	WGSL_DUAL,
 	WGSL_EFT,
 	WGSL_FLOAT,
+	WGSL_FP8,
 	WGSL_HALF,
 	WGSL_HASH,
 	WGSL_JOIN,
 	WGSL_MATH,
+	WGSL_MATRIX,
+	WGSL_MORTON,
 	WGSL_ORDER,
 	WGSL_PEAK,
 	WGSL_PLACE,
+	WGSL_QUASI,
+	WGSL_QUATERNION,
 	WGSL_RANDOM,
 	WGSL_SECTION_ROLES,
+	WGSL_SPECIAL,
 	WGSL_SUM,
 	WGSL_TILE,
 	WGSL_WELFORD,
 	widenWGSLBFloat,
+	widenWGSLE4M3,
+	widenWGSLE5M2,
 	widenWGSLHalf,
 } from '@src/core'
 import { requireValue } from '@orkestrel/test'
@@ -892,6 +923,15 @@ describe('renderWGSLFragment', () => {
 			WGSL_ORDER,
 			WGSL_EFT,
 			WGSL_RANDOM,
+			WGSL_DOUBLE,
+			WGSL_SPECIAL,
+			WGSL_COMPLEX,
+			WGSL_QUATERNION,
+			WGSL_DUAL,
+			WGSL_MATRIX,
+			WGSL_MORTON,
+			WGSL_FP8,
+			WGSL_QUASI,
 		]
 		const texts = shipped.flatMap((fragment) =>
 			OPTION_SETS.map((options) => renderWGSLFragment(fragment, options)),
@@ -1213,5 +1253,624 @@ describe('computeWGSLPhilox', () => {
 		expect(() => Reflect.apply(computeWGSLPhilox, undefined, [[0, 0, 0, 0], [0]])).toThrow(
 			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
+	})
+})
+
+describe('computeWGSLErf and computeWGSLErfc', () => {
+	it('matches known reference values, preserves signed zero, and keeps odd and complementary symmetry', () => {
+		expect(Object.is(computeWGSLErf(0), 0)).toBe(true)
+		expect(Object.is(computeWGSLErf(-0), -0)).toBe(true)
+		expect(computeWGSLErfc(0)).toBe(1)
+		expect(computeWGSLErfc(-0)).toBe(1)
+		expect(computeWGSLErf(Number.POSITIVE_INFINITY)).toBe(1)
+		expect(computeWGSLErf(Number.NEGATIVE_INFINITY)).toBe(-1)
+		expect(computeWGSLErfc(Number.POSITIVE_INFINITY)).toBe(0)
+		expect(computeWGSLErfc(Number.NEGATIVE_INFINITY)).toBe(2)
+		expect(Number.isNaN(computeWGSLErf(Number.NaN))).toBe(true)
+		expect(Number.isNaN(computeWGSLErfc(Number.NaN))).toBe(true)
+		expect(computeWGSLErf(2 ** -149)).toBeCloseTo(2 ** -149 * (2 / Math.sqrt(Math.PI)), 50)
+		expect(computeWGSLErf(1)).toBeCloseTo(0.842_700_792_949_714_9, 14)
+		expect(computeWGSLErf(0.468_75)).toBeCloseTo(0.492_613_473_217_937_9, 14)
+		expect(computeWGSLErfc(1)).toBeCloseTo(0.157_299_207_050_285_13, 14)
+		expect(computeWGSLErfc(4)).toBeCloseTo(1.541_725_790_028_002e-8, 22)
+		expect(computeWGSLErfc(5)).toBeCloseTo(1.537_459_794_428_034_7e-12, 26)
+		expect(computeWGSLErfc(10)).toBeCloseTo(2.088_487_583_762_544_6e-45, 58)
+		expect(computeWGSLErfc(26.5)).toBeGreaterThan(2e-307)
+		expect(computeWGSLErfc(27.5)).toBe(0)
+		expect(computeWGSLErfc(-27.5)).toBe(2)
+		const samples = [-3.5, -1.25, -0.3, 0.3, 0.468_75, 1.25, 3.5]
+		expect(
+			samples.every(
+				(x) =>
+					Math.abs(computeWGSLErf(-x) + computeWGSLErf(x)) < 1e-15 &&
+					Math.abs(computeWGSLErf(x) + computeWGSLErfc(x) - 1) < 1e-14,
+			),
+		).toBe(true)
+	})
+
+	it.for(['1', undefined, null, 1n])('refuses non-number %s with ARGUMENT', (value) => {
+		expect(() => Reflect.apply(computeWGSLErf, undefined, [value])).toThrow(
+			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT', context: { value } }),
+		)
+		expect(() => Reflect.apply(computeWGSLErfc, undefined, [value])).toThrow(
+			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT', context: { value } }),
+		)
+	})
+})
+
+describe('computeWGSLInverseErf', () => {
+	it('inverts computeWGSLErf across the full domain and handles signed zero, endpoints, and out-of-range inputs', () => {
+		expect(Object.is(computeWGSLInverseErf(0), 0)).toBe(true)
+		expect(Object.is(computeWGSLInverseErf(-0), -0)).toBe(true)
+		expect(computeWGSLInverseErf(1)).toBe(Number.POSITIVE_INFINITY)
+		expect(computeWGSLInverseErf(-1)).toBe(Number.NEGATIVE_INFINITY)
+		expect(Number.isNaN(computeWGSLInverseErf(1.000_1))).toBe(true)
+		expect(Number.isNaN(computeWGSLInverseErf(-1.5))).toBe(true)
+		expect(Number.isNaN(computeWGSLInverseErf(Number.POSITIVE_INFINITY))).toBe(true)
+		expect(Number.isNaN(computeWGSLInverseErf(Number.NaN))).toBe(true)
+		expect(computeWGSLInverseErf(0.5)).toBeCloseTo(0.476_936_276_204_469_9, 14)
+		const points = [-0.999_9, -0.75, -0.1, -1e-12, 1e-12, 0.1, 0.5, 0.9, 0.999_9, 1 - 1e-12]
+		const errors = points.map((y) => {
+			const x = computeWGSLInverseErf(y)
+			const back =
+				Math.abs(y) > 0.5 ? Math.sign(y) * (1 - computeWGSLErfc(Math.abs(x))) : computeWGSLErf(x)
+			return Math.abs(back - y) / Math.abs(y)
+		})
+		expect(errors.every((error) => error < 1e-14)).toBe(true)
+	})
+
+	it.for(['0.5', undefined, null, 1n])('refuses non-number %s with ARGUMENT', (value) => {
+		expect(() => Reflect.apply(computeWGSLInverseErf, undefined, [value])).toThrow(
+			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT', context: { value } }),
+		)
+	})
+})
+
+describe('computeWGSLLogGamma', () => {
+	it('matches exact factorials, half-integers, reflection, near-root values, Stirling tail, subnormals, and poles', () => {
+		expect(computeWGSLLogGamma(1)).toBe(0)
+		expect(computeWGSLLogGamma(2)).toBe(0)
+		expect(computeWGSLLogGamma(0.25)).toBeCloseTo(Math.log(3.625_609_908_221_908), 13)
+		expect(computeWGSLLogGamma(0.5)).toBeCloseTo(0.5 * Math.log(Math.PI), 14)
+		expect(computeWGSLLogGamma(1.5)).toBeCloseTo(Math.log(0.5 * Math.sqrt(Math.PI)), 14)
+		expect(computeWGSLLogGamma(3)).toBeCloseTo(Math.log(2), 14)
+		expect(computeWGSLLogGamma(6)).toBeCloseTo(Math.log(120), 13)
+		expect(computeWGSLLogGamma(10)).toBeCloseTo(Math.log(362_880), 13)
+		expect(computeWGSLLogGamma(-0.5)).toBeCloseTo(Math.log(2 * Math.sqrt(Math.PI)), 14)
+		expect(computeWGSLLogGamma(-2.5)).toBeCloseTo(Math.log((8 / 15) * Math.sqrt(Math.PI)), 14)
+		const nearOneDelta = 1 + 1e-6 - 1
+		expect(computeWGSLLogGamma(1 + 1e-6)).toBeCloseTo(
+			-0.577_215_664_901_532_9 * nearOneDelta +
+				((Math.PI * Math.PI) / 12) * nearOneDelta * nearOneDelta,
+			15,
+		)
+		const nearTwoDelta = 2 + 1e-6 - 2
+		expect(computeWGSLLogGamma(2 + 1e-6)).toBeCloseTo(
+			0.422_784_335_098_467_1 * nearTwoDelta +
+				((Math.PI * Math.PI) / 12 - 0.5) * nearTwoDelta * nearTwoDelta,
+			15,
+		)
+		expect(computeWGSLLogGamma(1e10)).toBeCloseTo(
+			(1e10 - 0.5) * Math.log(1e10) - 1e10 + 0.5 * Math.log(2 * Math.PI),
+			4,
+		)
+		expect(computeWGSLLogGamma(2 ** -149)).toBeCloseTo(-Math.log(2 ** -149), 12)
+		expect(computeWGSLLogGamma(-(2 ** -149))).toBeCloseTo(-Math.log(2 ** -149), 12)
+		expect(
+			[0, -0, -1, -2, -100, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY].map(
+				computeWGSLLogGamma,
+			),
+		).toStrictEqual([
+			Number.POSITIVE_INFINITY,
+			Number.POSITIVE_INFINITY,
+			Number.POSITIVE_INFINITY,
+			Number.POSITIVE_INFINITY,
+			Number.POSITIVE_INFINITY,
+			Number.POSITIVE_INFINITY,
+			Number.POSITIVE_INFINITY,
+		])
+		expect(Number.isNaN(computeWGSLLogGamma(Number.NaN))).toBe(true)
+	})
+
+	it.for(['1', undefined, null, 1n])('refuses non-number %s with ARGUMENT', (value) => {
+		expect(() => Reflect.apply(computeWGSLLogGamma, undefined, [value])).toThrow(
+			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT', context: { value } }),
+		)
+	})
+})
+
+describe('divideWGSLComplex', () => {
+	it('divides standard, overflow-prone, underflow-prone, and infinite complex pairs into frozen tuples', () => {
+		const simple = divideWGSLComplex([4, 2], [1, 1])
+		expect(simple).toStrictEqual([3, -1])
+		expect(Object.isFrozen(simple)).toBe(true)
+		expect(divideWGSLComplex([1, 0], [0, 1])).toStrictEqual([0, -1])
+		expect(divideWGSLComplex([1e308, 1e308], [1e308, 1e308])).toStrictEqual([1, 0])
+		expect(divideWGSLComplex([1e308, 1e308], [2, 2])).toStrictEqual([5e307, 0])
+		expect(divideWGSLComplex([1e-308, 1e-308], [1e-308, 1e-308])).toStrictEqual([1, 0])
+		expect(
+			divideWGSLComplex([1, 2], [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]),
+		).toStrictEqual([0, 0])
+		expect(divideWGSLComplex([1, -2], [0, 0])).toStrictEqual([
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+		])
+		expect(divideWGSLComplex([Number.NaN, 1], [1, 0]).every(Number.isNaN)).toBe(true)
+	})
+
+	it('refuses malformed or sparse complex tuples with ARGUMENT', () => {
+		const sparse = new Array<number>(2)
+		for (const [left, right] of [
+			[[1], [1, 1]],
+			[
+				[1, 2, 3],
+				[1, 1],
+			],
+			[sparse, [1, 1]],
+			[
+				['1', 2],
+				[1, 1],
+			],
+			[[1, 2], [1]],
+			[[1, 2], sparse],
+			[
+				[1, 2],
+				[1, null],
+			],
+			['12', [1, 1]],
+		]) {
+			expect(() => Reflect.apply(divideWGSLComplex, undefined, [left, right])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+	})
+})
+
+describe('multiplyWGSLQuaternion and rotateWGSLVector', () => {
+	it('follows Hamilton basis rules and rotates 3D vectors accurately into frozen tuples', () => {
+		const ij = multiplyWGSLQuaternion([1, 0, 0, 0], [0, 1, 0, 0])
+		expect(ij).toStrictEqual([0, 0, 1, 0])
+		expect(Object.isFrozen(ij)).toBe(true)
+		expect(multiplyWGSLQuaternion([0, 1, 0, 0], [1, 0, 0, 0])).toStrictEqual([0, 0, -1, 0])
+		expect(multiplyWGSLQuaternion([0, 1, 0, 0], [0, 0, 1, 0])).toStrictEqual([1, 0, 0, 0])
+		expect(multiplyWGSLQuaternion([0, 0, 1, 0], [1, 0, 0, 0])).toStrictEqual([0, 1, 0, 0])
+		expect(multiplyWGSLQuaternion([1, 0, 0, 0], [1, 0, 0, 0])).toStrictEqual([0, 0, 0, -1])
+
+		const identity = rotateWGSLVector([0, 0, 0, 1], [1, 2, 3])
+		expect(identity).toStrictEqual([1, 2, 3])
+		expect(Object.isFrozen(identity)).toBe(true)
+
+		const s = Math.SQRT1_2
+		const rotZ90 = rotateWGSLVector([0, 0, s, s], [1, 0, 0])
+		expect(rotZ90[0]).toBeCloseTo(0, 14)
+		expect(rotZ90[1]).toBeCloseTo(1, 14)
+		expect(rotZ90[2]).toBeCloseTo(0, 14)
+
+		const rotX180 = rotateWGSLVector([1, 0, 0, 0], [1, 2, 3])
+		expect(rotX180).toStrictEqual([1, -2, -3])
+
+		const composed = multiplyWGSLQuaternion([0, 0, s, s], [s, 0, 0, s])
+		const seq = rotateWGSLVector([0, 0, s, s], rotateWGSLVector([s, 0, 0, s], [1, 2, 3]))
+		const direct = rotateWGSLVector(composed, [1, 2, 3])
+		expect(direct[0]).toBeCloseTo(seq[0], 13)
+		expect(direct[1]).toBeCloseTo(seq[1], 13)
+		expect(direct[2]).toBeCloseTo(seq[2], 13)
+	})
+
+	it('refuses malformed or sparse quaternion and vector tuples with ARGUMENT', () => {
+		const sparse4 = new Array<number>(4)
+		const sparse3 = new Array<number>(3)
+		for (const [left, right] of [
+			[
+				[1, 0, 0],
+				[0, 0, 0, 1],
+			],
+			[sparse4, [0, 0, 0, 1]],
+			[
+				[0, 0, 0, 1],
+				[1, 2, 3, '4'],
+			],
+			[[0, 0, 0, 1], null],
+		]) {
+			expect(() => Reflect.apply(multiplyWGSLQuaternion, undefined, [left, right])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+		for (const [rotation, vector] of [
+			[
+				[0, 0, 1],
+				[1, 2, 3],
+			],
+			[sparse4, [1, 2, 3]],
+			[
+				[0, 0, 0, 1],
+				[1, 2],
+			],
+			[[0, 0, 0, 1], sparse3],
+			[
+				[0, 0, 0, 1],
+				[1, '2', 3],
+			],
+		]) {
+			expect(() => Reflect.apply(rotateWGSLVector, undefined, [rotation, vector])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+	})
+})
+
+describe('invertWGSLMatrix3', () => {
+	it('inverts column-major 3x3 matrices so M * M^-1 equals identity and freezes the result', () => {
+		const diag = invertWGSLMatrix3([2, 0, 0, 0, 4, 0, 0, 0, 8])
+		expect(diag).toStrictEqual([0.5, 0, 0, 0, 0.25, 0, 0, 0, 0.125])
+		expect(Object.isFrozen(diag)).toBe(true)
+
+		// Column-major [[1, 2, 3], [0, 1, 4], [5, 6, 0]] (det = 1)
+		const m: readonly [number, number, number, number, number, number, number, number, number] = [
+			1, 0, 5, 2, 1, 6, 3, 4, 0,
+		]
+		const inv = invertWGSLMatrix3(m)
+		expect(inv).toStrictEqual([-24, 20, -5, 18, -15, 4, 5, -4, 1])
+
+		const singular = invertWGSLMatrix3([1, 2, 3, 2, 4, 6, 3, 6, 9])
+		expect(singular.some((entry) => !Number.isFinite(entry))).toBe(true)
+	})
+
+	it('refuses malformed or sparse 9-tuples with ARGUMENT', () => {
+		const sparse = new Array<number>(9)
+		for (const bad of [[1, 0, 0, 0, 1, 0, 0, 0], sparse, [1, 0, 0, 0, '1', 0, 0, 0, 1], null]) {
+			expect(() => Reflect.apply(invertWGSLMatrix3, undefined, [bad])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+	})
+})
+
+describe('encodeWGSLMorton2, decodeWGSLMorton2, encodeWGSLMorton3, and decodeWGSLMorton3', () => {
+	it('round-trips 2D and 3D coordinates including all boundary extremes', () => {
+		expect(encodeWGSLMorton2(0, 0)).toBe(0)
+		expect(encodeWGSLMorton2(1, 0)).toBe(1)
+		expect(encodeWGSLMorton2(0, 1)).toBe(2)
+		expect(encodeWGSLMorton2(1, 2)).toBe(9)
+		expect(encodeWGSLMorton2(0xffff, 0)).toBe(0x5555_5555)
+		expect(encodeWGSLMorton2(0, 0xffff)).toBe(0xaaaa_aaaa)
+		expect(encodeWGSLMorton2(0xffff, 0xffff)).toBe(0xffff_ffff)
+		const d2 = decodeWGSLMorton2(0xffff_ffff)
+		expect(d2).toStrictEqual([0xffff, 0xffff])
+		expect(Object.isFrozen(d2)).toBe(true)
+		expect(
+			[
+				[0, 0],
+				[1, 2],
+				[1234, 56_789],
+				[65_535, 0],
+				[0, 65_535],
+				[65_535, 65_535],
+			].every(([x, y]) => {
+				const [rx, ry] = decodeWGSLMorton2(encodeWGSLMorton2(x ?? 0, y ?? 0))
+				return rx === x && ry === y
+			}),
+		).toBe(true)
+
+		expect(encodeWGSLMorton3(0, 0, 0)).toBe(0)
+		expect(encodeWGSLMorton3(1, 0, 0)).toBe(1)
+		expect(encodeWGSLMorton3(0, 1, 0)).toBe(2)
+		expect(encodeWGSLMorton3(0, 0, 1)).toBe(4)
+		expect(encodeWGSLMorton3(1, 2, 3)).toBe(53)
+		expect(encodeWGSLMorton3(0x3ff, 0x3ff, 0x3ff)).toBe(0x3fff_ffff)
+		const d3 = decodeWGSLMorton3(0xffff_ffff)
+		expect(d3).toStrictEqual([0x3ff, 0x3ff, 0x3ff])
+		expect(Object.isFrozen(d3)).toBe(true)
+		expect(
+			[
+				[0, 0, 0],
+				[1, 2, 3],
+				[512, 255, 1023],
+				[1023, 0, 0],
+				[0, 1023, 0],
+				[0, 0, 1023],
+			].every(([x, y, z]) => {
+				const [rx, ry, rz] = decodeWGSLMorton3(encodeWGSLMorton3(x ?? 0, y ?? 0, z ?? 0))
+				return rx === x && ry === y && rz === z
+			}),
+		).toBe(true)
+	})
+
+	it('refuses -0, out-of-range integers, fractions, and non-numbers with ARGUMENT', () => {
+		for (const bad of [-0, -1, 65_536, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => encodeWGSLMorton2(bad, 0)).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+			expect(() => encodeWGSLMorton2(0, bad)).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+		for (const bad of [-0, -1, 1024, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => encodeWGSLMorton3(bad, 0, 0)).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+			expect(() => encodeWGSLMorton3(0, bad, 0)).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+			expect(() => encodeWGSLMorton3(0, 0, bad)).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+		for (const badCode of [-0, -1, 0x1_0000_0000, 0.5, Number.NaN]) {
+			expect(() => decodeWGSLMorton2(badCode)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { code: badCode },
+				}),
+			)
+			expect(() => decodeWGSLMorton3(badCode)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { code: badCode },
+				}),
+			)
+		}
+	})
+})
+
+describe('encodeWGSLDouble and decodeWGSLDouble', () => {
+	it('preserves ~48 bits of precision, signed zero, subnormals, infinities, NaN, and f32 overflow cleanly', () => {
+		const piPair = encodeWGSLDouble(Math.PI)
+		expect(Object.isFrozen(piPair)).toBe(true)
+		expect(isWGSLFloatPair(piPair)).toBe(true)
+		expect(Math.abs(decodeWGSLDouble(piPair) - Math.PI)).toBeLessThan(1e-14)
+
+		const negZero = encodeWGSLDouble(-0)
+		expect(Object.is(negZero.head, -0)).toBe(true)
+		expect(Object.is(decodeWGSLDouble(negZero), -0)).toBe(true)
+		expect(Object.is(decodeWGSLDouble(encodeWGSLDouble(0)), 0)).toBe(true)
+		expect(decodeWGSLDouble(encodeWGSLDouble(2 ** -149))).toBe(2 ** -149)
+
+		const inf = encodeWGSLDouble(Number.POSITIVE_INFINITY)
+		expect(inf).toStrictEqual({ head: Number.POSITIVE_INFINITY, tail: 0 })
+		expect(decodeWGSLDouble(inf)).toBe(Number.POSITIVE_INFINITY)
+		expect(decodeWGSLDouble(encodeWGSLDouble(Number.NEGATIVE_INFINITY))).toBe(
+			Number.NEGATIVE_INFINITY,
+		)
+		expect(Number.isNaN(decodeWGSLDouble(encodeWGSLDouble(Number.NaN)))).toBe(true)
+
+		const overflow = encodeWGSLDouble(1e39)
+		expect(overflow).toStrictEqual({ head: Number.POSITIVE_INFINITY, tail: 0 })
+		expect(isWGSLFloatPair(overflow)).toBe(true)
+	})
+
+	it('refuses non-numbers on encode and out-of-range or malformed pairs on decode with ARGUMENT', () => {
+		for (const bad of ['1', undefined, null, 1n]) {
+			expect(() => Reflect.apply(encodeWGSLDouble, undefined, [bad])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+		for (const badPair of [
+			{ head: 3.402_823_5e38, tail: 0 },
+			{ head: 0, tail: -1e39 },
+			{ head: 1, tail: 0, extra: 1 },
+			{ head: 1 },
+			null,
+			[1, 0],
+		]) {
+			expect(() => Reflect.apply(decodeWGSLDouble, undefined, [badPair])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+	})
+})
+
+describe('widenWGSLE4M3 and narrowWGSLE4M3', () => {
+	it.for([
+		{ value: 0, bits: 0x00 },
+		{ value: -0, bits: 0x80 },
+		{ value: 2 ** -9, bits: 0x01 },
+		{ value: 7 * 2 ** -9, bits: 0x07 },
+		{ value: 2 ** -6, bits: 0x08 },
+		{ value: 1, bits: 0x38 },
+		{ value: -1, bits: 0xb8 },
+		{ value: 416, bits: 0x7d },
+		{ value: 431.9, bits: 0x7d },
+		{ value: 432, bits: 0x7e },
+		{ value: 448, bits: 0x7e },
+		{ value: 449, bits: 0x7e },
+		{ value: -448, bits: 0xfe },
+		{ value: Number.POSITIVE_INFINITY, bits: 0x7e },
+		{ value: Number.NEGATIVE_INFINITY, bits: 0xfe },
+		{ value: Number.NaN, bits: 0x7f },
+		{ value: 2 ** -10, bits: 0x00 },
+		{ value: -(2 ** -10), bits: 0x80 },
+		{ value: 2 ** -10 + 2 ** -20, bits: 0x01 },
+		{ value: 3 * 2 ** -10, bits: 0x02 },
+		{ value: 15 * 2 ** -10, bits: 0x08 },
+	])('narrows $value to OCP E4M3FN byte $bits', ({ value, bits }) => {
+		expect(narrowWGSLE4M3(value)).toBe(bits)
+	})
+
+	it('round-trips all 256 OCP E4M3FN bit patterns with NaN canonicalizing to 0x7f', () => {
+		expect(Object.is(widenWGSLE4M3(0x00), 0)).toBe(true)
+		expect(Object.is(widenWGSLE4M3(0x80), -0)).toBe(true)
+		expect(widenWGSLE4M3(0x7e)).toBe(448)
+		expect(widenWGSLE4M3(0xfe)).toBe(-448)
+		expect(Number.isNaN(widenWGSLE4M3(0x7f))).toBe(true)
+		expect(Number.isNaN(widenWGSLE4M3(0xff))).toBe(true)
+		const mismatches = Array.from({ length: 256 }, (_, bits) => bits).filter((bits) => {
+			const expected = bits === 0x7f || bits === 0xff ? 0x7f : bits
+			return narrowWGSLE4M3(widenWGSLE4M3(bits)) !== expected
+		})
+		expect(mismatches).toStrictEqual([])
+	})
+
+	it('refuses -0, out-of-range bits, and non-numbers with ARGUMENT', () => {
+		for (const badBits of [-0, -1, 256, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => widenWGSLE4M3(badBits)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { bits: badBits },
+				}),
+			)
+		}
+		for (const badValue of ['1', undefined, null, 1n]) {
+			expect(() => Reflect.apply(narrowWGSLE4M3, undefined, [badValue])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+	})
+})
+
+describe('widenWGSLE5M2 and narrowWGSLE5M2', () => {
+	it.for([
+		{ value: 0, bits: 0x00 },
+		{ value: -0, bits: 0x80 },
+		{ value: 2 ** -16, bits: 0x01 },
+		{ value: 3 * 2 ** -16, bits: 0x03 },
+		{ value: 2 ** -14, bits: 0x04 },
+		{ value: 1, bits: 0x3c },
+		{ value: -1, bits: 0xbc },
+		{ value: 57_344, bits: 0x7b },
+		{ value: 61_439, bits: 0x7b },
+		{ value: 61_440, bits: 0x7c },
+		{ value: -61_440, bits: 0xfc },
+		{ value: Number.POSITIVE_INFINITY, bits: 0x7c },
+		{ value: Number.NEGATIVE_INFINITY, bits: 0xfc },
+		{ value: Number.NaN, bits: 0x7e },
+		{ value: 2 ** -17, bits: 0x00 },
+		{ value: -(2 ** -17), bits: 0x80 },
+		{ value: 2 ** -17 + 2 ** -25, bits: 0x01 },
+		{ value: 3 * 2 ** -17, bits: 0x02 },
+		{ value: 7 * 2 ** -17, bits: 0x04 },
+	])('narrows $value to OCP E5M2 byte $bits', ({ value, bits }) => {
+		expect(narrowWGSLE5M2(value)).toBe(bits)
+	})
+
+	it('round-trips all 256 OCP E5M2 bit patterns with NaN canonicalizing to 0x7e', () => {
+		expect(Object.is(widenWGSLE5M2(0x00), 0)).toBe(true)
+		expect(Object.is(widenWGSLE5M2(0x80), -0)).toBe(true)
+		expect(widenWGSLE5M2(0x7b)).toBe(57_344)
+		expect(widenWGSLE5M2(0x7c)).toBe(Number.POSITIVE_INFINITY)
+		expect(widenWGSLE5M2(0xfc)).toBe(Number.NEGATIVE_INFINITY)
+		expect(Number.isNaN(widenWGSLE5M2(0x7d))).toBe(true)
+		expect(Number.isNaN(widenWGSLE5M2(0x7e))).toBe(true)
+		expect(Number.isNaN(widenWGSLE5M2(0xff))).toBe(true)
+		const mismatches = Array.from({ length: 256 }, (_, bits) => bits).filter((bits) => {
+			const nan = (bits & 0x7c) === 0x7c && (bits & 0x03) !== 0
+			return narrowWGSLE5M2(widenWGSLE5M2(bits)) !== (nan ? 0x7e : bits)
+		})
+		expect(mismatches).toStrictEqual([])
+	})
+
+	it('refuses -0, out-of-range bits, and non-numbers with ARGUMENT', () => {
+		for (const badBits of [-0, -1, 256, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => widenWGSLE5M2(badBits)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { bits: badBits },
+				}),
+			)
+		}
+		for (const badValue of ['1', undefined, null, 1n]) {
+			expect(() => Reflect.apply(narrowWGSLE5M2, undefined, [badValue])).toThrow(
+				expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
+			)
+		}
+	})
+})
+
+describe('sampleWGSLHalton, sampleWGSLPlastic2, and sampleWGSLSobol2', () => {
+	it('produces known low-discrepancy points and stays strictly inside [0, 1) at 0xffffffff', () => {
+		expect([0, 1, 2, 3, 4].map((index) => sampleWGSLHalton(index, 2))).toStrictEqual([
+			0, 0.5, 0.25, 0.75, 0.125,
+		])
+		expect(sampleWGSLHalton(1, 3)).toBeCloseTo(1 / 3, 15)
+		expect(sampleWGSLHalton(2, 3)).toBeCloseTo(2 / 3, 15)
+		expect(sampleWGSLHalton(3, 3)).toBeCloseTo(1 / 9, 15)
+		expect(sampleWGSLHalton(4, 3)).toBeCloseTo(4 / 9, 15)
+		expect(sampleWGSLHalton(1, 5)).toBe(0.2)
+		expect(sampleWGSLHalton(0xffff_ffff, 2)).toBe(0.999_999_940_395_355_2)
+		expect(sampleWGSLHalton(3 ** 20 - 1, 3)).toBe(0.999_999_940_395_355_2)
+		expect(
+			[2, 3, 5, 7, 11].every((base) => {
+				const sample = sampleWGSLHalton(0xffff_ffff, base)
+				return sample >= 0 && sample < 1
+			}),
+		).toBe(true)
+
+		const p0 = sampleWGSLPlastic2(0)
+		expect(p0).toStrictEqual([0.5, 0.5])
+		expect(Object.isFrozen(p0)).toBe(true)
+		const pMax = sampleWGSLPlastic2(0xffff_ffff)
+		expect(pMax[0]).toBeGreaterThanOrEqual(0)
+		expect(pMax[0]).toBeLessThan(1)
+		expect(pMax[1]).toBeGreaterThanOrEqual(0)
+		expect(pMax[1]).toBeLessThan(1)
+		expect(
+			[0, 1, 2, 17, 1024, 0xffff_ffff].every((index) => {
+				const [x, y] = sampleWGSLPlastic2(index)
+				return (
+					x >= 0 &&
+					x < 1 &&
+					y >= 0 &&
+					y < 1 &&
+					Number.isInteger(x * 16_777_216) &&
+					Number.isInteger(y * 16_777_216)
+				)
+			}),
+		).toBe(true)
+
+		const sobolFirst8 = [0, 1, 2, 3, 4, 5, 6, 7].map(sampleWGSLSobol2)
+		expect(sobolFirst8).toStrictEqual([
+			[0, 0],
+			[0.5, 0.5],
+			[0.25, 0.75],
+			[0.75, 0.25],
+			[0.125, 0.625],
+			[0.625, 0.125],
+			[0.375, 0.375],
+			[0.875, 0.875],
+		])
+		expect(Object.isFrozen(sobolFirst8[0])).toBe(true)
+		const sMax = sampleWGSLSobol2(0xffff_ffff)
+		expect(sMax[0]).toBe(0.999_999_940_395_355_2)
+		expect(sMax[1]).toBeGreaterThanOrEqual(0)
+		expect(sMax[1]).toBeLessThan(1)
+	})
+
+	it('refuses -0, negative indices, out-of-range u32 values, and bases below 2 with ARGUMENT', () => {
+		for (const badIndex of [-0, -1, 0x1_0000_0000, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => sampleWGSLHalton(badIndex, 2)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { index: badIndex },
+				}),
+			)
+			expect(() => sampleWGSLPlastic2(badIndex)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { index: badIndex },
+				}),
+			)
+			expect(() => sampleWGSLSobol2(badIndex)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { index: badIndex },
+				}),
+			)
+		}
+		for (const badBase of [-0, 0, 1, -2, 2.5, 0x1_0000_0000, Number.NaN]) {
+			expect(() => sampleWGSLHalton(1, badBase)).toThrow(
+				expect.objectContaining({
+					name: 'WGSLError',
+					code: 'ARGUMENT',
+					context: { base: badBase },
+				}),
+			)
+		}
 	})
 })
