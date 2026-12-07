@@ -318,10 +318,12 @@ describe('createWGSLFragment', () => {
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT', context: { name: 'sgBoundsNoExt' } }))
 	})
 
-	it('refuses an empty name with ARGUMENT', () => {
-		expect(() => createWGSLFragment({ name: '', source: 'fn base() {}' })).toThrow(
-			expect.objectContaining({ code: 'ARGUMENT' }),
-		)
+	it('refuses an empty name, an invalid identifier, or a reserved WGSL keyword with ARGUMENT', () => {
+		for (const badName of ['', 'bad name', '123abc', 'a-b', 'fn', 'struct', 'var']) {
+			expect(() => createWGSLFragment({ name: badName, source: 'fn base() {}' })).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT', context: { name: badName } }),
+			)
+		}
 	})
 
 	it('keeps a declared workgroup beside its variants and leaves the key out when none is declared', () => {

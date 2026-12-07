@@ -151,12 +151,13 @@ export function createWGSLStruct(name: string, fields: WGSLFieldMap): WGSLStruct
  * The text reaches the compiler unchanged. The fragment always carries a frozen `variants` list and
  * carries `workgroup` only when the input declares it. Each variant must declare at least one active
  * constraint (a non-empty `extensions` or `languages` list, a `subgroup` bound, or `linear: true`)
- * so no unconstrained variant shadows `source`. Thrown with code `ARGUMENT` when `name` is empty,
- * when a source is not a string, when `uses` or `variants` is not an array, when any variant names
- * an extension outside `WGSL_EXTENSIONS`, a language outside `WGSL_LANGUAGES`, an invalid subgroup
- * range outside `[4, 128]` or with `minimum > maximum`, `'subgroup_id'` in `languages` or
- * `subgroup` bounds without `'subgroups'` in `extensions`, a non-boolean `linear`, or no active
- * constraint, and when `workgroup` is declared and is not a positive safe integer.
+ * so no unconstrained variant shadows `source`. Thrown with code `ARGUMENT` when `name` is not
+ * a valid WGSL identifier, when a source is not a string, when `uses` or `variants` is not an
+ * array, when any variant names an extension outside `WGSL_EXTENSIONS`, a language outside
+ * `WGSL_LANGUAGES`, an invalid subgroup range outside `[4, 128]` or with `minimum > maximum`,
+ * `'subgroup_id'` in `languages` or `subgroup` bounds without `'subgroups'` in `extensions`, a
+ * non-boolean `linear`, or no active constraint, and when `workgroup` is declared and is not a
+ * positive safe integer.
  *
  * @param input - The fragment's name, text, used fragments, optional variants, and optional workgroup count
  * @returns The fragment, frozen
@@ -167,9 +168,9 @@ export function createWGSLStruct(name: string, fields: WGSLFieldMap): WGSLStruct
  * ```
  */
 export function createWGSLFragment(input: WGSLFragmentInput): WGSLFragment {
-	if (!isNonEmptyString(input.name)) {
+	if (!isWGSLIdentifier(input.name)) {
 		throw new WGSLError(
-			`A fragment name must be a non-empty string; received ${preview(input.name)}.`,
+			`A fragment name must be a valid WGSL identifier starting with a letter; received ${preview(input.name)}.`,
 			{ code: 'ARGUMENT', context: { name: input.name } },
 		)
 	}
