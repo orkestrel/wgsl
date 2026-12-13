@@ -3,6 +3,7 @@ import type {
 	WGSLBroadcastInput,
 	WGSLCompactInput,
 	WGSLFieldMap,
+	WGSLFourierInput,
 	WGSLFragment,
 	WGSLFragmentInput,
 	WGSLGrid,
@@ -15,6 +16,7 @@ import type {
 	WGSLPairSortInput,
 	WGSLPartitionInput,
 	WGSLPermuteInput,
+	WGSLPolarInput,
 	WGSLProgram,
 	WGSLProgramInput,
 	WGSLRadixRankInput,
@@ -51,10 +53,13 @@ import {
 } from '@orkestrel/contract'
 import {
 	WGSL_ARG_REDUCE_OPERATIONS,
+	WGSL_COMPLEX,
 	WGSL_HISTOGRAM_SIZES,
 	WGSL_MONOID_LAYOUTS,
 	WGSL_MONOIDS,
 	WGSL_ORDER,
+	WGSL_POLAR,
+	WGSL_POLAR_SIZES,
 	WGSL_REDUCE_ELEMENTS,
 	WGSL_REDUCE_IDENTITIES,
 	WGSL_REDUCE_OPERATIONS,
@@ -1963,17 +1968,18 @@ export function createWGSLPairSort(input: WGSLPairSortInput): WGSLFragment {
 }
 
 /**
- * Creates a frozen workgroup or partitioned online monoid reduction fragment for `exp`, `moments`, `compensated`, or `affine`.
+ * Creates a frozen workgroup or partitioned online monoid reduction fragment for `exp`, `moments`, `compensated`, `affine`, or `decay`.
  *
  * @remarks
  * Links `WGSL_MATH` (`OnlineExp` / `mergeOnlineExp`), `WGSL_WELFORD` (`OnlineMoments` /
  * `mergeOnlineMoments`), `WGSL_COMPENSATED` (`CompensatedSum` / `mergeCompensatedSum`), or
- * `WGSL_AFFINE` (`AffineState` / `mergeAffineState`), declares `var<workgroup> {stem}Shared`, and
- * exposes `fn {stem}(invocation: Invocation, dispatch: Dispatch, state: {State}) -> {State}`. Both
- * the base workgroup reduction tree (updated in `0.0.11` from top-down halving to bottom-up
- * contiguous pairing) and the attached `linear: true` `subgroups` `subgroupShuffleXor` butterfly
- * execute bottom-up contiguous binary tree order preserving left-to-right non-commutative
- * composition for `'affine'` with exact `0`-ULP subgroup-vs-base parity across all four monoids
+ * `WGSL_AFFINE` (`AffineState` / `mergeAffineState`, `DecayState` / `mergeDecayState`), declares
+ * `var<workgroup> {stem}Shared`, and exposes
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, state: {State}) -> {State}`. Both the base
+ * workgroup reduction tree (updated in `0.0.11` from top-down halving to bottom-up contiguous
+ * pairing) and the attached `linear: true` `subgroups` `subgroupShuffleXor` butterfly execute
+ * bottom-up contiguous binary tree order preserving left-to-right non-commutative composition for
+ * `'affine'` and `'decay'` with exact `0`-ULP subgroup-vs-base parity across all five monoids
  * (`0` `var<workgroup>` and `0` barriers when `width <= 4`, `0` barriers when `subgroup_size >= width`,
  * and `workgroup / 4` shared slots otherwise). Thrown with code `ARGUMENT` for malformed options, an
  * invalid `name`, or `width > workgroup`.
@@ -2134,14 +2140,14 @@ export function createWGSLMonoidReduce(input: WGSLMonoidReduceInput): WGSLFragme
 }
 
 /**
- * Creates a frozen workgroup online monoid prefix-scan fragment for `exp`, `moments`, `compensated`, or `affine`.
+ * Creates a frozen workgroup online monoid prefix-scan fragment for `exp`, `moments`, `compensated`, `affine`, or `decay`.
  *
  * @remarks
  * Links `WGSL_MATH` (`OnlineExp` / `emptyOnlineExp` / `mergeOnlineExp`), `WGSL_WELFORD`
  * (`OnlineMoments` / `emptyOnlineMoments` / `mergeOnlineMoments`), `WGSL_COMPENSATED`
  * (`CompensatedSum` / `emptyCompensatedSum` / `mergeCompensatedSum`), or `WGSL_AFFINE`
- * (`AffineState` / `emptyAffineState` / `mergeAffineState`), declares
- * `var<workgroup> {stem}Shared`, and exposes
+ * (`AffineState` / `emptyAffineState` / `mergeAffineState`, `DecayState` / `emptyDecayState` /
+ * `mergeDecayState`), declares `var<workgroup> {stem}Shared`, and exposes
  * `fn {stem}(invocation: Invocation, dispatch: Dispatch, state: {State}) -> {State}`. The default
  * scan runs in deterministic Blelloch tree order preserving exact left-to-right monoid composition
  * (`merge(left, right)`). Setting `reordered: true` attaches a `linear: true` direct
@@ -4189,6 +4195,322 @@ export function createWGSLPermute(input: WGSLPermuteInput): WGSLFragment {
 		name: stem,
 		source,
 		variants: [{ extensions: ['subgroups'], linear: true, source: variantSource }],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup or partitioned radix-2 discrete Fourier transform fragment linking `WGSL_COMPLEX`.
+ *
+ * @remarks
+ * Composes `computeTwiddle` and `computeRadixButterfly` from `WGSL_COMPLEX`, declares at most one
+ * `var<workgroup> {stem}Shared`, and exposes `fn {stem}(invocation: Invocation, dispatch: Dispatch,
+ * value: vec2f) -> vec2f`. When `normalized` is `true` (default), both forward and inverse transforms
+ * multiply outputs by `1 / sqrt(width)`; when `normalized` is `false`, forward transforms are
+ * unscaled and inverse transforms multiply by `1 / width`. Attaches a `linear: true` `subgroups`
+ * variant running bit-reversal and butterflies in registers (`0` `var<workgroup>` and `0` barriers
+ * when `width <= 4`; `0` barriers whenever `subgroup_size >= width`) with `0`-ULP bit-for-bit
+ * agreement against the deterministic base. `computeWGSLFourier` is the TypeScript twin. Thrown
+ * with code `ARGUMENT` for malformed options, an invalid `name`, or `width > workgroup`.
+ *
+ * @param input - The Fourier transform's workgroup count, optional partition width, direction, normalization flag, and name
+ * @returns The frozen radix-2 Fourier transform fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLFourier({ workgroup: 64, width: 64 }).name // 'fourier64'
+ * ```
+ */
+export function createWGSLFourier(input: WGSLFourierInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			width: optionalOption(literalOf(WGSL_REDUCE_WIDTHS)),
+			inverse: defaultOption(isBoolean, false),
+			normalized: defaultOption(isBoolean, true),
+		} satisfies OptionFieldsFor<WGSLFourierInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLFourier')
+				return new WGSLError(`The Fourier options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name, workgroup, width }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A Fourier fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+				if (width !== undefined && width > workgroup) {
+					throw new WGSLError(
+						`A Fourier partition width (${width}) must not exceed its workgroup (${workgroup}).`,
+						{ code: 'ARGUMENT', context: { workgroup, width } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup, width, inverse, normalized } = resolved
+	const effectiveWidth = width ?? workgroup
+	const widthLog2 = Math.log2(effectiveWidth)
+	const partitioned = effectiveWidth < workgroup
+	const inverseTag = inverse ? 'Inverse' : ''
+	const normalizedTag = normalized ? '' : 'Raw'
+	const stem =
+		name ??
+		`fourier${inverseTag}${normalizedTag}${workgroup}${partitioned ? `Width${effectiveWidth}` : ''}`
+	const laneExpr = partitioned ? 'lane' : 'local'
+	const scaleLine = normalized
+		? `\treturn acc * (1.0 / sqrt(f32(${effectiveWidth}u)));`
+		: inverse
+			? `\treturn acc * (1.0 / f32(${effectiveWidth}u));`
+			: '\treturn acc;'
+	const butterflyStepLines = [
+		'\t\tlet isUpper = (local & halfStride) != 0u;',
+		'\t\tlet even = select(acc, other, isUpper);',
+		'\t\tlet odd = select(other, acc, isUpper);',
+		`\t\tlet twiddle = computeTwiddle(${laneExpr} & (halfStride - 1u), halfStride << 1u, ${inverse});`,
+		'\t\tlet pair = computeRadixButterfly(even, odd, twiddle);',
+		'\t\tacc = select(pair.even, pair.odd, isUpper);',
+	]
+	const sharedButterflyLines = [
+		`\t\t${stem}Shared[local] = acc;`,
+		'\t\tworkgroupBarrier();',
+		'\t\tlet partner = local ^ halfStride;',
+		`\t\tlet other = ${stem}Shared[partner];`,
+		'\t\tworkgroupBarrier();',
+		...butterflyStepLines,
+	]
+	const revExpr = partitioned
+		? `base + (reverseBits(lane) >> ${32 - widthLog2}u)`
+		: `reverseBits(local) >> ${32 - widthLog2}u`
+	const source = [
+		`var<workgroup> ${stem}Shared: array<vec2f, ${workgroup}>;`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: vec2f) -> vec2f {`,
+		'\tlet local = invocation.local_invocation_index;',
+		...(partitioned
+			? [`\tlet lane = local & ${effectiveWidth - 1}u;`, '\tlet base = local - lane;']
+			: []),
+		`\tlet rev = ${revExpr};`,
+		`\t${stem}Shared[local] = value;`,
+		'\tworkgroupBarrier();',
+		`\tvar acc = ${stem}Shared[rev];`,
+		'\tworkgroupBarrier();',
+		`\tfor (var halfStride = 1u; halfStride < ${effectiveWidth}u; halfStride = halfStride << 1u) {`,
+		...sharedButterflyLines,
+		'\t}',
+		scaleLine,
+		'}',
+	].join('\n')
+	const registerShuffleLines: readonly string[] = [
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		`\tlet revSg = (sgLane & ~${effectiveWidth - 1}u) | (reverseBits(${laneExpr}) >> ${32 - widthLog2}u);`,
+		'\tvar acc = subgroupShuffle(value, revSg);',
+		`\tfor (var halfStride = 1u; halfStride < ${effectiveWidth}u; halfStride = halfStride << 1u) {`,
+		'\t\tlet other = subgroupShuffleXor(acc, halfStride);',
+		...butterflyStepLines.map((line) => line.slice(1)),
+		'\t}',
+		scaleLine,
+	]
+	const variantSource =
+		effectiveWidth <= 4
+			? [
+					`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: vec2f) -> vec2f {`,
+					'\tlet local = invocation.local_invocation_index;',
+					...(partitioned ? [`\tlet lane = local & ${effectiveWidth - 1}u;`] : []),
+					...registerShuffleLines,
+					'}',
+				].join('\n')
+			: [
+					`var<workgroup> ${stem}Shared: array<vec2f, ${workgroup}>;`,
+					'',
+					`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: vec2f) -> vec2f {`,
+					'\tlet local = invocation.local_invocation_index;',
+					'\tlet sgSize = dispatch.subgroup_size;',
+					...(partitioned
+						? [`\tlet lane = local & ${effectiveWidth - 1}u;`, '\tlet base = local - lane;']
+						: []),
+					`\tif (sgSize >= ${effectiveWidth}u) {`,
+					...registerShuffleLines.map((line) => `\t${line}`),
+					'\t}',
+					`\tlet rev = ${revExpr};`,
+					`\t${stem}Shared[local] = value;`,
+					'\tworkgroupBarrier();',
+					`\tvar acc = ${stem}Shared[rev];`,
+					'\tworkgroupBarrier();',
+					'\tfor (var halfStride = 1u; halfStride < sgSize; halfStride = halfStride << 1u) {',
+					'\t\tlet other = subgroupShuffleXor(acc, halfStride);',
+					...butterflyStepLines,
+					'\t}',
+					`\tfor (var halfStride = sgSize; halfStride < ${effectiveWidth}u; halfStride = halfStride << 1u) {`,
+					...sharedButterflyLines,
+					'\t}',
+					scaleLine,
+					'}',
+				].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		uses: [WGSL_COMPLEX],
+		variants: [{ extensions: ['subgroups'], linear: true, source: variantSource }],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup Polar Express matrix orthogonalization fragment linking `WGSL_POLAR`.
+ *
+ * @remarks
+ * Sets `workgroup` to `tile * tile` (`64` for `tile: 8`, `256` for `tile: 16`), maps each lane
+ * column-major using `col = local / tile` and `row = local % tile`, declares one bank-padded
+ * `var<workgroup> {stem}Shared` scratch struct, and exposes
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32`. Propagates quiet
+ * `NaN` across all lanes on any non-finite input, returns zero or subnormal matrices
+ * (`maxAbs < 1.17549435e-38`) unchanged, and otherwise prescales by `maxAbs` and Frobenius norm before running `stages` compile-time uniform
+ * quintic Polar Express iterations (`WGSL_POLAR_COEFFICIENTS`). `computeWGSLPolar` is the TypeScript
+ * twin. Thrown with code `ARGUMENT` for malformed options, an invalid `name`, or `stages` outside
+ * `1..12`.
+ *
+ * @param input - The matrix tile side length (`8` or `16`), optional stage count (`1..12`), and optional name
+ * @returns The frozen workgroup matrix orthogonalization fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLPolar({ tile: 8 }).workgroup // 64
+ * ```
+ */
+export function createWGSLPolar(input: WGSLPolarInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			tile: requiredOption(literalOf(WGSL_POLAR_SIZES)),
+			stages: defaultOption(isSafeInteger, 7),
+		} satisfies OptionFieldsFor<WGSLPolarInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLPolar')
+				return new WGSLError(`The Polar options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name, stages }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A Polar fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+				if (stages < 1 || stages > 12) {
+					throw new WGSLError(
+						`Polar orthogonalization stages must be an integer from 1 to 12; received ${stages}.`,
+						{ code: 'ARGUMENT', context: { stages } },
+					)
+				}
+			},
+		},
+	)
+	const { name, tile, stages } = resolved
+	const workgroup = tile * tile
+	const stride = tile + 1
+	const paddedCount = tile * stride
+	const stem = name ?? (stages === 7 ? `polar${tile}` : `polar${tile}Stages${stages}`)
+	const scratchType = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}Scratch`
+	const source = [
+		`struct ${scratchType} {`,
+		`\tx: array<f32, ${paddedCount}>,`,
+		`\tg: array<f32, ${paddedCount}>,`,
+		`\th: array<f32, ${paddedCount}>,`,
+		'\tscale: f32,',
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32 {`,
+		'\tlet local = invocation.local_invocation_index;',
+		`\tlet col = local / ${tile}u;`,
+		`\tlet row = local % ${tile}u;`,
+		`\tlet slot = col * ${stride}u + row;`,
+		'\tlet absVal = select(abs(value), -1.0, (bitcast<u32>(value) & 0x7f800000u) == 0x7f800000u);',
+		`\t${stem}Shared.h[local] = absVal;`,
+		'\tworkgroupBarrier();',
+		`\tfor (var red = ${workgroup >> 1}u; red > 0u; red = red >> 1u) {`,
+		'\t\tif (local < red) {',
+		`\t\t\tlet left = ${stem}Shared.h[local];`,
+		`\t\t\tlet right = ${stem}Shared.h[local + red];`,
+		'\t\t\tif (left < 0.0 || right < 0.0) {',
+		`\t\t\t\t${stem}Shared.h[local] = -1.0;`,
+		'\t\t\t} else {',
+		`\t\t\t\t${stem}Shared.h[local] = max(left, right);`,
+		'\t\t\t}',
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		'\tif (local == 0u) {',
+		`\t\t${stem}Shared.scale = ${stem}Shared.h[0u];`,
+		'\t}',
+		`\tlet maxAbs = workgroupUniformLoad(&${stem}Shared.scale);`,
+		'\tif (maxAbs < 0.0) {',
+		'\t\treturn bitcast<f32>(0x7fc00000u | (local & 0u));',
+		'\t}',
+		'\tif (maxAbs < 1.17549435e-38) {',
+		'\t\treturn value;',
+		'\t}',
+		'\tvar cur = value * (1.0 / maxAbs);',
+		`\t${stem}Shared.h[local] = cur * cur;`,
+		'\tworkgroupBarrier();',
+		`\tfor (var red = ${workgroup >> 1}u; red > 0u; red = red >> 1u) {`,
+		'\t\tif (local < red) {',
+		`\t\t\t${stem}Shared.h[local] = ${stem}Shared.h[local] + ${stem}Shared.h[local + red];`,
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		'\tif (local == 0u) {',
+		`\t\t${stem}Shared.scale = 1.0 / sqrt(${stem}Shared.h[0u]);`,
+		'\t}',
+		`\tlet invFrob = workgroupUniformLoad(&${stem}Shared.scale);`,
+		'\tcur = cur * invFrob;',
+		`\t${stem}Shared.x[slot] = cur;`,
+		'\tworkgroupBarrier();',
+		`\tfor (var stage = 0u; stage < ${stages}u; stage += 1u) {`,
+		'\t\tvar gramVal = 0.0;',
+		`\t\tfor (var k = 0u; k < ${tile}u; k += 1u) {`,
+		`\t\t\tgramVal = gramVal + ${stem}Shared.x[k * ${stride}u + row] * ${stem}Shared.x[k * ${stride}u + col];`,
+		'\t\t}',
+		`\t\t${stem}Shared.g[slot] = gramVal;`,
+		'\t\tworkgroupBarrier();',
+		'\t\tvar gxVal = 0.0;',
+		`\t\tfor (var k = 0u; k < ${tile}u; k += 1u) {`,
+		`\t\t\tgxVal = gxVal + ${stem}Shared.g[k * ${stride}u + row] * ${stem}Shared.x[col * ${stride}u + k];`,
+		'\t\t}',
+		`\t\t${stem}Shared.h[slot] = gxVal;`,
+		'\t\tworkgroupBarrier();',
+		'\t\tvar g2xVal = 0.0;',
+		`\t\tfor (var k = 0u; k < ${tile}u; k += 1u) {`,
+		`\t\t\tg2xVal = g2xVal + ${stem}Shared.g[k * ${stride}u + row] * ${stem}Shared.h[col * ${stride}u + k];`,
+		'\t\t}',
+		'\t\tlet coeff = computePolarCoefficients(stage);',
+		'\t\tcur = (coeff.x * cur + coeff.y * gxVal) + coeff.z * g2xVal;',
+		'\t\tworkgroupBarrier();',
+		`\t\t${stem}Shared.x[slot] = cur;`,
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		'\treturn cur;',
+		'}',
+	].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		uses: [WGSL_POLAR],
 		workgroup,
 	})
 }

@@ -1163,15 +1163,22 @@ export const WGSL_SORT_ORDERS = Object.freeze(['ascending', 'descending'] as con
  *
  * @remarks
  * `'exp'` uses `OnlineExp` from `WGSL_MATH`, `'moments'` uses `OnlineMoments` from
- * `WGSL_WELFORD`, `'compensated'` uses `CompensatedSum` from `WGSL_COMPENSATED`, and `'affine'`
- * uses `AffineState` from `WGSL_AFFINE`. `WGSLMonoid` derives from this list.
+ * `WGSL_WELFORD`, `'compensated'` uses `CompensatedSum` from `WGSL_COMPENSATED`, `'affine'` uses
+ * `AffineState` from `WGSL_AFFINE`, and `'decay'` uses `DecayState` from `WGSL_AFFINE`.
+ * `WGSLMonoid` derives from this list.
  *
  * @example
  * ```ts
  * WGSL_MONOIDS.includes('exp') // true
  * ```
  */
-export const WGSL_MONOIDS = Object.freeze(['exp', 'moments', 'compensated', 'affine'] as const)
+export const WGSL_MONOIDS = Object.freeze([
+	'exp',
+	'moments',
+	'compensated',
+	'affine',
+	'decay',
+] as const)
 
 /**
  * Lists the workgroup invocation counts supported by collective fragment factories.
@@ -3226,7 +3233,8 @@ export const WGSL_QUATERNION: WGSLFragment = Object.freeze({
  * @remarks
  * Declares `uses: [WGSL_MATH]` (`computeSigmoid`), executes `0` `fma()` calls, and provides
  * `multiplyDual`, `divideDual`, `computeDualSqrt`, `computeDualExp`, `computeDualLog`,
- * `computeDualPow`, `computeDualSin`, `computeDualCos`, and `computeDualSigmoid`. Domain
+ * `computeDualPow`, `computeDualSin`, `computeDualCos`, `computeDualSigmoid`, `computeDualSilu`,
+ * and `computeDualTanh`. Domain
  * boundaries: requires finite inputs inside each elementary function's differentiable domain
  * (`right.x != 0.0` for `divideDual`, `value.x > 0.0` for `computeDualSqrt` and `computeDualLog`,
  * `base.x > 0.0` for `computeDualPow` with every `exponent` other than `0.0` and `1.0`, matching
@@ -3856,15 +3864,20 @@ export const WGSL_ACTIVATION: WGSLFragment = Object.freeze({
 })
 
 /**
- * Holds the fragment that tracks and composes one-dimensional affine transitions `x -> scale * x + shift`.
+ * Holds the fragment that tracks and composes linear (`AffineState`) and contractive semi-log (`DecayState`) 1D affine transitions.
  *
  * @remarks
- * Declares `struct AffineState { scale: f32, shift: f32 }`, `fn emptyAffineState() -> AffineState`
- * returning `(1.0, 0.0)`, and `fn mergeAffineState(left: AffineState, right: AffineState) ->
- * AffineState`, applying `left` first and then `right` as
- * `AffineState(right.scale * left.scale, right.scale * left.shift + right.shift)`. `computeWGSLAffine`
- * is its TypeScript twin. It takes neither `Invocation` nor `Dispatch`, declares no workgroup
- * storage, and reads no binding and no uniform member.
+ * Declares `struct AffineState { scale: f32, shift: f32 }`, `fn emptyAffineState() -> AffineState`,
+ * `fn mergeAffineState(left: AffineState, right: AffineState) -> AffineState`, `struct DecayState {
+ * decay: f32, shift: f32 }`, `fn emptyDecayState() -> DecayState`, and
+ * `fn mergeDecayState(left: DecayState, right: DecayState) -> DecayState`. `mergeAffineState` composes
+ * `left` first and then `right` as `x -> right.scale * (left.scale * x + left.shift) + right.shift`;
+ * `mergeDecayState` composes contractive (`decay <= 0`) semi-log maps `x -> exp(decay) * x + shift`
+ * as `(left.decay + right.decay, exp(right.decay) * left.shift + right.shift)` while guarding
+ * `left.shift == 0.0` and extreme underflow `right.decay < -104.0` against `0 * Inf` `NaN`s.
+ * `computeWGSLAffine` and `computeWGSLDecay` are the TypeScript twins. It takes neither
+ * `Invocation` nor `Dispatch`, declares no workgroup storage, and reads no binding and no uniform
+ * member.
  *
  * @example
  * ```ts
@@ -3879,6 +3892,11 @@ export const WGSL_AFFINE: WGSLFragment = Object.freeze({
 		'\tshift: f32,',
 		'}',
 		'',
+		'struct DecayState {',
+		'\tdecay: f32,',
+		'\tshift: f32,',
+		'}',
+		'',
 		'fn emptyAffineState() -> AffineState {',
 		'\treturn AffineState(1.0, 0.0);',
 		'}',
@@ -3886,6 +3904,134 @@ export const WGSL_AFFINE: WGSLFragment = Object.freeze({
 		'fn mergeAffineState(left: AffineState, right: AffineState) -> AffineState {',
 		'\treturn AffineState(right.scale * left.scale, right.scale * left.shift + right.shift);',
 		'}',
+		'',
+		'fn emptyDecayState() -> DecayState {',
+		'\treturn DecayState(0.0, 0.0);',
+		'}',
+		'',
+		'fn mergeDecayState(left: DecayState, right: DecayState) -> DecayState {',
+		'\tlet decay = left.decay + right.decay;',
+		'\tif (left.shift == 0.0 || (right.decay < -104.0 && (bitcast<u32>(left.shift) & 0x7fffffffu) <= 0x7f800000u)) {',
+		'\t\treturn DecayState(decay, right.shift);',
+		'\t}',
+		'\treturn DecayState(decay, exp(right.decay) * left.shift + right.shift);',
+		'}',
+	].join('\n'),
+	uses: Object.freeze([]),
+	variants: Object.freeze([]),
+})
+
+/**
+ * Lists the Amsel et al. (2025) cushioned (`0.024073274`) + safety (`1.01`) quintic Polar Express polynomial triples `[a, b, c]` for stages `0..5` and the asymptotic quintic Newton-Schulz triple `[1.875, -1.25, 0.375]` for stage `>= 6`.
+ *
+ * @remarks
+ * Evaluates `p(X) = a X + b (X X^T) X + c (X X^T)^2 X` across singular values in `[1e-3, 1.009]`.
+ * Measured IEEE single-precision scalar convergence residual `|x - 1|` over `[1e-3, 1.009]`:
+ * `< 2.5e-7` at 7 stages and `< 1e-7` at 8 stages, and measured Frobenius orthogonality residual
+ * `||Q Q^T - I||_F ~ 4e-7..7e-7` on random `4x4`, `8x8`, and `16x16` matrices at 7 stages.
+ *
+ * @example
+ * ```ts
+ * WGSL_POLAR_COEFFICIENTS.length // 7
+ * ```
+ */
+export const WGSL_POLAR_COEFFICIENTS: ReadonlyArray<readonly [number, number, number]> =
+	Object.freeze([
+		Object.freeze([7.490_273_5, -20.906_569, 15.026_56] as const),
+		Object.freeze([4.119_651, -3.478_331_6, 0.756_263_7] as const),
+		Object.freeze([4.119_650_4, -3.478_330_9, 0.756_263_4] as const),
+		Object.freeze([3.398_542_6, -2.641_006_7, 0.559_470_36] as const),
+		Object.freeze([2.306_524_5, -1.650_993_9, 0.404_885_47] as const),
+		Object.freeze([1.882_003_8, -1.246_157_4, 0.364_550_47] as const),
+		Object.freeze([1.875, -1.25, 0.375] as const),
+	] as const)
+
+/**
+ * Lists the square matrix side lengths supported by `createWGSLPolar`.
+ *
+ * @example
+ * ```ts
+ * WGSL_POLAR_SIZES.includes(16) // true
+ * ```
+ */
+export const WGSL_POLAR_SIZES = Object.freeze([8, 16] as const)
+
+/**
+ * Holds the fragment of quintic Polar Express matrix orthogonalization helpers for `2x2`, `3x3`, and `4x4` column-major matrices.
+ *
+ * @remarks
+ * Declares `uses: []`, executes `0` `fma()` calls, and provides `computePolarCoefficients`,
+ * `orthogonalizeMatrix2`, `orthogonalizeMatrix3`, and `orthogonalizeMatrix4`. Every orthogonalizer
+ * returns quiet `NaN` when any element is non-finite, returns zero or subnormal matrices
+ * (`maxAbs < 1.17549435e-38`) unchanged, and otherwise prescales by the maximum element magnitude before Frobenius normalization and `stages`
+ * quintic Polar Express iterations (`WGSL_POLAR_COEFFICIENTS`). `computeWGSLPolar` is its
+ * TypeScript twin. Takes neither `Invocation` nor `Dispatch` and declares no workgroup storage.
+ *
+ * @example
+ * ```ts
+ * WGSL_POLAR.name // 'polar'
+ * ```
+ */
+export const WGSL_POLAR: WGSLFragment = Object.freeze({
+	name: 'polar',
+	source: [
+		'fn computePolarCoefficients(stage: u32) -> vec3f {',
+		...WGSL_POLAR_COEFFICIENTS.slice(0, 6).flatMap(([a, b, c], index) => [
+			`\tif (stage == ${index}u) {`,
+			`\t\treturn vec3f(${a}, ${b}, ${c});`,
+			'\t}',
+		]),
+		...(WGSL_POLAR_COEFFICIENTS[6]
+			? [
+					`\treturn vec3f(${WGSL_POLAR_COEFFICIENTS[6][0]}, ${WGSL_POLAR_COEFFICIENTS[6][1]}, ${WGSL_POLAR_COEFFICIENTS[6][2]});`,
+				]
+			: []),
+		'}',
+		'',
+		...[2, 3, 4].flatMap((dim) => {
+			const matType = `mat${dim}x${dim}f`
+			const vecType = `vec${dim}f`
+			const elems = Array.from({ length: dim }, (_, c) =>
+				['x', 'y', 'z', 'w'].slice(0, dim).map((comp) => `matrix[${c}u].${comp}`),
+			).flat()
+			const nonFiniteCond = elems
+				.map((el) => `(bitcast<u32>(${el}) & 0x7f800000u) == 0x7f800000u`)
+				.join(' || ')
+			const absMaxExpr = elems
+				.map((el) => `abs(${el})`)
+				.reduce((acc, item) => `max(${acc}, ${item})`)
+			const dotSumExpr = Array.from({ length: dim }, (_, c) => `dot(cur[${c}u], cur[${c}u])`).join(
+				' + ',
+			)
+			const nanVec = `${vecType}(${Array.from({ length: dim }, () => 'nanVal').join(', ')})`
+			const nanMat = `${matType}(${Array.from({ length: dim }, () => nanVec).join(', ')})`
+			return [
+				'',
+				[
+					`fn orthogonalizeMatrix${dim}(matrix: ${matType}, stages: u32) -> ${matType} {`,
+					`\tif (${nonFiniteCond}) {`,
+					'\t\tlet nanVal = bitcast<f32>(0x7fc00000u | (stages & 0u));',
+					`\t\treturn ${nanMat};`,
+					'\t}',
+					`\tlet maxAbs = ${absMaxExpr};`,
+					'\tif (maxAbs < 1.17549435e-38) {',
+					'\t\treturn matrix;',
+					'\t}',
+					'\tvar cur = matrix * (1.0 / maxAbs);',
+					`\tlet frob = sqrt(${dotSumExpr});`,
+					'\tcur = cur * (1.0 / frob);',
+					'\tfor (var stage = 0u; stage < stages; stage += 1u) {',
+					'\t\tlet coeff = computePolarCoefficients(stage);',
+					'\t\tlet gram = cur * transpose(cur);',
+					'\t\tlet gx = gram * cur;',
+					'\t\tlet g2x = gram * gx;',
+					'\t\tcur = (coeff.x * cur + coeff.y * gx) + coeff.z * g2x;',
+					'\t}',
+					'\treturn cur;',
+					'}',
+				].join('\n'),
+			]
+		}),
 	].join('\n'),
 	uses: Object.freeze([]),
 	variants: Object.freeze([]),
@@ -3927,5 +4073,11 @@ export const WGSL_MONOID_LAYOUTS: Readonly<Record<WGSLMonoid, WGSLMonoidLayout>>
 		fragment: WGSL_AFFINE,
 		state: 'AffineState',
 		fields: Object.freeze(['scale', 'shift'] as const),
+	}),
+	decay: Object.freeze({
+		tag: 'Decay',
+		fragment: WGSL_AFFINE,
+		state: 'DecayState',
+		fields: Object.freeze(['decay', 'shift'] as const),
 	}),
 })

@@ -2,19 +2,23 @@ import type * as WGSLCore from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
 	computeWGSLAffine,
+	computeWGSLDecay,
 	computeWGSLErf,
 	computeWGSLErfc,
+	computeWGSLFourier,
 	computeWGSLGelu,
 	computeWGSLGeluTanh,
 	computeWGSLHadamard,
 	computeWGSLInverseErf,
 	computeWGSLLogGamma,
 	computeWGSLPhilox,
+	computeWGSLPolar,
 	computeWGSLSilu,
 	computeWGSLSwiglu,
 	createWGSLArgReduce,
 	createWGSLBroadcast,
 	createWGSLCompact,
+	createWGSLFourier,
 	createWGSLHadamard,
 	createWGSLHistogram,
 	createWGSLMonoidReduce,
@@ -22,6 +26,7 @@ import {
 	createWGSLPairSort,
 	createWGSLPartition,
 	createWGSLPermute,
+	createWGSLPolar,
 	createWGSLProgram,
 	createWGSLRadixRank,
 	createWGSLReduce,
@@ -73,6 +78,7 @@ import {
 	WGSL_MONOIDS,
 	WGSL_MORTON,
 	WGSL_ORDER,
+	WGSL_POLAR,
 	WGSL_QUASI,
 	WGSL_QUATERNION,
 	WGSL_RANDOM,
@@ -7409,6 +7415,340 @@ describe('Dawn execution', () => {
 					const roundtrip = normalized ? (inputs[l] ?? 0) : (inputs[l] ?? 0) * width
 					expect(Math.abs((bf[workgroup + l] ?? 0) - roundtrip)).toBeLessThan(1e-4)
 				}
+			}
+		})
+
+		it('executes createWGSLFourier across widths 2..256 (forward/inverse, unitary/raw) with 0-ULP subgroup parity', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { out: { access: 'read_write', element: 'u32' } } as const
+			for (const [workgroup, width, normalized] of [
+				[64, 2, true],
+				[64, 4, true],
+				[64, 8, false],
+				[64, 16, true],
+				[64, 64, false],
+				[128, 32, true],
+				[128, 128, false],
+				[256, 128, true],
+				[256, 256, true],
+			] as const) {
+				const fwd = createWGSLFourier({ workgroup, width, inverse: false, normalized })
+				const inv = createWGSLFourier({ workgroup, width, inverse: true, normalized })
+				const prog = createWGSLProgram({
+					name: `fourierParity_${workgroup}_${width}_${normalized ? 'unit' : 'raw'}`,
+					entry: {
+						name: 'main',
+						size: [workgroup, 1, 1],
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							'\tlet inp = vec2f(f32(((l * 7u + 3u) & 15u)) * 0.25 - 1.5, f32(((l * 5u + 1u) & 7u)) * 0.125 - 0.5);',
+							`\tlet freq = ${fwd.name}(invocation, dispatch, inp);`,
+							`\tlet back = ${inv.name}(invocation, dispatch, freq);`,
+							'\tout[l * 2u] = bitcast<u32>(freq.x);',
+							'\tout[l * 2u + 1u] = bitcast<u32>(freq.y);',
+							`\tout[${workgroup * 2}u + l * 2u] = bitcast<u32>(back.x);`,
+							`\tout[${workgroup * 2}u + l * 2u + 1u] = bitcast<u32>(back.y);`,
+						].join('\n'),
+					},
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [fwd, inv],
+				})
+				const baseRes = await evaluateDawnProgram(page, {
+					program: prog,
+					options: { extensions: { subgroups: false } },
+					buffers: [{ size: workgroup * 4 * 4, words: [] }],
+					slots: { out: { buffer: 0, offset: 0, size: workgroup * 4 * 4 } },
+					batches: [
+						{
+							steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: workgroup * 4 }],
+						},
+					],
+				})
+				const sgRes = await evaluateDawnProgram(
+					page,
+					{
+						program: prog,
+						options: { extensions: { subgroups: true } },
+						buffers: [{ size: workgroup * 4 * 4, words: [] }],
+						slots: { out: { buffer: 0, offset: 0, size: workgroup * 4 * 4 } },
+						batches: [
+							{
+								steps: [{ values: { count: workgroup }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 0, offset: 0, count: workgroup * 4 }],
+							},
+						],
+					},
+					['subgroups'],
+				)
+				expect(baseRes.failure).toBeUndefined()
+				expect(sgRes.failure).toBeUndefined()
+				const bWords = requireValue(baseRes.batches[0]?.reads[0])
+				const sWords = requireValue(sgRes.batches[0]?.reads[0])
+				expect(sWords).toStrictEqual(bWords)
+				const bf = computeWGSLFloats(bWords)
+				const inputs = Array.from({ length: workgroup }, (_, l) => {
+					const re = Math.fround(Math.fround(Math.fround((l * 7 + 3) & 15) * 0.25) - 1.5)
+					const im = Math.fround(Math.fround(Math.fround((l * 5 + 1) & 7) * 0.125) - 0.5)
+					return [re, im] as const
+				})
+				const expected = Array.from({ length: workgroup / width }, (_, part) =>
+					computeWGSLFourier(inputs.slice(part * width, (part + 1) * width), false, normalized),
+				)
+				const expectedFwd = expected.flat()
+				const expectedInv = expected
+					.map((partSpectrum) => computeWGSLFourier(partSpectrum, true, normalized))
+					.flat()
+				for (let l = 0; l < workgroup; l += 1) {
+					const [expRe, expIm] = requireValue(expectedFwd[l])
+					const [invRe, invIm] = requireValue(expectedInv[l])
+					const [inpRe, inpIm] = requireValue(inputs[l])
+					expect(Math.abs((bf[l * 2] ?? 0) - expRe)).toBeLessThan(1e-4)
+					expect(Math.abs((bf[l * 2 + 1] ?? 0) - expIm)).toBeLessThan(1e-4)
+					expect(Math.abs((bf[workgroup * 2 + l * 2] ?? 0) - invRe)).toBeLessThan(1e-4)
+					expect(Math.abs((bf[workgroup * 2 + l * 2 + 1] ?? 0) - invIm)).toBeLessThan(1e-4)
+					expect(Math.abs((bf[workgroup * 2 + l * 2] ?? 0) - inpRe)).toBeLessThan(1e-4)
+					expect(Math.abs((bf[workgroup * 2 + l * 2 + 1] ?? 0) - inpIm)).toBeLessThan(1e-4)
+				}
+			}
+		})
+
+		it('executes WGSL_POLAR and createWGSLPolar on Dawn matching CPU orthogonalization', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { out: { access: 'read_write', element: 'f32' } } as const
+			const p8 = createWGSLPolar({ tile: 8, stages: 7 })
+			const p16 = createWGSLPolar({ tile: 16, stages: 7 })
+
+			const smallProg = createWGSLProgram({
+				name: 'polarSmallEdge',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet m2 = mat2x2f(vec2f(1.5, 0.2), vec2f(-0.3, 0.8));',
+						'\tlet o2 = orthogonalizeMatrix2(m2, 7u);',
+						'\tlet m3 = mat3x3f(vec3f(1e20, 0.0, 0.0), vec3f(0.0, 2e20, 0.0), vec3f(0.0, 0.0, -3e20));',
+						'\tlet o3 = orthogonalizeMatrix3(m3, 7u);',
+						'\tlet z4 = mat4x4f(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));',
+						'\tlet o4z = orthogonalizeMatrix4(z4, 7u);',
+						'\tlet bad4 = mat4x4f(vec4f(1.0, bitcast<f32>(0x7f800000u | (shape.count & 0u)), 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 0.0, 1.0, 0.0), vec4f(0.0, 0.0, 0.0, 1.0));',
+						'\tlet o4bad = orthogonalizeMatrix4(bad4, 7u);',
+						'\tlet subVal = bitcast<f32>(0x000116c2u | (shape.count & 0u));',
+						'\tlet sub2 = mat2x2f(vec2f(subVal, 0.0), vec2f(0.0, subVal));',
+						'\tlet o2sub = orthogonalizeMatrix2(sub2, 7u);',
+						'\tout[0u] = o2[0u].x; out[1u] = o2[0u].y; out[2u] = o2[1u].x; out[3u] = o2[1u].y;',
+						'\tout[4u] = o3[0u].x; out[5u] = o3[1u].y; out[6u] = o3[2u].z;',
+						'\tout[7u] = o4z[0u].x + o4z[3u].w;',
+						'\tout[8u] = o4bad[0u].x;',
+						'\tout[9u] = o2sub[0u].x; out[10u] = o2sub[0u].y;',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_POLAR],
+			})
+			const smallRes = await evaluateDawnProgram(page, {
+				program: smallProg,
+				buffers: [{ size: 16 * 4, words: [] }],
+				slots: { out: { buffer: 0, offset: 0, size: 16 * 4 } },
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 11 }],
+					},
+				],
+			})
+			expect(smallRes.failure).toBeUndefined()
+			const sf = computeWGSLFloats(requireValue(smallRes.batches[0]?.reads[0]))
+			const cpuO2 = computeWGSLPolar([1.5, 0.2, -0.3, 0.8], 7)
+			for (let i = 0; i < 4; i += 1) {
+				expect(Math.abs((sf[i] ?? 0) - (cpuO2[i] ?? 0))).toBeLessThan(1e-5)
+			}
+			expect(Math.abs((sf[4] ?? 0) - 1)).toBeLessThan(1e-5)
+			expect(Math.abs((sf[5] ?? 0) - 1)).toBeLessThan(1e-5)
+			expect(Math.abs((sf[6] ?? 0) + 1)).toBeLessThan(1e-5)
+			expect(sf[7]).toBe(0)
+			expect(Number.isNaN(sf[8] ?? 0)).toBe(true)
+			expect(Number.isFinite(sf[9] ?? Number.NaN)).toBe(true)
+			expect(Math.abs(sf[9] ?? 1)).toBeLessThan(1e-37)
+			expect(sf[10]).toBe(0)
+
+			for (const [frag, tile] of [
+				[p8, 8],
+				[p16, 16],
+			] as const) {
+				const count = tile * tile
+				const prog = createWGSLProgram({
+					name: `polarTileDawn${tile}`,
+					entry: {
+						name: 'main',
+						size: [count, 1, 1],
+						source: [
+							'\tlet l = invocation.local_invocation_index;',
+							`\tlet col = l / ${tile}u;`,
+							`\tlet row = l % ${tile}u;`,
+							'\tlet base = select(0.0, 2.0, col == row);',
+							`\tlet v = base + f32(((l * 13u + 5u) & 31u)) * 0.03125 - 0.5;`,
+							`\tout[l] = ${frag.name}(invocation, dispatch, v);`,
+						].join('\n'),
+					},
+					slots,
+					uniform: { name: 'shape', struct: shape },
+					uses: [frag],
+				})
+				const res = await evaluateDawnProgram(page, {
+					program: prog,
+					buffers: [{ size: count * 4, words: [] }],
+					slots: { out: { buffer: 0, offset: 0, size: count * 4 } },
+					batches: [
+						{
+							steps: [{ values: { count }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count }],
+						},
+					],
+				})
+				expect(res.failure).toBeUndefined()
+				const gf = computeWGSLFloats(requireValue(res.batches[0]?.reads[0]))
+				const inputs = Array.from({ length: count }, (_, l) => {
+					const col = Math.floor(l / tile)
+					const row = l % tile
+					return Math.fround((col === row ? 2 : 0) + (((l * 13 + 5) & 31) * 0.03125 - 0.5))
+				})
+				const cpu = computeWGSLPolar(inputs, 7)
+				for (let l = 0; l < count; l += 1) {
+					expect(Math.abs((gf[l] ?? 0) - (cpu[l] ?? 0))).toBeLessThan(1e-5)
+				}
+				let resid2 = 0
+				for (let r = 0; r < tile; r += 1) {
+					for (let c = 0; c < tile; c += 1) {
+						let dot = 0
+						for (let k = 0; k < tile; k += 1) {
+							dot += (gf[k * tile + r] ?? 0) * (gf[k * tile + c] ?? 0)
+						}
+						const d = dot - (r === c ? 1 : 0)
+						resid2 += d * d
+					}
+				}
+				expect(Math.sqrt(resid2)).toBeLessThan(2e-5)
+			}
+		})
+
+		it('executes contractive decay monoid reduce and scan (1D + 2D subgroups) on Dawn matching computeWGSLDecay', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(
+				!adapter.subgroups.supported || !adapter.languages.includes('subgroup_id'),
+				'adapter lacks subgroups or subgroup_id',
+			)
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const slots = { out: { access: 'read_write', element: 'u32' } } as const
+			const red8 = createWGSLMonoidReduce({ workgroup: 64, width: 8, monoid: 'decay' })
+			const scanDet = createWGSLMonoidScan({
+				workgroup: 64,
+				monoid: 'decay',
+				exclusive: false,
+				reverse: false,
+				reordered: false,
+			})
+			const scanSg = createWGSLMonoidScan({
+				workgroup: 64,
+				monoid: 'decay',
+				exclusive: true,
+				reverse: true,
+				reordered: true,
+			})
+			const prog = createWGSLProgram({
+				name: 'decayMonoidDawn',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet dec = select(-f32(l & 7u) * 0.15 - 0.05, -140.0, l == 19u);',
+						'\tlet sh = f32(((l * 5u + 2u) % 11u)) - 5.0;',
+						'\tlet st = DecayState(dec, sh);',
+						`\tlet r0 = ${red8.name}(invocation, dispatch, st);`,
+						`\tlet s0 = ${scanDet.name}(invocation, dispatch, st);`,
+						`\tlet s1 = ${scanSg.name}(invocation, dispatch, st);`,
+						'\tout[l] = bitcast<u32>(r0.decay);',
+						'\tout[64u + l] = bitcast<u32>(r0.shift);',
+						'\tout[128u + l] = bitcast<u32>(s0.shift);',
+						'\tout[192u + l] = bitcast<u32>(s1.shift);',
+					].join('\n'),
+				},
+				slots,
+				uniform: { name: 'shape', struct: shape },
+				uses: [red8, scanDet, scanSg],
+			})
+			const baseRes = await evaluateDawnProgram(page, {
+				program: prog,
+				options: { extensions: { subgroups: false } },
+				buffers: [{ size: 256 * 4, words: [] }],
+				slots: { out: { buffer: 0, offset: 0, size: 256 * 4 } },
+				batches: [
+					{
+						steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 256 }],
+					},
+				],
+			})
+			const sgRes = await evaluateDawnProgram(
+				page,
+				{
+					program: prog,
+					options: { extensions: { subgroups: true }, languages: ['subgroup_id'] },
+					buffers: [{ size: 256 * 4, words: [] }],
+					slots: { out: { buffer: 0, offset: 0, size: 256 * 4 } },
+					batches: [
+						{
+							steps: [{ values: { count: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 0, offset: 0, count: 256 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(baseRes.failure).toBeUndefined()
+			expect(sgRes.failure).toBeUndefined()
+			const bWords = requireValue(baseRes.batches[0]?.reads[0])
+			const sWords = requireValue(sgRes.batches[0]?.reads[0])
+			expect(sWords.slice(0, 128)).toStrictEqual(bWords.slice(0, 128))
+			const bf = computeWGSLFloats(bWords)
+			const sf = computeWGSLFloats(sWords)
+			for (let part = 0; part < 8; part += 1) {
+				let partAcc = { decay: 0, shift: 0 }
+				for (let lane = part * 8; lane < (part + 1) * 8; lane += 1) {
+					const d = lane === 19 ? -140 : Math.fround(-Math.fround((lane & 7) * 0.15) - 0.05)
+					const s = Math.fround(((lane * 5 + 2) % 11) - 5)
+					partAcc = computeWGSLDecay(partAcc, { decay: d, shift: s })
+				}
+				for (let lane = part * 8; lane < (part + 1) * 8; lane += 1) {
+					expect(Math.abs((bf[lane] ?? 0) - partAcc.decay)).toBeLessThan(1e-4)
+					expect(Math.abs((sf[lane] ?? 0) - partAcc.decay)).toBeLessThan(1e-4)
+					expect(Math.abs((bf[64 + lane] ?? 0) - partAcc.shift)).toBeLessThan(1e-4)
+					expect(Math.abs((sf[64 + lane] ?? 0) - partAcc.shift)).toBeLessThan(1e-4)
+				}
+			}
+			let fwd = { decay: 0, shift: 0 }
+			let rev = { decay: 0, shift: 0 }
+			for (let step = 0; step < 64; step += 1) {
+				const d = step === 19 ? -140 : Math.fround(-Math.fround((step & 7) * 0.15) - 0.05)
+				const s = Math.fround(((step * 5 + 2) % 11) - 5)
+				fwd = computeWGSLDecay(fwd, { decay: d, shift: s })
+				expect(Math.abs((bf[128 + step] ?? 0) - fwd.shift)).toBeLessThan(1e-4)
+				const rl = 63 - step
+				const rd = rl === 19 ? -140 : Math.fround(-Math.fround((rl & 7) * 0.15) - 0.05)
+				const rs = Math.fround(((rl * 5 + 2) % 11) - 5)
+				expect(Math.abs((bf[192 + rl] ?? 0) - rev.shift)).toBeLessThan(1e-4)
+				expect(Math.abs((sf[192 + rl] ?? 0) - rev.shift)).toBeLessThan(1e-4)
+				rev = computeWGSLDecay(rev, { decay: rd, shift: rs })
 			}
 		})
 	})

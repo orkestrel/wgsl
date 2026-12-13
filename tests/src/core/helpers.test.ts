@@ -3,8 +3,10 @@ import {
 	collectWGSLFragments,
 	collectWGSLSections,
 	computeWGSLAffine,
+	computeWGSLDecay,
 	computeWGSLErf,
 	computeWGSLErfc,
+	computeWGSLFourier,
 	computeWGSLGelu,
 	computeWGSLGeluTanh,
 	computeWGSLGrid,
@@ -13,6 +15,7 @@ import {
 	computeWGSLLogGamma,
 	computeWGSLOffset,
 	computeWGSLPhilox,
+	computeWGSLPolar,
 	computeWGSLSilu,
 	computeWGSLSwiglu,
 	createWGSLFragment,
@@ -62,6 +65,7 @@ import {
 	WGSL_ORDER,
 	WGSL_PEAK,
 	WGSL_PLACE,
+	WGSL_POLAR_COEFFICIENTS,
 	WGSL_QUASI,
 	WGSL_QUATERNION,
 	WGSL_RANDOM,
@@ -2008,5 +2012,235 @@ describe('sampleWGSLHalton, sampleWGSLPlastic2, and sampleWGSLSobol2', () => {
 		expect(() =>
 			Reflect.apply(renderWGSLMonoidShuffle, undefined, ['affine', 'subgroupShuffle', 's', '']),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+
+	it('evaluates Wave W2a CPU twins for contractive decay, Fourier DFT, and Polar Express orthogonalization', () => {
+		// Contractive decay composition & associativity
+		const d1 = { decay: -0.25, shift: 1.5 }
+		const d2 = { decay: -0.75, shift: -0.5 }
+		const d3 = { decay: -0.5, shift: 0.25 }
+		const d12 = computeWGSLDecay(d1, d2)
+		expect(Object.isFrozen(d12)).toBe(true)
+		expect(d12.decay).toBeCloseTo(-1, 6)
+		expect(d12.shift).toBeCloseTo(Math.exp(-0.75) * 1.5 - 0.5, 5)
+		const assocL = computeWGSLDecay(computeWGSLDecay(d1, d2), d3)
+		const assocR = computeWGSLDecay(d1, computeWGSLDecay(d2, d3))
+		expect(Math.abs(assocL.decay - assocR.decay)).toBeLessThan(1e-6)
+		expect(Math.abs(assocL.shift - assocR.shift)).toBeLessThan(1e-6)
+		expect(computeWGSLDecay({ decay: 0, shift: 2 }, { decay: 0, shift: 3 })).toStrictEqual({
+			decay: 0,
+			shift: 5,
+		})
+		expect(computeWGSLDecay({ decay: -200, shift: 1e30 }, { decay: -200, shift: 2 })).toStrictEqual(
+			{
+				decay: -400,
+				shift: 2,
+			},
+		)
+		expect(
+			computeWGSLDecay({ decay: -1000, shift: 1e30 }, { decay: -1000, shift: 4 }),
+		).toStrictEqual({
+			decay: -2000,
+			shift: 4,
+		})
+		expect(
+			computeWGSLDecay(
+				{ decay: Number.NEGATIVE_INFINITY, shift: Number.POSITIVE_INFINITY },
+				{ decay: -150, shift: 3 },
+			),
+		).toStrictEqual({ decay: Number.NEGATIVE_INFINITY, shift: 3 })
+		expect(
+			Number.isNaN(
+				computeWGSLDecay({ decay: -1, shift: Number.NaN }, { decay: -150, shift: 3 }).shift,
+			),
+		).toBe(true)
+		expect(() => computeWGSLDecay({ decay: 0.1, shift: 0 }, { decay: -1, shift: 0 })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => computeWGSLDecay({ decay: -1, shift: 0 }, { decay: 0.01, shift: 0 })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() =>
+			computeWGSLDecay({ decay: Number.NaN, shift: 1 }, { decay: -1, shift: 0 }),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			computeWGSLDecay({ decay: -1, shift: 0 }, { decay: Number.NaN, shift: 0 }),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			computeWGSLDecay({ decay: Number.POSITIVE_INFINITY, shift: 1 }, { decay: -1, shift: 0 }),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		// Fourier direction-sensitive impulse check + naive O(N^2) DFT reference + unitary roundtrip & Parseval
+		const impulse = [
+			[0, 0],
+			[1, 0],
+			[0, 0],
+			[0, 0],
+		] as const
+		const impulseFwd = computeWGSLFourier(impulse, false, false)
+		const impulseFwdExpected = [
+			[1, 0],
+			[0, -1],
+			[-1, 0],
+			[0, 1],
+		] as const
+		const impulseInv = computeWGSLFourier(impulse, true, false)
+		const impulseInvExpected = [
+			[0.25, 0],
+			[0, 0.25],
+			[-0.25, 0],
+			[0, -0.25],
+		] as const
+		for (let i = 0; i < 4; i += 1) {
+			const [fr, fi] = requireValue(impulseFwd[i])
+			const [efr, efi] = requireValue(impulseFwdExpected[i])
+			expect(Math.abs(fr - efr)).toBeLessThan(1e-6)
+			expect(Math.abs(fi - efi)).toBeLessThan(1e-6)
+			const [ir, ii] = requireValue(impulseInv[i])
+			const [eir, eii] = requireValue(impulseInvExpected[i])
+			expect(Math.abs(ir - eir)).toBeLessThan(1e-6)
+			expect(Math.abs(ii - eii)).toBeLessThan(1e-6)
+		}
+		for (const n of [2, 4, 8, 16, 64] as const) {
+			const signal = Array.from(
+				{ length: n },
+				(_, k) =>
+					[Math.fround(Math.sin(k * 0.7) + 0.25), Math.fround(Math.cos(k * 1.1) - 0.5)] as const,
+			)
+			for (const inverse of [false, true] as const) {
+				for (const normalized of [true, false] as const) {
+					const actual = computeWGSLFourier(signal, inverse, normalized)
+					const scale = normalized ? 1 / Math.sqrt(n) : inverse ? 1 / n : 1
+					const sign = inverse ? 1 : -1
+					for (let k = 0; k < n; k += 1) {
+						let sumRe = 0
+						let sumIm = 0
+						for (let j = 0; j < n; j += 1) {
+							const angle = sign * ((2 * Math.PI * k * j) / n)
+							const cosA = Math.cos(angle)
+							const sinA = Math.sin(angle)
+							const [xRe, xIm] = requireValue(signal[j])
+							sumRe += xRe * cosA - xIm * sinA
+							sumIm += xRe * sinA + xIm * cosA
+						}
+						const [actRe, actIm] = requireValue(actual[k])
+						expect(Math.abs(actRe - sumRe * scale)).toBeLessThan(1e-4)
+						expect(Math.abs(actIm - sumIm * scale)).toBeLessThan(1e-4)
+					}
+				}
+			}
+			const spectrum = computeWGSLFourier(signal, false, true)
+			expect(Object.isFrozen(spectrum)).toBe(true)
+			expect(Object.isFrozen(spectrum[0])).toBe(true)
+			const inEnergy = signal.reduce((acc, [re, im]) => acc + re * re + im * im, 0)
+			const outEnergy = spectrum.reduce((acc, [re, im]) => acc + re * re + im * im, 0)
+			expect(Math.abs(outEnergy - inEnergy)).toBeLessThan(1e-4)
+			const recovered = computeWGSLFourier(spectrum, true, true)
+			for (let i = 0; i < n; i += 1) {
+				expect(Math.abs((recovered[i]?.[0] ?? 0) - (signal[i]?.[0] ?? 0))).toBeLessThan(1e-5)
+				expect(Math.abs((recovered[i]?.[1] ?? 0) - (signal[i]?.[1] ?? 0))).toBeLessThan(1e-5)
+			}
+			const rawSpec = computeWGSLFourier(signal, false, false)
+			const rawRec = computeWGSLFourier(rawSpec, true, false)
+			for (let i = 0; i < n; i += 1) {
+				expect(Math.abs((rawRec[i]?.[0] ?? 0) - (signal[i]?.[0] ?? 0))).toBeLessThan(1e-5)
+				expect(Math.abs((rawRec[i]?.[1] ?? 0) - (signal[i]?.[1] ?? 0))).toBeLessThan(1e-5)
+			}
+		}
+		expect(() => Reflect.apply(computeWGSLFourier, undefined, [[], false, true])).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() =>
+			Reflect.apply(computeWGSLFourier, undefined, [
+				[
+					[1, 0],
+					[0, 1],
+					[0, 0],
+				],
+				false,
+				true,
+			]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(computeWGSLFourier, undefined, [
+				[
+					[1, 'x'],
+					[0, 1],
+				],
+				false,
+				true,
+			]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(computeWGSLFourier, undefined, [
+				[
+					[1, 0],
+					[0, 1],
+				],
+				'no',
+				true,
+			]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		// Polar Express scalar residual check <= 3 ULP at 7 stages and 0 ULP at 8 stages
+		for (const [stages, maxUlpBound] of [
+			[7, 2.5e-7],
+			[8, 1e-7],
+		] as const) {
+			let maxErr = 0
+			for (let i = 0; i <= 5000; i += 1) {
+				let x = Math.fround(1e-3 * (1.009 / 1e-3) ** (i / 5000))
+				for (let st = 0; st < stages; st += 1) {
+					const [a, b, c] = requireValue(WGSL_POLAR_COEFFICIENTS[Math.min(st, 6)])
+					const g = Math.fround(x * x)
+					const gx = Math.fround(g * x)
+					const g2x = Math.fround(g * gx)
+					x = Math.fround(
+						Math.fround(Math.fround(a * x) + Math.fround(b * gx)) + Math.fround(c * g2x),
+					)
+				}
+				maxErr = Math.max(maxErr, Math.abs(x - 1))
+			}
+			expect(maxErr).toBeLessThan(maxUlpBound)
+		}
+
+		// Polar Express matrix orthogonalization across 2x2, 3x3, 4x4, 8x8, 16x16 + extreme scales + edges
+		for (const side of [2, 3, 4, 8, 16] as const) {
+			const mat = Array.from({ length: side * side }, (_, idx) => {
+				const row = idx % side
+				const col = Math.floor(idx / side)
+				return Math.fround((row === col ? 2.5 : 0) + Math.sin(idx * 1.37) * 0.4)
+			})
+			const orth = computeWGSLPolar(mat, 7)
+			expect(Object.isFrozen(orth)).toBe(true)
+			let resid2 = 0
+			for (let r = 0; r < side; r += 1) {
+				for (let c = 0; c < side; c += 1) {
+					let dot = 0
+					for (let k = 0; k < side; k += 1) {
+						dot += (orth[k * side + r] ?? 0) * (orth[k * side + c] ?? 0)
+					}
+					const d = dot - (r === c ? 1 : 0)
+					resid2 += d * d
+				}
+			}
+			expect(Math.sqrt(resid2)).toBeLessThan(1e-5)
+		}
+		expect(computeWGSLPolar([0, 0, 0, 0], 7)).toStrictEqual([0, 0, 0, 0])
+		expect(computeWGSLPolar([1, Number.NaN, 0, 1], 7).every(Number.isNaN)).toBe(true)
+		expect(computeWGSLPolar([1e20, 0, 0, -1e20], 7)).toStrictEqual([1, 0, 0, -1])
+		expect(computeWGSLPolar([1e-20, 0, 0, -1e-20], 7)).toStrictEqual([1, 0, 0, -1])
+		expect(computeWGSLPolar([1e-40, 0, 0, 1e-40], 7)).toStrictEqual([
+			Math.fround(1e-40),
+			0,
+			0,
+			Math.fround(1e-40),
+		])
+		expect(() => Reflect.apply(computeWGSLPolar, undefined, [[1, 2, 3, 4, 5], 7])).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => computeWGSLPolar([1, 0, 0, 1], 0)).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
 	})
 })

@@ -41,6 +41,9 @@ describe('src core entry', () => {
 			'WGSL_OVERRIDE_SCALARS',
 			'WGSL_PEAK',
 			'WGSL_PLACE',
+			'WGSL_POLAR',
+			'WGSL_POLAR_COEFFICIENTS',
+			'WGSL_POLAR_SIZES',
 			'WGSL_QUASI',
 			'WGSL_QUATERNION',
 			'WGSL_RANDOM',
@@ -69,8 +72,10 @@ describe('src core entry', () => {
 			'collectWGSLFragments',
 			'collectWGSLSections',
 			'computeWGSLAffine',
+			'computeWGSLDecay',
 			'computeWGSLErf',
 			'computeWGSLErfc',
+			'computeWGSLFourier',
 			'computeWGSLGelu',
 			'computeWGSLGeluTanh',
 			'computeWGSLGrid',
@@ -79,11 +84,13 @@ describe('src core entry', () => {
 			'computeWGSLLogGamma',
 			'computeWGSLOffset',
 			'computeWGSLPhilox',
+			'computeWGSLPolar',
 			'computeWGSLSilu',
 			'computeWGSLSwiglu',
 			'createWGSLArgReduce',
 			'createWGSLBroadcast',
 			'createWGSLCompact',
+			'createWGSLFourier',
 			'createWGSLFragment',
 			'createWGSLHadamard',
 			'createWGSLHistogram',
@@ -92,6 +99,7 @@ describe('src core entry', () => {
 			'createWGSLPairSort',
 			'createWGSLPartition',
 			'createWGSLPermute',
+			'createWGSLPolar',
 			'createWGSLProgram',
 			'createWGSLRadixRank',
 			'createWGSLReduce',
@@ -189,7 +197,7 @@ describe('src core entry', () => {
 		expect(entry.WGSL_REDUCE_WIDTHS).toStrictEqual([2, 4, 8, 16, 32, 64, 128, 256])
 		expect(entry.WGSL_HISTOGRAM_SIZES).toStrictEqual([16, 32, 64, 128, 256])
 		expect(entry.WGSL_SORT_ORDERS).toStrictEqual(['ascending', 'descending'])
-		expect(entry.WGSL_MONOIDS).toStrictEqual(['exp', 'moments', 'compensated', 'affine'])
+		expect(entry.WGSL_MONOIDS).toStrictEqual(['exp', 'moments', 'compensated', 'affine', 'decay'])
 		expect(entry.WGSL_LANGUAGES).toStrictEqual(['packed_4x8_integer_dot_product', 'subgroup_id'])
 		expect(entry.WGSL_OVERRIDE_SCALARS).toStrictEqual(['bool', 'u32', 'i32', 'f32'])
 		expect(Object.isFrozen(entry.WGSL_REDUCE_OPERATIONS)).toBe(true)
@@ -667,6 +675,7 @@ describe('src core entry', () => {
 			entry.WGSL_QUASI,
 			entry.WGSL_ACTIVATION,
 			entry.WGSL_AFFINE,
+			entry.WGSL_POLAR,
 		]
 		expect(tier2.map((fragment) => fragment.name)).toStrictEqual([
 			'double',
@@ -680,6 +689,7 @@ describe('src core entry', () => {
 			'quasi',
 			'activation',
 			'affine',
+			'polar',
 		])
 		expect(
 			tier2.every(
@@ -702,6 +712,7 @@ describe('src core entry', () => {
 		expect(entry.WGSL_QUASI.uses).toStrictEqual([])
 		expect(entry.WGSL_ACTIVATION.uses).toStrictEqual([entry.WGSL_MATH, entry.WGSL_SPECIAL])
 		expect(entry.WGSL_AFFINE.uses).toStrictEqual([])
+		expect(entry.WGSL_POLAR.uses).toStrictEqual([])
 
 		const signatures = [
 			[entry.WGSL_DOUBLE, 'fn normalizeDouble(pair: FloatPair) -> FloatPair {'],
@@ -772,6 +783,16 @@ describe('src core entry', () => {
 				entry.WGSL_AFFINE,
 				'fn mergeAffineState(left: AffineState, right: AffineState) -> AffineState {',
 			],
+			[entry.WGSL_AFFINE, 'struct DecayState {'],
+			[entry.WGSL_AFFINE, 'fn emptyDecayState() -> DecayState {'],
+			[
+				entry.WGSL_AFFINE,
+				'fn mergeDecayState(left: DecayState, right: DecayState) -> DecayState {',
+			],
+			[entry.WGSL_POLAR, 'fn computePolarCoefficients(stage: u32) -> vec3f {'],
+			[entry.WGSL_POLAR, 'fn orthogonalizeMatrix2(matrix: mat2x2f, stages: u32) -> mat2x2f {'],
+			[entry.WGSL_POLAR, 'fn orthogonalizeMatrix3(matrix: mat3x3f, stages: u32) -> mat3x3f {'],
+			[entry.WGSL_POLAR, 'fn orthogonalizeMatrix4(matrix: mat4x4f, stages: u32) -> mat4x4f {'],
 			[entry.WGSL_MATRIX, 'fn invertMatrix2(matrix: mat2x2f) -> mat2x2f {'],
 			[entry.WGSL_MATRIX, 'fn invertMatrix3(matrix: mat3x3f) -> mat3x3f {'],
 			[entry.WGSL_MATRIX, 'fn invertMatrix4(matrix: mat4x4f) -> mat4x4f {'],
@@ -852,5 +873,8 @@ describe('src core entry', () => {
 			expect(Object.isFrozen(layout.fields)).toBe(true)
 			expect(layout.fields.length).toBeGreaterThanOrEqual(2)
 		}
+		expect(Object.isFrozen(entry.WGSL_POLAR_COEFFICIENTS)).toBe(true)
+		expect(entry.WGSL_POLAR_COEFFICIENTS.every((row) => Object.isFrozen(row))).toBe(true)
+		expect(Object.isFrozen(entry.WGSL_POLAR_SIZES)).toBe(true)
 	})
 })

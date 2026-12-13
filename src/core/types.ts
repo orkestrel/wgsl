@@ -7,6 +7,7 @@ import type {
 	WGSL_LANGUAGES,
 	WGSL_MONOIDS,
 	WGSL_OVERRIDE_SCALARS,
+	WGSL_POLAR_SIZES,
 	WGSL_REDUCE_ELEMENTS,
 	WGSL_REDUCE_OPERATIONS,
 	WGSL_REDUCE_WIDTHS,
@@ -1448,7 +1449,7 @@ export interface WGSLMonoidReduceInput {
 	readonly workgroup: WGSLWorkgroup
 	/** Holds the partition width reduced independently inside each workgroup. Default: `workgroup`. */
 	readonly width?: WGSLReduceWidth
-	/** Names the online monoid state reduced (`'exp'`, `'moments'`, `'compensated'`, or `'affine'`). */
+	/** Names the online monoid state reduced (`'exp'`, `'moments'`, `'compensated'`, `'affine'`, or `'decay'`). */
 	readonly monoid: WGSLMonoid
 }
 
@@ -1690,7 +1691,7 @@ export interface WGSLAffinePair {
  * Carries the input `createWGSLMonoidScan` builds a workgroup online monoid scan fragment from.
  *
  * @remarks
- * Supports all members of `WGSL_MONOIDS` (`'exp'`, `'moments'`, `'compensated'`, and `'affine'`).
+ * Supports all members of `WGSL_MONOIDS` (`'exp'`, `'moments'`, `'compensated'`, `'affine'`, and `'decay'`).
  * The default scan runs in deterministic Blelloch tree order; setting `reordered: true` attaches
  * `subgroups` variants using 3-phase `subgroupShuffleUp` composition with different
  * floating-point parenthesization.
@@ -1705,7 +1706,7 @@ export interface WGSLMonoidScanInput {
 	readonly name?: string
 	/** Holds the workgroup invocation count the scan needs. */
 	readonly workgroup: WGSLWorkgroup
-	/** Names the online monoid state scanned (`'exp'`, `'moments'`, `'compensated'`, or `'affine'`). */
+	/** Names the online monoid state scanned (`'exp'`, `'moments'`, `'compensated'`, `'affine'`, or `'decay'`). */
 	readonly monoid: WGSLMonoid
 	/** Emits each lane's exclusive prefix when `true` and its inclusive prefix when `false`. Default: `false`. */
 	readonly exclusive?: boolean
@@ -1738,4 +1739,84 @@ export interface WGSLHadamardInput {
 	readonly width?: WGSLReduceWidth
 	/** Divides output elements by `sqrt(width)` for an orthonormal transform when `true`; leaves unscaled sums/differences when `false`. Default: `true`. */
 	readonly normalized?: boolean
+}
+
+/**
+ * Holds a contractive semi-log affine transition `(decay, shift)` representing `x -> exp(decay) * x + shift`.
+ *
+ * @remarks
+ * Mirrors `struct DecayState { decay: f32, shift: f32 }` in `WGSL_AFFINE` for `computeWGSLDecay`
+ * and `'decay'` monoid fragments. `decay` must satisfy `decay <= 0` (`-Infinity` is accepted as
+ * a full reset, while `NaN` and positive values are refused), and `shift` holds the additive bias.
+ *
+ * @example
+ * ```ts
+ * const pair: WGSLDecayPair = { decay: -0.5, shift: 1 }
+ * ```
+ */
+export interface WGSLDecayPair {
+	/** Holds the contractive exponential log-gain (`decay <= 0`). */
+	readonly decay: number
+	/** Holds the additive bias after scaling. */
+	readonly shift: number
+}
+
+/**
+ * Carries the input `createWGSLFourier` builds a workgroup or partitioned radix-2 discrete Fourier transform fragment from.
+ *
+ * @remarks
+ * `width` defaults to `workgroup` and must not exceed `workgroup`; when `width < workgroup`, each
+ * contiguous `width`-lane partition transforms independently. `normalized` defaults to `true`
+ * (unitary `1 / sqrt(width)` scaling on both forward and inverse transforms); setting
+ * `normalized: false` leaves the forward transform unscaled and scales the inverse by `1 / width`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLFourierInput = { workgroup: 64, width: 64 }
+ * ```
+ */
+export interface WGSLFourierInput {
+	/** Names the fragment. Default: a name built from `inverse`, `normalized`, `workgroup`, and `width`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the transform needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Holds the partition width transformed independently inside each workgroup. Default: `workgroup`. */
+	readonly width?: WGSLReduceWidth
+	/** Computes the inverse DFT when `true` and the forward DFT when `false`. Default: `false`. */
+	readonly inverse?: boolean
+	/** Applies unitary `1 / sqrt(width)` scaling when `true`; leaves forward unscaled and scales inverse by `1 / width` when `false`. Default: `true`. */
+	readonly normalized?: boolean
+}
+
+/**
+ * Holds a square matrix side length supported by `createWGSLPolar`.
+ *
+ * @example
+ * ```ts
+ * const tile: WGSLPolarSize = 8
+ * ```
+ */
+export type WGSLPolarSize = (typeof WGSL_POLAR_SIZES)[number]
+
+/**
+ * Carries the input `createWGSLPolar` builds a workgroup Polar Express matrix orthogonalization fragment from.
+ *
+ * @remarks
+ * `tile` sets the square matrix side length (`8` for a 64-lane workgroup, `16` for a 256-lane
+ * workgroup) with column-major lane mapping `column = local / tile` and `row = local % tile`.
+ * `stages` sets the compile-time iteration count (`1..12`, default `7`) using
+ * `WGSL_POLAR_COEFFICIENTS`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLPolarInput = { tile: 8, stages: 7 }
+ * ```
+ */
+export interface WGSLPolarInput {
+	/** Names the fragment. Default: `polar{tile}` when `stages` is `7`, or `polar{tile}Stages{stages}` otherwise. */
+	readonly name?: string
+	/** Holds the square matrix side length (`8` or `16`). */
+	readonly tile: WGSLPolarSize
+	/** Sets the quintic orthogonalization stage count (`1..12`). Default: `7`. */
+	readonly stages?: number
 }

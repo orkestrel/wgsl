@@ -1,5 +1,6 @@
 import type {
 	WGSLAffinePair,
+	WGSLDecayPair,
 	WGSLFloatPair,
 	WGSLFragment,
 	WGSLGrid,
@@ -21,7 +22,12 @@ import {
 	isString,
 	preview,
 } from '@orkestrel/contract'
-import { WGSL_EXTENSIONS, WGSL_LANGUAGES, WGSL_MONOID_LAYOUTS } from './constants.js'
+import {
+	WGSL_EXTENSIONS,
+	WGSL_LANGUAGES,
+	WGSL_MONOID_LAYOUTS,
+	WGSL_POLAR_COEFFICIENTS,
+} from './constants.js'
 import { WGSLError } from './errors.js'
 import { isWGSLFloatPair } from './validators.js'
 
@@ -2067,4 +2073,251 @@ export function renderWGSLMonoidShuffle(
 	}
 	const layout = WGSL_MONOID_LAYOUTS[monoid]
 	return `${layout.state}(${layout.fields.map((field) => `${shuffle}(${target}.${field}, ${operand})`).join(', ')})`
+}
+
+/**
+ * Composes two contractive 1D semi-log affine transitions `left` then `right` in IEEE single precision, pairing with `mergeDecayState` in `WGSL_AFFINE`.
+ *
+ * @remarks
+ * Composes `x -> exp(decay) * x + shift` with `left` applied first and `right` applied second,
+ * returning `{ decay: Math.fround(left.decay + right.decay), shift: Math.fround(Math.exp(right.decay) * left.shift + right.shift) }`.
+ * Guards `left.shift === 0` and extreme underflow `right.decay < -104` (for non-`NaN` `left.shift`)
+ * to prevent `0 * Infinity` `NaN`s. Accepts `-Infinity` decay as a full reset, and refuses positive
+ * `decay`, `+Infinity`, `NaN` decay, or malformed records with code `ARGUMENT`.
+ *
+ * @param left - The first contractive semi-log transition applied
+ * @param right - The second contractive semi-log transition applied after `left`
+ * @returns The composed decay pair, frozen
+ *
+ * @example
+ * ```ts
+ * computeWGSLDecay({ decay: 0, shift: 2 }, { decay: 0, shift: 3 }) // { decay: 0, shift: 5 }
+ * ```
+ */
+export function computeWGSLDecay(left: WGSLDecayPair, right: WGSLDecayPair): WGSLDecayPair {
+	if (
+		!isRecord(left) ||
+		!isRecord(right) ||
+		!isNumber(left.decay) ||
+		!isNumber(left.shift) ||
+		!isNumber(right.decay) ||
+		!isNumber(right.shift) ||
+		!(left.decay <= 0) ||
+		!(right.decay <= 0)
+	) {
+		throw new WGSLError(
+			'A contractive decay composition needs { decay, shift } objects with numeric fields and decay <= 0.',
+			{ code: 'ARGUMENT', context: { left, right } },
+		)
+	}
+	const ld = Math.fround(left.decay)
+	const ls = Math.fround(left.shift)
+	const rd = Math.fround(right.decay)
+	const rs = Math.fround(right.shift)
+	const decay = Math.fround(ld + rd)
+	if (ls === 0 || (rd < -104 && !Number.isNaN(ls))) {
+		return Object.freeze({ decay, shift: rs })
+	}
+	return Object.freeze({
+		decay,
+		shift: Math.fround(Math.fround(Math.fround(Math.exp(rd)) * ls) + rs),
+	})
+}
+
+/**
+ * Computes the radix-2 discrete Fourier transform of a complex `f32` vector, pairing with `createWGSLFourier`.
+ *
+ * @remarks
+ * Requires `values.length >= 2` and a power of two (`(n & (n - 1)) === 0`). Executes iterative
+ * Cooley-Tukey decimation-in-time butterflies in IEEE single precision. When `normalized` is `true`
+ * (default), scales outputs by `1 / sqrt(values.length)` in both directions; when `normalized` is
+ * `false`, leaves forward transforms unscaled and multiplies inverse transforms by `1 / values.length`.
+ * Thrown with code `ARGUMENT` when `values` is not a power-of-two array of `[real, imag]` numeric
+ * tuples or when `inverse` or `normalized` is not a boolean.
+ *
+ * @param values - Input array of `[real, imag]` pairs whose length is a power of two `>= 2`
+ * @param inverse - Computes the inverse transform when `true` and the forward transform when `false`. Default: `false`.
+ * @param normalized - Applies unitary `1 / sqrt(values.length)` scaling when `true`. Default: `true`.
+ * @returns The transformed `[real, imag]` single-precision pairs, each and all frozen
+ *
+ * @example
+ * ```ts
+ * computeWGSLFourier([[0, 0], [1, 0], [0, 0], [0, 0]], false, false).map(([r, i]) => [Math.round(r), Math.round(i)]) // [[1, 0], [0, -1], [-1, 0], [0, 1]]
+ * ```
+ */
+export function computeWGSLFourier(
+	values: ReadonlyArray<readonly [number, number]>,
+	inverse = false,
+	normalized = true,
+): ReadonlyArray<readonly [number, number]> {
+	if (!isBoolean(inverse) || !isBoolean(normalized)) {
+		throw new WGSLError('Fourier inverse and normalized options must be booleans when supplied.', {
+			code: 'ARGUMENT',
+			context: { inverse, normalized },
+		})
+	}
+	if (
+		!isArray(values) ||
+		values.length < 2 ||
+		(values.length & (values.length - 1)) !== 0 ||
+		!values.every(
+			(item) => isArray(item) && item.length === 2 && isNumber(item[0]) && isNumber(item[1]),
+		)
+	) {
+		throw new WGSLError(
+			`A Fourier transform requires an array of [real, imag] number pairs whose length is a power of two of at least 2; received length ${isArray(values) ? values.length : preview(values)}.`,
+			{ code: 'ARGUMENT', context: { length: isArray(values) ? values.length : undefined } },
+		)
+	}
+	const length = values.length
+	const logN = Math.round(Math.log2(length))
+	const bufRe = new Array<number>(length).fill(0)
+	const bufIm = new Array<number>(length).fill(0)
+	for (let i = 0; i < length; i += 1) {
+		let rev = 0
+		let x = i
+		for (let b = 0; b < logN; b += 1) {
+			rev = (rev << 1) | (x & 1)
+			x >>= 1
+		}
+		const pair = values[rev]
+		bufRe[i] = Math.fround(pair?.[0] ?? 0)
+		bufIm[i] = Math.fround(pair?.[1] ?? 0)
+	}
+	for (let half = 1; half < length; half <<= 1) {
+		const stepSize = half << 1
+		for (let base = 0; base < length; base += stepSize) {
+			for (let k = 0; k < half; k += 1) {
+				const idx0 = base + k
+				const idx1 = idx0 + half
+				const evenRe = bufRe[idx0] ?? 0
+				const evenIm = bufIm[idx0] ?? 0
+				const oddRe = bufRe[idx1] ?? 0
+				const oddIm = bufIm[idx1] ?? 0
+				const theta = (Math.PI * k) / half
+				const twRe = k === 0 ? 1 : 2 * k === half ? 0 : Math.fround(Math.cos(theta))
+				const rawSin = k === 0 ? 0 : 2 * k === half ? 1 : Math.fround(Math.sin(theta))
+				const twIm = rawSin === 0 ? 0 : inverse ? rawSin : -rawSin
+				const rotRe = Math.fround(Math.fround(oddRe * twRe) - Math.fround(oddIm * twIm))
+				const rotIm = Math.fround(Math.fround(oddRe * twIm) + Math.fround(oddIm * twRe))
+				bufRe[idx0] = Math.fround(evenRe + rotRe)
+				bufIm[idx0] = Math.fround(evenIm + rotIm)
+				bufRe[idx1] = Math.fround(evenRe - rotRe)
+				bufIm[idx1] = Math.fround(evenIm - rotIm)
+			}
+		}
+	}
+	const scale = normalized
+		? Math.fround(1 / Math.fround(Math.sqrt(length)))
+		: inverse
+			? Math.fround(1 / length)
+			: 1
+	return Object.freeze(
+		bufRe.map((re, idx) => {
+			const im = bufIm[idx] ?? 0
+			const tuple: readonly [number, number] =
+				scale === 1 ? [re, im] : [Math.fround(re * scale), Math.fround(im * scale)]
+			return Object.freeze(tuple)
+		}),
+	)
+}
+
+/**
+ * Orthogonalizes a flat column-major square `f32` matrix by cushioned quintic Polar Express iterations, pairing with `WGSL_POLAR` and `createWGSLPolar`.
+ *
+ * @remarks
+ * Accepts column-major matrices of side `n in {2, 3, 4, 8, 16}` (`matrix.length` in `[4, 9, 16, 64, 256]`)
+ * and `stages` in `1..12` (default `7`) from `WGSL_POLAR_COEFFICIENTS`. Returns quiet `NaN` across
+ * all entries when any entry is non-finite, returns zero or subnormal matrices
+ * (`maxAbs < 1.17549435e-38`) unchanged, and otherwise prescales by maximum element magnitude before Frobenius normalization and `stages` quintic passes
+ * `X_{k+1} = (a_k X_k + b_k G_k X_k) + c_k G_k^2 X_k` (`G_k = X_k X_k^T`). Thrown with code
+ * `ARGUMENT` when `matrix` is invalid or `stages` is not an integer in `1..12`.
+ *
+ * @param matrix - Column-major square matrix array of length `4`, `9`, `16`, `64`, or `256`
+ * @param stages - Number of quintic orthogonalization iterations (`1..12`). Default: `7`.
+ * @returns The column-major single-precision orthogonalized entries, frozen
+ *
+ * @example
+ * ```ts
+ * computeWGSLPolar([2, 0, 0, 2], 7).map((v) => Math.round(v * 1000) / 1000) // [0.707, 0, 0, 0.707]
+ * ```
+ */
+export function computeWGSLPolar(matrix: readonly number[], stages = 7): readonly number[] {
+	if (!isSafeInteger(stages) || stages < 1 || stages > 12) {
+		throw new WGSLError(
+			`Polar orthogonalization stages must be an integer from 1 to 12; received ${preview(stages)}.`,
+			{ code: 'ARGUMENT', context: { stages } },
+		)
+	}
+	if (!isArray(matrix) || ![4, 9, 16, 64, 256].includes(matrix.length) || !matrix.every(isNumber)) {
+		throw new WGSLError(
+			`A Polar orthogonalization requires a number array of length 4, 9, 16, 64, or 256; received ${isArray(matrix) ? matrix.length : preview(matrix)}.`,
+			{ code: 'ARGUMENT', context: { length: isArray(matrix) ? matrix.length : undefined } },
+		)
+	}
+	if (matrix.some((v) => !Number.isFinite(v))) {
+		return Object.freeze(matrix.map(() => Number.NaN))
+	}
+	const side = Math.round(Math.sqrt(matrix.length))
+	const f32 = matrix.map((v) => Math.fround(v))
+	const maxAbs = f32.reduce((best, v) => Math.max(best, Math.abs(v)), 0)
+	if (maxAbs < 1.175_494_350_822_287_5e-38) {
+		return Object.freeze(f32)
+	}
+	const invMax = Math.fround(1 / maxAbs)
+	const scaled = f32.map((v) => Math.fround(v * invMax))
+	const f2 = scaled.reduce((acc, v) => Math.fround(acc + Math.fround(v * v)), 0)
+	const invFrob = Math.fround(1 / Math.fround(Math.sqrt(f2)))
+	const cur = scaled.map((v) => Math.fround(v * invFrob))
+	const gram = new Array<number>(matrix.length).fill(0)
+	const gx = new Array<number>(matrix.length).fill(0)
+	const g2x = new Array<number>(matrix.length).fill(0)
+	for (let st = 0; st < stages; st += 1) {
+		const coeff = WGSL_POLAR_COEFFICIENTS[Math.min(st, WGSL_POLAR_COEFFICIENTS.length - 1)]
+		if (!coeff) {
+			continue
+		}
+		const [a, b, c] = coeff
+		for (let col = 0; col < side; col += 1) {
+			for (let row = 0; row < side; row += 1) {
+				let sumG = 0
+				for (let k = 0; k < side; k += 1) {
+					sumG = Math.fround(
+						sumG + Math.fround((cur[k * side + row] ?? 0) * (cur[k * side + col] ?? 0)),
+					)
+				}
+				gram[col * side + row] = sumG
+			}
+		}
+		for (let col = 0; col < side; col += 1) {
+			for (let row = 0; row < side; row += 1) {
+				let sumGX = 0
+				for (let k = 0; k < side; k += 1) {
+					sumGX = Math.fround(
+						sumGX + Math.fround((gram[k * side + row] ?? 0) * (cur[col * side + k] ?? 0)),
+					)
+				}
+				gx[col * side + row] = sumGX
+			}
+		}
+		for (let col = 0; col < side; col += 1) {
+			for (let row = 0; row < side; row += 1) {
+				let sumG2X = 0
+				for (let k = 0; k < side; k += 1) {
+					sumG2X = Math.fround(
+						sumG2X + Math.fround((gram[k * side + row] ?? 0) * (gx[col * side + k] ?? 0)),
+					)
+				}
+				g2x[col * side + row] = sumG2X
+			}
+		}
+		for (let idx = 0; idx < cur.length; idx += 1) {
+			const x = cur[idx] ?? 0
+			cur[idx] = Math.fround(
+				Math.fround(Math.fround(a * x) + Math.fround(b * (gx[idx] ?? 0))) +
+					Math.fround(c * (g2x[idx] ?? 0)),
+			)
+		}
+	}
+	return Object.freeze(cur)
 }

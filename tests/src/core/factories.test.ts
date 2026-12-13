@@ -3,6 +3,7 @@ import {
 	createWGSLArgReduce,
 	createWGSLBroadcast,
 	createWGSLCompact,
+	createWGSLFourier,
 	createWGSLFragment,
 	createWGSLHadamard,
 	createWGSLHistogram,
@@ -11,6 +12,7 @@ import {
 	createWGSLPairSort,
 	createWGSLPartition,
 	createWGSLPermute,
+	createWGSLPolar,
 	createWGSLProgram,
 	createWGSLRadixRank,
 	createWGSLReduce,
@@ -25,6 +27,7 @@ import {
 	WGSL_ACTIVATION,
 	WGSL_AFFINE,
 	WGSL_COMPENSATED,
+	WGSL_COMPLEX,
 	WGSL_HISTOGRAM_SIZES,
 	WGSL_JOIN,
 	WGSL_MATH,
@@ -32,6 +35,7 @@ import {
 	WGSL_ORDER,
 	WGSL_PEAK,
 	WGSL_PLACE,
+	WGSL_POLAR,
 	WGSL_REDUCE_ELEMENTS,
 	WGSL_REDUCE_OPERATIONS,
 	WGSL_REDUCE_WIDTHS,
@@ -1360,7 +1364,11 @@ describe('Tier 2 compute canon factories', () => {
 			...([2, 4, 8, 64] as const).flatMap((width) => [
 				createWGSLHadamard({ workgroup: 64, width, normalized: true }),
 				createWGSLHadamard({ workgroup: 64, width, normalized: false }),
+				createWGSLFourier({ workgroup: 64, width, inverse: false, normalized: true }),
+				createWGSLFourier({ workgroup: 64, width, inverse: true, normalized: false }),
 			]),
+			createWGSLPolar({ tile: 8, stages: 7 }),
+			createWGSLPolar({ tile: 16, stages: 5 }),
 		]
 		const reserved = new Set(WGSL_RESERVED_WORDS)
 		const bannedMembers = new Set(['data', 'info', 'item', 'items', 'obj', 'kind', 'type'])
@@ -2401,7 +2409,7 @@ describe('Tier 2 multi-subgroup collective simulation', () => {
 
 	it('creates narrow width<=4 pure-register subgroup variants, monoid scans, and Hadamard transforms cleanly', () => {
 		expect(WGSL_REDUCE_WIDTHS).toStrictEqual([2, 4, 8, 16, 32, 64, 128, 256])
-		expect(WGSL_MONOIDS).toStrictEqual(['exp', 'moments', 'compensated', 'affine'])
+		expect(WGSL_MONOIDS).toStrictEqual(['exp', 'moments', 'compensated', 'affine', 'decay'])
 
 		for (const width of [2, 4] as const) {
 			const r0 = createWGSLReduce({ workgroup: 64, width, operation: 'sum', element: 'f32' })
@@ -2451,6 +2459,60 @@ describe('Tier 2 multi-subgroup collective simulation', () => {
 			Reflect.apply(createWGSLMonoidScan, undefined, [{ workgroup: 64, monoid: 'bad' }]),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
 		expect(() => createWGSLMonoidScan({ workgroup: 64, monoid: 'affine', name: 'step' })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+	})
+
+	it('constructs Wave W2a createWGSLFourier and createWGSLPolar fragments and validates options', () => {
+		for (const width of [2, 4] as const) {
+			const f = createWGSLFourier({ workgroup: 64, width })
+			expect(requireValue(f.variants[0]).source).not.toContain('var<workgroup>')
+		}
+		for (const width of WGSL_REDUCE_WIDTHS) {
+			const f = createWGSLFourier({ workgroup: 256, width })
+			expect(f.workgroup).toBe(256)
+			expect(f.uses).toStrictEqual([WGSL_COMPLEX])
+			expect(f.variants).toHaveLength(1)
+		}
+		const f64 = createWGSLFourier({ workgroup: 64 })
+		expect(f64.name).toBe('fourier64')
+		expect(f64.uses).toStrictEqual([WGSL_COMPLEX])
+		expect(f64.variants).toHaveLength(1)
+
+		const fInvRaw = createWGSLFourier({
+			workgroup: 64,
+			width: 16,
+			inverse: true,
+			normalized: false,
+		})
+		expect(fInvRaw.name).toBe('fourierInverseRaw64Width16')
+
+		const p8 = createWGSLPolar({ tile: 8 })
+		expect([p8.name, p8.workgroup]).toStrictEqual(['polar8', 64])
+		expect(p8.uses).toStrictEqual([WGSL_POLAR])
+		const p16 = createWGSLPolar({ tile: 16, stages: 5 })
+		expect([p16.name, p16.workgroup]).toStrictEqual(['polar16Stages5', 256])
+
+		const decayRed = createWGSLMonoidReduce({ workgroup: 64, monoid: 'decay' })
+		expect(decayRed.name).toBe('monoidReduceDecay64')
+		expect(decayRed.uses).toStrictEqual([WGSL_AFFINE])
+
+		expect(() => createWGSLFourier({ workgroup: 64, width: 128 })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => createWGSLFourier({ workgroup: 64, name: 'step' })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => Reflect.apply(createWGSLPolar, undefined, [{ tile: 12 }])).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => createWGSLPolar({ tile: 8, stages: 0 })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => createWGSLPolar({ tile: 8, stages: 13 })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => createWGSLPolar({ tile: 8, name: 'target' })).toThrow(
 			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
 	})
