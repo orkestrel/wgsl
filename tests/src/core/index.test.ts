@@ -11,6 +11,8 @@ describe('src core entry', () => {
 			'WGSLSlab',
 			'WGSLStatement',
 			'WGSL_ACCESSES',
+			'WGSL_ACTIVATION',
+			'WGSL_AFFINE',
 			'WGSL_ARG_REDUCE_OPERATIONS',
 			'WGSL_BFLOAT',
 			'WGSL_BYTES',
@@ -33,6 +35,7 @@ describe('src core entry', () => {
 			'WGSL_MATH',
 			'WGSL_MATRIX',
 			'WGSL_MONOIDS',
+			'WGSL_MONOID_LAYOUTS',
 			'WGSL_MORTON',
 			'WGSL_ORDER',
 			'WGSL_OVERRIDE_SCALARS',
@@ -65,19 +68,27 @@ describe('src core entry', () => {
 			'WGSL_WORKGROUPS',
 			'collectWGSLFragments',
 			'collectWGSLSections',
+			'computeWGSLAffine',
 			'computeWGSLErf',
 			'computeWGSLErfc',
+			'computeWGSLGelu',
+			'computeWGSLGeluTanh',
 			'computeWGSLGrid',
+			'computeWGSLHadamard',
 			'computeWGSLInverseErf',
 			'computeWGSLLogGamma',
 			'computeWGSLOffset',
 			'computeWGSLPhilox',
+			'computeWGSLSilu',
+			'computeWGSLSwiglu',
 			'createWGSLArgReduce',
 			'createWGSLBroadcast',
 			'createWGSLCompact',
 			'createWGSLFragment',
+			'createWGSLHadamard',
 			'createWGSLHistogram',
 			'createWGSLMonoidReduce',
+			'createWGSLMonoidScan',
 			'createWGSLPairSort',
 			'createWGSLPartition',
 			'createWGSLPermute',
@@ -118,6 +129,7 @@ describe('src core entry', () => {
 			'narrowWGSLHalf',
 			'packWGSLBytes',
 			'renderWGSLFragment',
+			'renderWGSLMonoidShuffle',
 			'renderWGSLProgram',
 			'resolveWGSLVariant',
 			'rotateWGSLVector',
@@ -174,10 +186,10 @@ describe('src core entry', () => {
 			'mul',
 		])
 		expect(entry.WGSL_REDUCE_ELEMENTS).toStrictEqual(['u32', 'i32', 'f32', 'vec2f', 'vec4f'])
-		expect(entry.WGSL_REDUCE_WIDTHS).toStrictEqual([16, 32, 64, 128, 256])
+		expect(entry.WGSL_REDUCE_WIDTHS).toStrictEqual([2, 4, 8, 16, 32, 64, 128, 256])
 		expect(entry.WGSL_HISTOGRAM_SIZES).toStrictEqual([16, 32, 64, 128, 256])
 		expect(entry.WGSL_SORT_ORDERS).toStrictEqual(['ascending', 'descending'])
-		expect(entry.WGSL_MONOIDS).toStrictEqual(['exp', 'moments', 'compensated'])
+		expect(entry.WGSL_MONOIDS).toStrictEqual(['exp', 'moments', 'compensated', 'affine'])
 		expect(entry.WGSL_LANGUAGES).toStrictEqual(['packed_4x8_integer_dot_product', 'subgroup_id'])
 		expect(entry.WGSL_OVERRIDE_SCALARS).toStrictEqual(['bool', 'u32', 'i32', 'f32'])
 		expect(Object.isFrozen(entry.WGSL_REDUCE_OPERATIONS)).toBe(true)
@@ -653,6 +665,8 @@ describe('src core entry', () => {
 			entry.WGSL_MORTON,
 			entry.WGSL_FP8,
 			entry.WGSL_QUASI,
+			entry.WGSL_ACTIVATION,
+			entry.WGSL_AFFINE,
 		]
 		expect(tier2.map((fragment) => fragment.name)).toStrictEqual([
 			'double',
@@ -664,6 +678,8 @@ describe('src core entry', () => {
 			'morton',
 			'fp8',
 			'quasi',
+			'activation',
+			'affine',
 		])
 		expect(
 			tier2.every(
@@ -684,6 +700,8 @@ describe('src core entry', () => {
 		expect(entry.WGSL_MORTON.uses).toStrictEqual([])
 		expect(entry.WGSL_FP8.uses).toStrictEqual([])
 		expect(entry.WGSL_QUASI.uses).toStrictEqual([])
+		expect(entry.WGSL_ACTIVATION.uses).toStrictEqual([entry.WGSL_MATH, entry.WGSL_SPECIAL])
+		expect(entry.WGSL_AFFINE.uses).toStrictEqual([])
 
 		const signatures = [
 			[entry.WGSL_DOUBLE, 'fn normalizeDouble(pair: FloatPair) -> FloatPair {'],
@@ -736,6 +754,24 @@ describe('src core entry', () => {
 			[entry.WGSL_DUAL, 'fn computeDualSin(value: vec2f) -> vec2f {'],
 			[entry.WGSL_DUAL, 'fn computeDualCos(value: vec2f) -> vec2f {'],
 			[entry.WGSL_DUAL, 'fn computeDualSigmoid(value: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualSilu(value: vec2f) -> vec2f {'],
+			[entry.WGSL_DUAL, 'fn computeDualTanh(value: vec2f) -> vec2f {'],
+			[entry.WGSL_ACTIVATION, 'fn computeSilu(value: f32) -> f32 {'],
+			[entry.WGSL_ACTIVATION, 'fn computeSiluGradient(value: f32, grad: f32) -> f32 {'],
+			[entry.WGSL_ACTIVATION, 'fn computeSwiglu(gate: f32, value: f32) -> f32 {'],
+			[
+				entry.WGSL_ACTIVATION,
+				'fn computeSwigluGradient(gate: f32, value: f32, grad: f32) -> vec2f {',
+			],
+			[entry.WGSL_ACTIVATION, 'fn computeGelu(value: f32) -> f32 {'],
+			[entry.WGSL_ACTIVATION, 'fn computeGeluTanh(value: f32) -> f32 {'],
+			[entry.WGSL_ACTIVATION, 'fn computeSigmoidGradient(value: f32, grad: f32) -> f32 {'],
+			[entry.WGSL_AFFINE, 'struct AffineState {'],
+			[entry.WGSL_AFFINE, 'fn emptyAffineState() -> AffineState {'],
+			[
+				entry.WGSL_AFFINE,
+				'fn mergeAffineState(left: AffineState, right: AffineState) -> AffineState {',
+			],
 			[entry.WGSL_MATRIX, 'fn invertMatrix2(matrix: mat2x2f) -> mat2x2f {'],
 			[entry.WGSL_MATRIX, 'fn invertMatrix3(matrix: mat3x3f) -> mat3x3f {'],
 			[entry.WGSL_MATRIX, 'fn invertMatrix4(matrix: mat4x4f) -> mat4x4f {'],
@@ -808,5 +844,13 @@ describe('src core entry', () => {
 				.map((identifier) => `${fragment.name}:${identifier}`),
 		])
 		expect(collisions).toStrictEqual([])
+
+		expect(Object.isFrozen(entry.WGSL_MONOID_LAYOUTS)).toBe(true)
+		for (const monoid of entry.WGSL_MONOIDS) {
+			const layout = entry.WGSL_MONOID_LAYOUTS[monoid]
+			expect(Object.isFrozen(layout)).toBe(true)
+			expect(Object.isFrozen(layout.fields)).toBe(true)
+			expect(layout.fields.length).toBeGreaterThanOrEqual(2)
+		}
 	})
 })

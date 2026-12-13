@@ -1408,6 +1408,29 @@ export interface WGSLPairSortInput {
 export type WGSLMonoid = (typeof WGSL_MONOIDS)[number]
 
 /**
+ * Describes one online monoid state layout shared by `createWGSLMonoidReduce` and `createWGSLMonoidScan`.
+ *
+ * @remarks
+ * Associates each `WGSLMonoid` key with its fragment title tag (`tag`), helper fragment
+ * (`fragment`), WGSL state struct name (`state`), and ordered field names (`fields`).
+ *
+ * @example
+ * ```ts
+ * const layout: WGSLMonoidLayout = WGSL_MONOID_LAYOUTS.exp
+ * ```
+ */
+export interface WGSLMonoidLayout {
+	/** Holds the title-cased suffix used in generated fragment stems. */
+	readonly tag: string
+	/** Holds the fragment declaring the state struct, empty constructor, and merge helper. */
+	readonly fragment: WGSLFragment
+	/** Holds the WGSL struct identifier for this monoid state. */
+	readonly state: string
+	/** Lists the scalar struct field names in constructor order. */
+	readonly fields: readonly string[]
+}
+
+/**
  * Carries the input `createWGSLMonoidReduce` builds an online monoid reduction fragment from.
  *
  * @remarks
@@ -1425,7 +1448,7 @@ export interface WGSLMonoidReduceInput {
 	readonly workgroup: WGSLWorkgroup
 	/** Holds the partition width reduced independently inside each workgroup. Default: `workgroup`. */
 	readonly width?: WGSLReduceWidth
-	/** Names the online monoid state reduced (`'exp'`, `'moments'`, or `'compensated'`). */
+	/** Names the online monoid state reduced (`'exp'`, `'moments'`, `'compensated'`, or `'affine'`). */
 	readonly monoid: WGSLMonoid
 }
 
@@ -1641,4 +1664,78 @@ export interface WGSLFloatPair {
 	readonly head: number
 	/** Holds the residual `f32` component. */
 	readonly tail: number
+}
+
+/**
+ * Holds a one-dimensional affine transformation `(scale, shift)` representing `x -> scale * x + shift`.
+ *
+ * @remarks
+ * Mirrors `struct AffineState { scale: f32, shift: f32 }` in `WGSL_AFFINE` for
+ * `computeWGSLAffine`. `scale` holds the multiplicative factor and `shift` holds the additive
+ * offset.
+ *
+ * @example
+ * ```ts
+ * const pair: WGSLAffinePair = { scale: 1, shift: 0 }
+ * ```
+ */
+export interface WGSLAffinePair {
+	/** Holds the multiplicative factor. */
+	readonly scale: number
+	/** Holds the additive offset. */
+	readonly shift: number
+}
+
+/**
+ * Carries the input `createWGSLMonoidScan` builds a workgroup online monoid scan fragment from.
+ *
+ * @remarks
+ * Supports all members of `WGSL_MONOIDS` (`'exp'`, `'moments'`, `'compensated'`, and `'affine'`).
+ * The default scan runs in deterministic Blelloch tree order; setting `reordered: true` attaches
+ * `subgroups` variants using 3-phase `subgroupShuffleUp` composition with different
+ * floating-point parenthesization.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLMonoidScanInput = { workgroup: 64, monoid: 'affine' }
+ * ```
+ */
+export interface WGSLMonoidScanInput {
+	/** Names the fragment. Default: a name built from `reverse`, `exclusive`, `monoid`, and `workgroup`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the scan needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Names the online monoid state scanned (`'exp'`, `'moments'`, `'compensated'`, or `'affine'`). */
+	readonly monoid: WGSLMonoid
+	/** Emits each lane's exclusive prefix when `true` and its inclusive prefix when `false`. Default: `false`. */
+	readonly exclusive?: boolean
+	/** Scans from the last lane toward lane 0 when `true`; scans from lane 0 upward when `false`. Default: `false`. */
+	readonly reverse?: boolean
+	/** Permits subgroup reordering when `true`; keeps deterministic Blelloch tree order when `false`. Default: `false`. */
+	readonly reordered?: boolean
+}
+
+/**
+ * Carries the input `createWGSLHadamard` builds a workgroup Fast Walsh-Hadamard Transform fragment from.
+ *
+ * @remarks
+ * `width` defaults to `workgroup` and must not exceed `workgroup`; when `width < workgroup`, each
+ * contiguous `width`-lane partition transforms independently using `lane = local & (width - 1)`.
+ * Attaches a `linear: true` `subgroups` variant executing intra-subgroup butterfly stages in
+ * registers through `subgroupShuffleXor` (`0` barriers when `subgroup_size >= width`).
+ *
+ * @example
+ * ```ts
+ * const input: WGSLHadamardInput = { workgroup: 64, width: 64 }
+ * ```
+ */
+export interface WGSLHadamardInput {
+	/** Names the fragment. Default: a name built from `normalized`, `workgroup`, and `width`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the transform needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Holds the partition width transformed independently inside each workgroup. Default: `workgroup`. */
+	readonly width?: WGSLReduceWidth
+	/** Divides output elements by `sqrt(width)` for an orthonormal transform when `true`; leaves unscaled sums/differences when `false`. Default: `true`. */
+	readonly normalized?: boolean
 }

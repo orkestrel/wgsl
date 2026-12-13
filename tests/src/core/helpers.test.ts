@@ -2,13 +2,19 @@ import type { WGSLFragment, WGSLProgram, WGSLRenderOptions } from '@src/core'
 import {
 	collectWGSLFragments,
 	collectWGSLSections,
+	computeWGSLAffine,
 	computeWGSLErf,
 	computeWGSLErfc,
+	computeWGSLGelu,
+	computeWGSLGeluTanh,
 	computeWGSLGrid,
+	computeWGSLHadamard,
 	computeWGSLInverseErf,
 	computeWGSLLogGamma,
 	computeWGSLOffset,
 	computeWGSLPhilox,
+	computeWGSLSilu,
+	computeWGSLSwiglu,
 	createWGSLFragment,
 	createWGSLProgram,
 	createWGSLStruct,
@@ -30,6 +36,7 @@ import {
 	narrowWGSLHalf,
 	packWGSLBytes,
 	renderWGSLFragment,
+	renderWGSLMonoidShuffle,
 	renderWGSLProgram,
 	resolveWGSLVariant,
 	rotateWGSLVector,
@@ -1872,5 +1879,134 @@ describe('sampleWGSLHalton, sampleWGSLPlastic2, and sampleWGSLSobol2', () => {
 				}),
 			)
 		}
+	})
+
+	it('evaluates Wave W1 CPU twins for activation, affine composition, and Hadamard transform', () => {
+		expect(computeWGSLSilu(0)).toBe(0)
+		expect(computeWGSLSilu(-120)).toBe(0)
+		expect(computeWGSLSilu(90)).toBe(90)
+		expect(Number.isNaN(computeWGSLSilu(Number.NaN))).toBe(true)
+		expect(computeWGSLSwiglu(90, 2)).toBe(180)
+		expect(computeWGSLGelu(0)).toBe(0)
+		expect(computeWGSLGelu(-20)).toBe(0)
+		expect(computeWGSLGelu(20)).toBe(20)
+		expect(computeWGSLGeluTanh(0)).toBe(0)
+		expect(computeWGSLGeluTanh(-20)).toBe(0)
+		expect(computeWGSLGeluTanh(20)).toBe(20)
+		expect(Math.abs(computeWGSLGelu(1.25) - 1.117_937_8)).toBeLessThan(1e-5)
+		expect(
+			Math.abs(
+				computeWGSLGeluTanh(1.25) -
+					0.5 * 1.25 * (1 + Math.tanh(Math.sqrt(2 / Math.PI) * (1.25 + 0.044_715 * 1.25 ** 3))),
+			),
+		).toBeLessThan(1e-5)
+
+		const composed = computeWGSLAffine({ scale: 2, shift: 1 }, { scale: 3, shift: 4 })
+		expect(composed).toStrictEqual({ scale: 6, shift: 7 })
+		expect(Object.isFrozen(composed)).toBe(true)
+		expect(computeWGSLAffine({ scale: 3, shift: 4 }, { scale: 2, shift: 1 })).toStrictEqual({
+			scale: 6,
+			shift: 9,
+		})
+
+		const raw = computeWGSLHadamard([1, 2, 3, 4], false)
+		expect(raw).toStrictEqual([10, -2, -4, 0])
+		expect(Object.isFrozen(raw)).toBe(true)
+		const input = [1.5, -0.75, 2.25, 0.5, -1.25, 3, -0.25, 0.75]
+		const transformed = computeWGSLHadamard(input)
+		const restored = computeWGSLHadamard(transformed)
+		for (let i = 0; i < input.length; i += 1) {
+			expect(Math.abs((restored[i] ?? 0) - (input[i] ?? 0))).toBeLessThan(1e-6)
+		}
+
+		for (const badValues of [[], [1], [1, 2, 3], [1, 'x']]) {
+			expect(() => Reflect.apply(computeWGSLHadamard, undefined, [badValues])).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT' }),
+			)
+		}
+		expect(() => Reflect.apply(computeWGSLSilu, undefined, ['bad'])).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() =>
+			Reflect.apply(computeWGSLAffine, undefined, [null, { scale: 1, shift: 0 }]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		// Wave W1 edge cases & argument rejections (NaN, ±Infinity, -0, guard boundaries, invalid args)
+		expect(Object.is(computeWGSLSilu(-0), -0)).toBe(true)
+		expect(computeWGSLSilu(-88)).toBeLessThan(0)
+		expect(computeWGSLSilu(-104.1)).toBe(0)
+		expect(computeWGSLSilu(88.9)).toBeCloseTo(Math.fround(88.9), 5)
+		expect(computeWGSLSilu(89)).toBe(Math.fround(89))
+		expect(computeWGSLSilu(Number.NEGATIVE_INFINITY)).toBe(0)
+		expect(computeWGSLSilu(Number.POSITIVE_INFINITY)).toBe(Number.POSITIVE_INFINITY)
+
+		expect(Object.is(computeWGSLSwiglu(-0, 3), -0)).toBe(true)
+		expect(Number.isNaN(computeWGSLSwiglu(Number.NaN, 2))).toBe(true)
+		expect(computeWGSLSwiglu(Number.NEGATIVE_INFINITY, 2)).toBe(0)
+		expect(computeWGSLSwiglu(Number.POSITIVE_INFINITY, 2)).toBe(Number.POSITIVE_INFINITY)
+
+		expect(Object.is(computeWGSLGelu(-0), -0)).toBe(true)
+		expect(computeWGSLGelu(-14.3)).toBe(0)
+		expect(computeWGSLGelu(14.3)).toBe(Math.fround(14.3))
+		expect(Number.isNaN(computeWGSLGelu(Number.NaN))).toBe(true)
+		expect(computeWGSLGelu(Number.NEGATIVE_INFINITY)).toBe(0)
+		expect(computeWGSLGelu(Number.POSITIVE_INFINITY)).toBe(Number.POSITIVE_INFINITY)
+
+		expect(Object.is(computeWGSLGeluTanh(-0), -0)).toBe(true)
+		expect(computeWGSLGeluTanh(-10)).toBeLessThan(0)
+		expect(computeWGSLGeluTanh(-15.1)).toBe(0)
+		expect(computeWGSLGeluTanh(15)).toBe(15)
+		expect(computeWGSLGeluTanh(15.1)).toBe(Math.fround(15.1))
+		expect(Number.isNaN(computeWGSLGeluTanh(Number.NaN))).toBe(true)
+		expect(computeWGSLGeluTanh(Number.NEGATIVE_INFINITY)).toBe(0)
+		expect(computeWGSLGeluTanh(Number.POSITIVE_INFINITY)).toBe(Number.POSITIVE_INFINITY)
+
+		expect(() => Reflect.apply(computeWGSLHadamard, undefined, [[1, 2], 'x'])).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		for (const [fn, args] of [
+			[computeWGSLSwiglu, ['bad', 1]],
+			[computeWGSLSwiglu, [1, 'bad']],
+			[computeWGSLGelu, ['bad']],
+			[computeWGSLGeluTanh, ['bad']],
+			[computeWGSLAffine, [{ scale: 1 }, { scale: 1, shift: 0 }]],
+			[computeWGSLAffine, [{ scale: 1, shift: 0 }, { shift: 2 }]],
+			[
+				computeWGSLAffine,
+				[
+					{ scale: '1', shift: 0 },
+					{ scale: 1, shift: 0 },
+				],
+			],
+		] as const) {
+			expect(() => Reflect.apply(fn, undefined, [...args])).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT' }),
+			)
+		}
+
+		expect(renderWGSLMonoidShuffle('exp', 'subgroupShuffleXor', 'acc', 'stride')).toBe(
+			'OnlineExp(subgroupShuffleXor(acc.peak, stride), subgroupShuffleXor(acc.mass, stride))',
+		)
+		expect(renderWGSLMonoidShuffle('moments', 'subgroupShuffleUp', 'sgIncl', 'delta')).toBe(
+			'OnlineMoments(subgroupShuffleUp(sgIncl.count, delta), subgroupShuffleUp(sgIncl.mean, delta), subgroupShuffleUp(sgIncl.square, delta))',
+		)
+		expect(renderWGSLMonoidShuffle('compensated', 'subgroupShuffleUp', 'baseIncl', '1u')).toBe(
+			'CompensatedSum(subgroupShuffleUp(baseIncl.sum, 1u), subgroupShuffleUp(baseIncl.error, 1u))',
+		)
+		expect(renderWGSLMonoidShuffle('affine', 'subgroupShuffle', 'state', 'revLane')).toBe(
+			'AffineState(subgroupShuffle(state.scale, revLane), subgroupShuffle(state.shift, revLane))',
+		)
+		expect(() =>
+			Reflect.apply(renderWGSLMonoidShuffle, undefined, ['invalid', 'subgroupShuffle', 's', '0u']),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(renderWGSLMonoidShuffle, undefined, ['affine', '', 's', '0u']),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(renderWGSLMonoidShuffle, undefined, ['affine', 'subgroupShuffle', '', '0u']),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() =>
+			Reflect.apply(renderWGSLMonoidShuffle, undefined, ['affine', 'subgroupShuffle', 's', '']),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
 	})
 })

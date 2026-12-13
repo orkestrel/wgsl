@@ -6,8 +6,10 @@ import type {
 	WGSLFragment,
 	WGSLFragmentInput,
 	WGSLGrid,
+	WGSLHadamardInput,
 	WGSLHistogramInput,
 	WGSLMonoidReduceInput,
+	WGSLMonoidScanInput,
 	WGSLOverride,
 	WGSLOverrideMap,
 	WGSLPairSortInput,
@@ -49,9 +51,8 @@ import {
 } from '@orkestrel/contract'
 import {
 	WGSL_ARG_REDUCE_OPERATIONS,
-	WGSL_COMPENSATED,
 	WGSL_HISTOGRAM_SIZES,
-	WGSL_MATH,
+	WGSL_MONOID_LAYOUTS,
 	WGSL_MONOIDS,
 	WGSL_ORDER,
 	WGSL_REDUCE_ELEMENTS,
@@ -62,11 +63,10 @@ import {
 	WGSL_SORT_ORDERS,
 	WGSL_TILE,
 	WGSL_TILE_SIZES,
-	WGSL_WELFORD,
 	WGSL_WORKGROUPS,
 } from './constants.js'
 import { WGSLError } from './errors.js'
-import { collectWGSLFragments } from './helpers.js'
+import { collectWGSLFragments, renderWGSLMonoidShuffle } from './helpers.js'
 import {
 	isWGSLAccess,
 	isWGSLExtension,
@@ -697,6 +697,28 @@ export function createWGSLReduce(input: WGSLReduceInput): WGSLFragment {
 		'}',
 	].join('\n')
 	if (!reordered) {
+		if (effectiveWidth <= 4) {
+			const narrowVariantSource = [
+				`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}) -> ${element} {`,
+				'\tlet local = invocation.local_invocation_index;',
+				'\tvar acc = value;',
+				`\tfor (var stride = ${half}u; stride > 0u; stride = stride >> 1u) {`,
+				'\t\tlet other = subgroupShuffleXor(acc, stride);',
+				'\t\tlet isLower = (local & stride) == 0u;',
+				'\t\tlet left = select(other, acc, isLower);',
+				'\t\tlet right = select(acc, other, isLower);',
+				`\t\tacc = ${combineLeftRight};`,
+				'\t}',
+				'\treturn acc;',
+				'}',
+			].join('\n')
+			return createWGSLFragment({
+				name: stem,
+				source,
+				variants: [{ extensions: ['subgroups'], linear: true, source: narrowVariantSource }],
+				workgroup,
+			})
+		}
 		const laneExpr = partitioned ? 'lane' : 'local'
 		const rowIndex = partitioned ? 'rowBase + lane' : 'local'
 		const rowZero = partitioned ? 'rowBase' : '0u'
@@ -772,6 +794,31 @@ export function createWGSLReduce(input: WGSLReduceInput): WGSLFragment {
 			workgroup,
 		})
 	}
+	if (effectiveWidth <= 4) {
+		const narrowReorderedSource = [
+			`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}) -> ${element} {`,
+			'\tlet local = invocation.local_invocation_index;',
+			...(effectiveWidth === 4
+				? [`\tif (dispatch.subgroup_size == 4u) {\n\t\treturn ${subgroupFunction}(value);\n\t}`]
+				: []),
+			'\tvar acc = value;',
+			`\tfor (var stride = ${half}u; stride > 0u; stride = stride >> 1u) {`,
+			'\t\tlet other = subgroupShuffleXor(acc, stride);',
+			'\t\tlet isLower = (local & stride) == 0u;',
+			'\t\tlet left = select(other, acc, isLower);',
+			'\t\tlet right = select(acc, other, isLower);',
+			`\t\tacc = ${combineLeftRight};`,
+			'\t}',
+			'\treturn acc;',
+			'}',
+		].join('\n')
+		return createWGSLFragment({
+			name: stem,
+			source,
+			variants: [{ extensions: ['subgroups'], linear: true, source: narrowReorderedSource }],
+			workgroup,
+		})
+	}
 	const laneExpr = partitioned ? 'lane' : 'local'
 	const reorderedLinearSource = [
 		`var<workgroup> ${stem}Shared: array<${element}, ${workgroup >> 2}>;`,
@@ -802,9 +849,9 @@ export function createWGSLReduce(input: WGSLReduceInput): WGSLFragment {
 		'\t}',
 		'\tworkgroupBarrier();',
 		`\tif (${laneExpr} == 0u) {`,
-		'\t\tlet step = sgSize >> 2u;',
+		'\t\tlet sgStride = sgSize >> 2u;',
 		`\t\tvar acc = ${stem}Shared[${partitioned ? 'baseSlot' : '0u'}];`,
-		`\t\tfor (var i = ${partitioned ? 'baseSlot + step' : 'step'}; i < ${partitioned ? `baseSlot + ${effectiveWidth >> 2}u` : `${workgroup >> 2}u`}; i += step) {`,
+		`\t\tfor (var i = ${partitioned ? 'baseSlot + sgStride' : 'sgStride'}; i < ${partitioned ? `baseSlot + ${effectiveWidth >> 2}u` : `${workgroup >> 2}u`}; i += sgStride) {`,
 		`\t\t\tlet right = ${stem}Shared[i];`,
 		`\t\t\tacc = ${combineAccRight};`,
 		'\t\t}',
@@ -1540,6 +1587,34 @@ export function createWGSLSort(input: WGSLSortInput): WGSLFragment {
 		`\treturn ${decodeSorted};`,
 		'}',
 	].join('\n')
+	if (effectiveWidth <= 4) {
+		const narrowSource = [
+			`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}) -> ${element} {`,
+			'\tlet local = invocation.local_invocation_index;',
+			...(partitioned ? [`\tlet lane = local & ${effectiveWidth - 1}u;`] : []),
+			...encodeLines,
+			`\tvar cur = ${initialKey};`,
+			`\tfor (var size = 2u; size <= ${effectiveWidth}u; size = size << 1u) {`,
+			`\t\tlet dir = ${wantAscending};`,
+			'\t\tfor (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {',
+			'\t\t\tlet other = subgroupShuffleXor(cur, stride);',
+			'\t\t\tlet isUpper = (local & stride) != 0u;',
+			'\t\t\tlet wantMax = dir == isUpper;',
+			'\t\t\tlet takeOther = select((other < cur), (other > cur), wantMax);',
+			'\t\t\tcur = select(cur, other, takeOther);',
+			'\t\t}',
+			'\t}',
+			`\treturn ${decodeCur};`,
+			'}',
+		].join('\n')
+		return createWGSLFragment({
+			name: stem,
+			source,
+			uses: element === 'f32' ? [WGSL_ORDER] : [],
+			variants: [{ extensions: ['subgroups'], linear: true, source: narrowSource }],
+			workgroup,
+		})
+	}
 	const variantSource = [
 		`var<workgroup> ${stem}Shared: array<${sharedType}, ${workgroup}>;`,
 		'',
@@ -1789,6 +1864,37 @@ export function createWGSLPairSort(input: WGSLPairSortInput): WGSLFragment {
 		'\treturn result;',
 		'}',
 	].join('\n')
+	if (effectiveWidth <= 4) {
+		const narrowPairSource = [
+			`struct ${resultType} {`,
+			`\tvalue: ${element},`,
+			'\tindex: u32,',
+			'}',
+			'',
+			`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, index: u32) -> ${resultType} {`,
+			'\tlet local = invocation.local_invocation_index;',
+			...(partitioned ? [`\tlet lane = local & ${effectiveWidth - 1}u;`] : []),
+			...encodeLines,
+			...(isFloat ? ['\tvar curKey = encoded;'] : []),
+			'\tvar curVal = value;',
+			'\tvar curIdx = index;',
+			`\tfor (var size = 2u; size <= ${effectiveWidth}u; size = size << 1u) {`,
+			`\t\tlet forward = (${laneExpr} & size) == 0u;`,
+			'\t\tfor (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {',
+			...shuffleStepLines,
+			'\t\t}',
+			'\t}',
+			`\treturn ${resultType}(curVal, curIdx);`,
+			'}',
+		].join('\n')
+		return createWGSLFragment({
+			name: stem,
+			source,
+			uses: isFloat ? [WGSL_ORDER] : [],
+			variants: [{ extensions: ['subgroups'], linear: true, source: narrowPairSource }],
+			workgroup,
+		})
+	}
 	const variantLdsSwap = ldsLoadSwap.map((line) => `\t${line}`)
 	const fastShuffleLines = shuffleStepLines.map((line) => `\t${line}`)
 	const variantSource = [
@@ -1857,16 +1963,20 @@ export function createWGSLPairSort(input: WGSLPairSortInput): WGSLFragment {
 }
 
 /**
- * Creates a frozen workgroup or partitioned online monoid reduction fragment for `exp`, `moments`, or `compensated`.
+ * Creates a frozen workgroup or partitioned online monoid reduction fragment for `exp`, `moments`, `compensated`, or `affine`.
  *
  * @remarks
  * Links `WGSL_MATH` (`OnlineExp` / `mergeOnlineExp`), `WGSL_WELFORD` (`OnlineMoments` /
- * `mergeOnlineMoments`), or `WGSL_COMPENSATED` (`CompensatedSum` / `mergeCompensatedSum`), declares
- * `var<workgroup> {stem}Shared`, and exposes
- * `fn {stem}(invocation: Invocation, dispatch: Dispatch, state: {State}) -> {State}`. Attaches a
- * `linear: true` `subgroups` variant running an exact `0`-ULP top-down `subgroupShuffleXor`
- * butterfly over the state's scalar fields (`0` barriers when `subgroup_size >= width`). Thrown
- * with code `ARGUMENT` for malformed options, an invalid `name`, or `width > workgroup`.
+ * `mergeOnlineMoments`), `WGSL_COMPENSATED` (`CompensatedSum` / `mergeCompensatedSum`), or
+ * `WGSL_AFFINE` (`AffineState` / `mergeAffineState`), declares `var<workgroup> {stem}Shared`, and
+ * exposes `fn {stem}(invocation: Invocation, dispatch: Dispatch, state: {State}) -> {State}`. Both
+ * the base workgroup reduction tree (updated in `0.0.11` from top-down halving to bottom-up
+ * contiguous pairing) and the attached `linear: true` `subgroups` `subgroupShuffleXor` butterfly
+ * execute bottom-up contiguous binary tree order preserving left-to-right non-commutative
+ * composition for `'affine'` with exact `0`-ULP subgroup-vs-base parity across all four monoids
+ * (`0` `var<workgroup>` and `0` barriers when `width <= 4`, `0` barriers when `subgroup_size >= width`,
+ * and `workgroup / 4` shared slots otherwise). Thrown with code `ARGUMENT` for malformed options, an
+ * invalid `name`, or `width > workgroup`.
  *
  * @param input - The monoid reduction's workgroup count, optional partition width, monoid kind, and optional name
  * @returns The frozen monoid reduction fragment
@@ -1912,34 +2022,17 @@ export function createWGSLMonoidReduce(input: WGSLMonoidReduceInput): WGSLFragme
 	)
 	const { name, workgroup, width, monoid } = resolved
 	const effectiveWidth = width ?? workgroup
-	const half = effectiveWidth >> 1
 	const widthLog2 = Math.log2(effectiveWidth)
 	const partitioned = effectiveWidth < workgroup
-	const monoidTag = monoid === 'exp' ? 'Exp' : monoid === 'moments' ? 'Moments' : 'Compensated'
+	const { tag: monoidTag, fragment: dependency, state: stateType } = WGSL_MONOID_LAYOUTS[monoid]
 	const stem =
 		name ??
 		(partitioned
 			? `monoidReduce${monoidTag}${workgroup}Width${effectiveWidth}`
 			: `monoidReduce${monoidTag}${workgroup}`)
-	const dependency =
-		monoid === 'exp' ? WGSL_MATH : monoid === 'moments' ? WGSL_WELFORD : WGSL_COMPENSATED
-	const stateType =
-		monoid === 'exp' ? 'OnlineExp' : monoid === 'moments' ? 'OnlineMoments' : 'CompensatedSum'
-	const mergeFn =
-		monoid === 'exp'
-			? 'mergeOnlineExp'
-			: monoid === 'moments'
-				? 'mergeOnlineMoments'
-				: 'mergeCompensatedSum'
-	const shuffleOther =
-		monoid === 'exp'
-			? 'OnlineExp(subgroupShuffleXor(acc.peak, stride), subgroupShuffleXor(acc.mass, stride))'
-			: monoid === 'moments'
-				? 'OnlineMoments(subgroupShuffleXor(acc.count, stride), subgroupShuffleXor(acc.mean, stride), subgroupShuffleXor(acc.square, stride))'
-				: 'CompensatedSum(subgroupShuffleXor(acc.sum, stride), subgroupShuffleXor(acc.error, stride))'
+	const mergeFn = `merge${stateType}`
+	const shuffleOther = renderWGSLMonoidShuffle(monoid, 'subgroupShuffleXor', 'acc', 'stride')
 	const laneExpr = partitioned ? 'lane' : 'local'
-	const rowIndex = partitioned ? 'rowBase + lane' : 'local'
-	const rowZero = partitioned ? 'rowBase' : '0u'
 	const source = [
 		`var<workgroup> ${stem}Shared: array<${stateType}, ${workgroup}>;`,
 		'',
@@ -1950,8 +2043,8 @@ export function createWGSLMonoidReduce(input: WGSLMonoidReduceInput): WGSLFragme
 			: []),
 		`\t${stem}Shared[local] = state;`,
 		'\tworkgroupBarrier();',
-		`\tfor (var stride = ${half}u; stride > 0u; stride = stride >> 1u) {`,
-		`\t\tif (${laneExpr} < stride) {`,
+		`\tfor (var stride = 1u; stride < ${effectiveWidth}u; stride = stride << 1u) {`,
+		`\t\tif ((${laneExpr} & ((stride << 1u) - 1u)) == 0u) {`,
 		`\t\t\tlet left = ${stem}Shared[local];`,
 		`\t\t\tlet right = ${stem}Shared[local + stride];`,
 		`\t\t\t${stem}Shared[local] = ${mergeFn}(left, right);`,
@@ -1963,57 +2056,39 @@ export function createWGSLMonoidReduce(input: WGSLMonoidReduceInput): WGSLFragme
 		'\treturn total;',
 		'}',
 	].join('\n')
+	if (effectiveWidth <= 4) {
+		const narrowSource = [
+			`fn ${stem}(invocation: Invocation, dispatch: Dispatch, state: ${stateType}) -> ${stateType} {`,
+			'\tlet local = invocation.local_invocation_index;',
+			'\tvar acc = state;',
+			`\tfor (var stride = 1u; stride < ${effectiveWidth}u; stride = stride << 1u) {`,
+			`\t\tlet other = ${shuffleOther};`,
+			'\t\tif ((local & stride) == 0u) {',
+			`\t\t\tacc = ${mergeFn}(acc, other);`,
+			'\t\t} else {',
+			`\t\t\tacc = ${mergeFn}(other, acc);`,
+			'\t\t}',
+			'\t}',
+			'\treturn acc;',
+			'}',
+		].join('\n')
+		return createWGSLFragment({
+			name: stem,
+			source,
+			uses: [dependency],
+			variants: [{ extensions: ['subgroups'], linear: true, source: narrowSource }],
+			workgroup,
+		})
+	}
 	const variantSource = [
-		`var<workgroup> ${stem}Shared: array<${stateType}, ${workgroup >> 1}>;`,
+		`var<workgroup> ${stem}Shared: array<${stateType}, ${workgroup >> 2}>;`,
 		'',
 		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, state: ${stateType}) -> ${stateType} {`,
 		'\tlet local = invocation.local_invocation_index;',
 		'\tlet sgSize = dispatch.subgroup_size;',
-		`\tif (sgSize >= ${effectiveWidth}u) {`,
-		'\t\tvar acc = state;',
-		`\t\tfor (var stride = ${half}u; stride > 0u; stride = stride >> 1u) {`,
-		`\t\t\tlet other = ${shuffleOther};`,
-		'\t\t\tif ((local & stride) == 0u) {',
-		`\t\t\t\tacc = ${mergeFn}(acc, other);`,
-		'\t\t\t} else {',
-		`\t\t\t\tacc = ${mergeFn}(other, acc);`,
-		'\t\t\t}',
-		'\t\t}',
-		'\t\treturn acc;',
-		'\t}',
-		...(partitioned
-			? [
-					`\tlet lane = local & ${effectiveWidth - 1}u;`,
-					`\tlet rowBase = (local >> ${widthLog2}u) * ${half}u;`,
-				]
-			: []),
-		`\tif (${laneExpr} >= ${half}u) {`,
-		`\t\t${stem}Shared[${rowIndex} - ${half}u] = state;`,
-		'\t}',
-		'\tworkgroupBarrier();',
+		`\tlet inlineLimit = min(sgSize, ${effectiveWidth}u);`,
 		'\tvar acc = state;',
-		`\tif (${laneExpr} < ${half}u) {`,
-		`\t\tlet right = ${stem}Shared[${rowIndex}];`,
-		`\t\tacc = ${mergeFn}(acc, right);`,
-		`\t\tif (${half}u > sgSize) {`,
-		`\t\t\t${stem}Shared[${rowIndex}] = acc;`,
-		'\t\t}',
-		'\t}',
-		`\tif (${half}u > sgSize) {`,
-		'\t\tworkgroupBarrier();',
-		`\t\tfor (var stride = ${half >> 1}u; stride >= sgSize; stride = stride >> 1u) {`,
-		`\t\t\tif (${laneExpr} < stride) {`,
-		`\t\t\t\tlet left = ${stem}Shared[${rowIndex}];`,
-		`\t\t\t\tlet right = ${stem}Shared[${rowIndex} + stride];`,
-		`\t\t\t\t${stem}Shared[${rowIndex}] = ${mergeFn}(left, right);`,
-		'\t\t\t}',
-		'\t\t\tworkgroupBarrier();',
-		'\t\t}',
-		`\t\tif (${laneExpr} < sgSize) {`,
-		`\t\t\tacc = ${stem}Shared[${rowIndex}];`,
-		'\t\t}',
-		'\t}',
-		'\tfor (var stride = sgSize >> 1u; stride > 0u; stride = stride >> 1u) {',
+		'\tfor (var stride = 1u; stride < inlineLimit; stride = stride << 1u) {',
 		`\t\tlet other = ${shuffleOther};`,
 		'\t\tif ((local & stride) == 0u) {',
 		`\t\t\tacc = ${mergeFn}(acc, other);`,
@@ -2021,11 +2096,30 @@ export function createWGSLMonoidReduce(input: WGSLMonoidReduceInput): WGSLFragme
 		`\t\t\tacc = ${mergeFn}(other, acc);`,
 		'\t\t}',
 		'\t}',
-		`\tif (${laneExpr} == 0u) {`,
-		`\t\t${stem}Shared[${rowZero}] = acc;`,
+		`\tif (sgSize >= ${effectiveWidth}u) {`,
+		'\t\treturn acc;',
+		'\t}',
+		`\tlet sgCount = ${effectiveWidth}u / sgSize;`,
+		...(partitioned
+			? [
+					`\tlet lane = local & ${effectiveWidth - 1}u;`,
+					`\tlet rowBase = (local >> ${widthLog2}u) * sgCount;`,
+					'\tlet slotInPart = lane / sgSize;',
+				]
+			: ['\tlet slotInPart = local / sgSize;']),
+		'\tif ((local & (sgSize - 1u)) == 0u) {',
+		`\t\t${stem}Shared[${partitioned ? 'rowBase + slotInPart' : 'slotInPart'}] = acc;`,
 		'\t}',
 		'\tworkgroupBarrier();',
-		`\tlet total = ${stem}Shared[${rowZero}];`,
+		'\tfor (var stride = 1u; stride < sgCount; stride = stride << 1u) {',
+		`\t\tif ((${laneExpr} < sgCount) && ((${laneExpr} & ((stride << 1u) - 1u)) == 0u)) {`,
+		`\t\t\tlet left = ${stem}Shared[${partitioned ? 'rowBase + lane' : 'local'}];`,
+		`\t\t\tlet right = ${stem}Shared[${partitioned ? 'rowBase + lane' : 'local'} + stride];`,
+		`\t\t\t${stem}Shared[${partitioned ? 'rowBase + lane' : 'local'}] = ${mergeFn}(left, right);`,
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		`\tlet total = ${stem}Shared[${partitioned ? 'rowBase' : '0u'}];`,
 		'\tworkgroupBarrier();',
 		'\treturn total;',
 		'}',
@@ -2034,6 +2128,422 @@ export function createWGSLMonoidReduce(input: WGSLMonoidReduceInput): WGSLFragme
 		name: stem,
 		source,
 		uses: [dependency],
+		variants: [{ extensions: ['subgroups'], linear: true, source: variantSource }],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup online monoid prefix-scan fragment for `exp`, `moments`, `compensated`, or `affine`.
+ *
+ * @remarks
+ * Links `WGSL_MATH` (`OnlineExp` / `emptyOnlineExp` / `mergeOnlineExp`), `WGSL_WELFORD`
+ * (`OnlineMoments` / `emptyOnlineMoments` / `mergeOnlineMoments`), `WGSL_COMPENSATED`
+ * (`CompensatedSum` / `emptyCompensatedSum` / `mergeCompensatedSum`), or `WGSL_AFFINE`
+ * (`AffineState` / `emptyAffineState` / `mergeAffineState`), declares
+ * `var<workgroup> {stem}Shared`, and exposes
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, state: {State}) -> {State}`. The default
+ * scan runs in deterministic Blelloch tree order preserving exact left-to-right monoid composition
+ * (`merge(left, right)`). Setting `reordered: true` attaches a `linear: true` direct
+ * `subgroupShuffleUp` variant (`subgroup_id`, `workgroup / 4` shared spine slots) and a 2D-safe
+ * remapped `subgroups` variant (`subgroup_id`). Notice `reverse: true` scans from `workgroup - 1`
+ * down toward lane `0` in reverse index order. Thrown with code `ARGUMENT` for malformed options or
+ * an invalid `name`.
+ *
+ * @param input - The monoid scan's workgroup count, monoid kind, and optional exclusivity, direction, reordering, and name
+ * @returns The frozen monoid scan fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLMonoidScan({ workgroup: 64, monoid: 'affine' }).name // 'monoidScanInclusiveAffine64'
+ * ```
+ */
+export function createWGSLMonoidScan(input: WGSLMonoidScanInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			monoid: requiredOption(literalOf(WGSL_MONOIDS)),
+			exclusive: defaultOption(isBoolean, false),
+			reverse: defaultOption(isBoolean, false),
+			reordered: defaultOption(isBoolean, false),
+		} satisfies OptionFieldsFor<WGSLMonoidScanInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLMonoidScan')
+				return new WGSLError(`The monoid scan options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A monoid scan fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup, monoid, exclusive, reverse, reordered } = resolved
+	const exclusiveTag = exclusive ? 'Exclusive' : 'Inclusive'
+	const reverseTag = reverse ? 'Reverse' : ''
+	const { tag: monoidTag, fragment: dependency, state: stateType } = WGSL_MONOID_LAYOUTS[monoid]
+	const stem = name ?? `monoidScan${reverseTag}${exclusiveTag}${monoidTag}${workgroup}`
+	const scratchType = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}Scratch`
+	const emptyFn = `empty${stateType}`
+	const mergeFn = `merge${stateType}`
+	const shuffleLaneExpr = renderWGSLMonoidShuffle(monoid, 'subgroupShuffle', 'state', 'revLane')
+	const shuffleExclExpr = renderWGSLMonoidShuffle(monoid, 'subgroupShuffle', 'sgExclRaw', 'revLane')
+	const shuffleUpStage1 = renderWGSLMonoidShuffle(monoid, 'subgroupShuffleUp', 'sgIncl', 'delta')
+	const shufflePrevStage1 = renderWGSLMonoidShuffle(monoid, 'subgroupShuffleUp', 'sgIncl', '1u')
+	const shuffleUpStage2 = renderWGSLMonoidShuffle(monoid, 'subgroupShuffleUp', 'baseIncl', 'delta')
+	const shufflePrevStage2 = renderWGSLMonoidShuffle(monoid, 'subgroupShuffleUp', 'baseIncl', '1u')
+	const slotExpr = reverse ? `${workgroup - 1}u - local` : 'local'
+	const baseResultLines = exclusive
+		? ['\tlet result = excl;']
+		: [
+				'\tvar result = state;',
+				'\tif (slot > 0u) {',
+				`\t\tresult = ${mergeFn}(excl, state);`,
+				'\t}',
+			]
+	const source = [
+		`var<workgroup> ${stem}Shared: array<${stateType}, ${workgroup}>;`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, state: ${stateType}) -> ${stateType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		`\tlet slot = ${slotExpr};`,
+		`\tif (slot == ${workgroup - 1}u) {`,
+		`\t\t${stem}Shared[slot] = ${emptyFn}();`,
+		'\t} else {',
+		`\t\t${stem}Shared[slot] = state;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\tfor (var offset = 1u; offset < ${workgroup >> 1}u; offset = offset << 1u) {`,
+		'\t\tlet stride = offset << 1u;',
+		`\t\tif (slot < ${workgroup - 1}u && ((slot + 1u) & (stride - 1u)) == 0u) {`,
+		`\t\t\tlet left = ${stem}Shared[slot - offset];`,
+		`\t\t\tlet right = ${stem}Shared[slot];`,
+		`\t\t\t${stem}Shared[slot] = ${mergeFn}(left, right);`,
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		`\tfor (var offset = ${workgroup >> 1}u; offset > 0u; offset = offset >> 1u) {`,
+		'\t\tlet stride = offset << 1u;',
+		'\t\tif (((slot + 1u) & (stride - 1u)) == 0u) {',
+		`\t\t\tlet prior = ${stem}Shared[slot - offset];`,
+		`\t\t\tlet carried = ${stem}Shared[slot];`,
+		`\t\t\t${stem}Shared[slot - offset] = carried;`,
+		`\t\t\t${stem}Shared[slot] = ${mergeFn}(carried, prior);`,
+		'\t\t}',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		`\tlet excl = ${stem}Shared[slot];`,
+		...baseResultLines,
+		'\tworkgroupBarrier();',
+		'\treturn result;',
+		'}',
+	].join('\n')
+	if (!reordered) {
+		return createWGSLFragment({ name: stem, source, uses: [dependency], workgroup })
+	}
+	const stage1Lines = [
+		'\tvar sgIncl = sgInput;',
+		'\tfor (var delta = 1u; delta < activeSg; delta = delta << 1u) {',
+		`\t\tlet up = ${shuffleUpStage1};`,
+		'\t\tif (sgLane >= delta) {',
+		`\t\t\tsgIncl = ${mergeFn}(up, sgIncl);`,
+		'\t\t}',
+		'\t}',
+		`\tlet prev = ${shufflePrevStage1};`,
+		`\tvar sgExclRaw = ${emptyFn}();`,
+		'\tif (sgLane > 0u) {',
+		'\t\tsgExclRaw = prev;',
+		'\t}',
+		'\tlet sgTotal = sgIncl;',
+	]
+	const stage2Lines = [
+		'\t\tvar baseIncl = sgVal;',
+		'\t\tfor (var delta = 1u; delta < activeSg; delta = delta << 1u) {',
+		`\t\t\tlet up = ${shuffleUpStage2};`,
+		'\t\t\tif (sgLane >= delta) {',
+		`\t\t\t\tbaseIncl = ${mergeFn}(up, baseIncl);`,
+		'\t\t\t}',
+		'\t\t}',
+		`\t\tlet basePrev = ${shufflePrevStage2};`,
+		`\t\tvar sgBase = ${emptyFn}();`,
+		'\t\tif (sgLane > 0u) {',
+		'\t\t\tsgBase = basePrev;',
+		'\t\t}',
+	]
+	const firstLocal = reverse ? `${workgroup - 1}u` : '0u'
+	const directResultLines = exclusive
+		? ['\tlet result = excl;']
+		: [
+				'\tvar result = state;',
+				`\tif (local != ${firstLocal}) {`,
+				`\t\tresult = ${mergeFn}(excl, state);`,
+				'\t}',
+			]
+	const directSource = [
+		`var<workgroup> ${stem}Shared: array<${stateType}, ${workgroup >> 2}>;`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, state: ${stateType}) -> ${stateType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		...(reverse
+			? [
+					'\tlet revLane = (activeSg - 1u) - sgLane;',
+					'\tlet sgSlot = (numSg - 1u) - sgId;',
+					`\tlet sgInput = ${shuffleLaneExpr};`,
+				]
+			: ['\tlet sgSlot = sgId;', '\tlet sgInput = state;']),
+		...stage1Lines,
+		'\tif (sgLane == activeSg - 1u) {',
+		`\t\t${stem}Shared[sgSlot] = sgTotal;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		'\tif (numSg <= sgSize) {',
+		'\t\tlet isLive = sgId == 0u && sgLane < numSg;',
+		`\t\tvar sgVal = ${emptyFn}();`,
+		'\t\tif (isLive) {',
+		`\t\t\tsgVal = ${stem}Shared[sgLane];`,
+		'\t\t}',
+		...stage2Lines,
+		'\t\tif (isLive) {',
+		`\t\t\t${stem}Shared[sgLane] = sgBase;`,
+		'\t\t}',
+		'\t} else {',
+		'\t\tif (local == 0u) {',
+		`\t\t\tvar running = ${emptyFn}();`,
+		'\t\t\tfor (var i = 0u; i < numSg; i += 1u) {',
+		`\t\t\t\tlet current = ${stem}Shared[i];`,
+		`\t\t\t\t${stem}Shared[i] = running;`,
+		`\t\t\t\trunning = ${mergeFn}(running, current);`,
+		'\t\t\t}',
+		'\t\t}',
+		'\t}',
+		'\tworkgroupBarrier();',
+		reverse ? `\tlet sgExcl = ${shuffleExclExpr};` : '\tlet sgExcl = sgExclRaw;',
+		`\tlet prefix = ${stem}Shared[sgSlot];`,
+		'\tvar excl = sgExcl;',
+		'\tif (sgSlot > 0u) {',
+		`\t\texcl = ${mergeFn}(prefix, sgExcl);`,
+		'\t}',
+		...directResultLines,
+		'\tworkgroupBarrier();',
+		'\treturn result;',
+		'}',
+	].join('\n')
+	const remappedSource = [
+		`struct ${scratchType} {`,
+		`\tlanes: array<${stateType}, ${workgroup}>,`,
+		`\ttotals: array<${stateType}, ${workgroup >> 2}>,`,
+		'}',
+		'',
+		`var<workgroup> ${stem}Shared: ${scratchType};`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, state: ${stateType}) -> ${stateType} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		`\tlet slot = ${slotExpr};`,
+		'\tlet sgId = invocation.subgroup_id;',
+		'\tlet sgLane = invocation.subgroup_invocation_id;',
+		'\tlet sgSize = dispatch.subgroup_size;',
+		'\tlet numSg = dispatch.num_subgroups;',
+		`\tlet activeSg = min(sgSize, ${workgroup}u);`,
+		`\t${stem}Shared.lanes[slot] = state;`,
+		'\tworkgroupBarrier();',
+		'\tlet lin = sgId * sgSize + sgLane;',
+		`\tlet sgInput = ${stem}Shared.lanes[lin];`,
+		...stage1Lines,
+		'\tif (sgLane == activeSg - 1u) {',
+		`\t\t${stem}Shared.totals[sgId] = sgTotal;`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		'\tif (numSg <= sgSize) {',
+		'\t\tlet isLive = sgId == 0u && sgLane < numSg;',
+		`\t\tvar sgVal = ${emptyFn}();`,
+		'\t\tif (isLive) {',
+		`\t\t\tsgVal = ${stem}Shared.totals[sgLane];`,
+		'\t\t}',
+		...stage2Lines,
+		'\t\tif (isLive) {',
+		`\t\t\t${stem}Shared.totals[sgLane] = sgBase;`,
+		'\t\t}',
+		'\t} else {',
+		'\t\tif (local == 0u) {',
+		`\t\t\tvar running = ${emptyFn}();`,
+		'\t\t\tfor (var i = 0u; i < numSg; i += 1u) {',
+		`\t\t\t\tlet current = ${stem}Shared.totals[i];`,
+		`\t\t\t\t${stem}Shared.totals[i] = running;`,
+		`\t\t\t\trunning = ${mergeFn}(running, current);`,
+		'\t\t\t}',
+		'\t\t}',
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\tlet prefix = ${stem}Shared.totals[sgId];`,
+		'\tif (sgId == 0u) {',
+		`\t\t${stem}Shared.lanes[lin] = sgExclRaw;`,
+		'\t} else {',
+		`\t\t${stem}Shared.lanes[lin] = ${mergeFn}(prefix, sgExclRaw);`,
+		'\t}',
+		'\tworkgroupBarrier();',
+		`\tlet excl = ${stem}Shared.lanes[slot];`,
+		...baseResultLines,
+		'\tworkgroupBarrier();',
+		'\treturn result;',
+		'}',
+	].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		uses: [dependency],
+		variants: [
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				linear: true,
+				source: directSource,
+			},
+			{
+				extensions: ['subgroups'],
+				languages: ['subgroup_id'],
+				source: remappedSource,
+			},
+		],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup or partitioned Fast Walsh-Hadamard Transform fragment.
+ *
+ * @remarks
+ * Declares at most one `var<workgroup> {stem}Shared` and exposes
+ * `fn {stem}(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32`. Runs radix-2
+ * butterfly stages across `stride = 1, 2, ..., width / 2` where the lower lane evaluates
+ * `even + odd` and the upper lane `(local & stride) != 0` evaluates `even - odd`, dividing by
+ * `sqrt(width)` when `normalized` is `true` (default). Attaches a `linear: true` `subgroups`
+ * variant executing stages `stride < subgroup_size` purely in registers through
+ * `subgroupShuffleXor` (`0` `var<workgroup>` and `0` barriers when `width <= 4`, and `0` barriers
+ * whenever `subgroup_size >= width`). `computeWGSLHadamard` is the TypeScript twin. Thrown with
+ * code `ARGUMENT` for malformed options, an invalid `name`, or `width > workgroup`.
+ *
+ * @param input - The Hadamard transform's workgroup count and optional partition width, normalization flag, and name
+ * @returns The frozen Fast Walsh-Hadamard Transform fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLHadamard({ workgroup: 64, width: 64 }).name // 'hadamard64'
+ * ```
+ */
+export function createWGSLHadamard(input: WGSLHadamardInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			width: optionalOption(literalOf(WGSL_REDUCE_WIDTHS)),
+			normalized: defaultOption(isBoolean, true),
+		} satisfies OptionFieldsFor<WGSLHadamardInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLHadamard')
+				return new WGSLError(`The Hadamard options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name, workgroup, width }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A Hadamard fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+				if (width !== undefined && width > workgroup) {
+					throw new WGSLError(
+						`A Hadamard partition width (${width}) must not exceed its workgroup (${workgroup}).`,
+						{ code: 'ARGUMENT', context: { workgroup, width } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup, width, normalized } = resolved
+	const effectiveWidth = width ?? workgroup
+	const partitioned = effectiveWidth < workgroup
+	const normalizedTag = normalized ? '' : 'Raw'
+	const stem =
+		name ??
+		(partitioned
+			? `hadamard${normalizedTag}${workgroup}Width${effectiveWidth}`
+			: `hadamard${normalizedTag}${workgroup}`)
+	const scaleLines = normalized
+		? [`\treturn acc * (1.0 / sqrt(f32(${effectiveWidth}u)));`]
+		: ['\treturn acc;']
+	const source = [
+		`var<workgroup> ${stem}Shared: array<f32, ${workgroup}>;`,
+		'',
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32 {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tvar acc = value;',
+		`\tfor (var stride = 1u; stride < ${effectiveWidth}u; stride = stride << 1u) {`,
+		`\t\t${stem}Shared[local] = acc;`,
+		'\t\tworkgroupBarrier();',
+		`\t\tlet other = ${stem}Shared[local ^ stride];`,
+		'\t\tacc = select(acc + other, other - acc, (local & stride) != 0u);',
+		'\t\tworkgroupBarrier();',
+		'\t}',
+		...scaleLines,
+		'}',
+	].join('\n')
+	const variantSource =
+		effectiveWidth <= 4
+			? [
+					`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32 {`,
+					'\tlet local = invocation.local_invocation_index;',
+					'\tvar acc = value;',
+					`\tfor (var stride = 1u; stride < ${effectiveWidth}u; stride = stride << 1u) {`,
+					'\t\tlet other = subgroupShuffleXor(acc, stride);',
+					'\t\tacc = select(acc + other, other - acc, (local & stride) != 0u);',
+					'\t}',
+					...scaleLines,
+					'}',
+				].join('\n')
+			: [
+					`var<workgroup> ${stem}Shared: array<f32, ${workgroup}>;`,
+					'',
+					`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: f32) -> f32 {`,
+					'\tlet local = invocation.local_invocation_index;',
+					'\tvar acc = value;',
+					`\tlet inlineLimit = min(dispatch.subgroup_size, ${effectiveWidth}u);`,
+					'\tfor (var stride = 1u; stride < inlineLimit; stride = stride << 1u) {',
+					'\t\tlet other = subgroupShuffleXor(acc, stride);',
+					'\t\tacc = select(acc + other, other - acc, (local & stride) != 0u);',
+					'\t}',
+					`\tfor (var stride = inlineLimit; stride < ${effectiveWidth}u; stride = stride << 1u) {`,
+					`\t\t${stem}Shared[local] = acc;`,
+					'\t\tworkgroupBarrier();',
+					`\t\tlet other = ${stem}Shared[local ^ stride];`,
+					'\t\tacc = select(acc + other, other - acc, (local & stride) != 0u);',
+					'\t\tworkgroupBarrier();',
+					'\t}',
+					...scaleLines,
+					'}',
+				].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
 		variants: [{ extensions: ['subgroups'], linear: true, source: variantSource }],
 		workgroup,
 	})

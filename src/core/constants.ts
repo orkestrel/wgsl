@@ -1,4 +1,11 @@
-import type { WGSLFragment, WGSLReduceElement, WGSLScalar, WGSLStorageElement } from './types.js'
+import type {
+	WGSLFragment,
+	WGSLMonoid,
+	WGSLMonoidLayout,
+	WGSLReduceElement,
+	WGSLScalar,
+	WGSLStorageElement,
+} from './types.js'
 
 /**
  * Lists the condition codes a `WGSLError` carries.
@@ -1112,7 +1119,7 @@ export const WGSL_REDUCE_OPERATIONS = Object.freeze([
 export const WGSL_REDUCE_ELEMENTS = Object.freeze(['u32', 'i32', 'f32', 'vec2f', 'vec4f'] as const)
 
 /**
- * Lists the partition widths supported by `createWGSLReduce`, `createWGSLMonoidReduce`, `createWGSLSort`, and `createWGSLPairSort`.
+ * Lists the partition widths supported by `createWGSLReduce`, `createWGSLMonoidReduce`, `createWGSLSort`, `createWGSLPairSort`, and `createWGSLHadamard`.
  *
  * @remarks
  * `WGSLReduceWidth` derives from this list. A chosen width must not exceed the fragment's
@@ -1123,7 +1130,7 @@ export const WGSL_REDUCE_ELEMENTS = Object.freeze(['u32', 'i32', 'f32', 'vec2f',
  * WGSL_REDUCE_WIDTHS.includes(32) // true
  * ```
  */
-export const WGSL_REDUCE_WIDTHS = Object.freeze([16, 32, 64, 128, 256] as const)
+export const WGSL_REDUCE_WIDTHS = Object.freeze([2, 4, 8, 16, 32, 64, 128, 256] as const)
 
 /**
  * Lists the bin counts supported by `createWGSLHistogram`.
@@ -1152,19 +1159,19 @@ export const WGSL_HISTOGRAM_SIZES = Object.freeze([16, 32, 64, 128, 256] as cons
 export const WGSL_SORT_ORDERS = Object.freeze(['ascending', 'descending'] as const)
 
 /**
- * Lists the online monoid states supported by `createWGSLMonoidReduce`.
+ * Lists the online monoid states supported by `createWGSLMonoidReduce` and `createWGSLMonoidScan`.
  *
  * @remarks
- * `'exp'` reduces `OnlineExp` from `WGSL_MATH`, `'moments'` reduces `OnlineMoments` from
- * `WGSL_WELFORD`, and `'compensated'` reduces `CompensatedSum` from `WGSL_COMPENSATED`.
- * `WGSLMonoid` derives from this list.
+ * `'exp'` uses `OnlineExp` from `WGSL_MATH`, `'moments'` uses `OnlineMoments` from
+ * `WGSL_WELFORD`, `'compensated'` uses `CompensatedSum` from `WGSL_COMPENSATED`, and `'affine'`
+ * uses `AffineState` from `WGSL_AFFINE`. `WGSLMonoid` derives from this list.
  *
  * @example
  * ```ts
  * WGSL_MONOIDS.includes('exp') // true
  * ```
  */
-export const WGSL_MONOIDS = Object.freeze(['exp', 'moments', 'compensated'] as const)
+export const WGSL_MONOIDS = Object.freeze(['exp', 'moments', 'compensated', 'affine'] as const)
 
 /**
  * Lists the workgroup invocation counts supported by collective fragment factories.
@@ -3279,6 +3286,29 @@ export const WGSL_DUAL: WGSLFragment = Object.freeze({
 		'\tlet primal = computeSigmoid(value.x);',
 		'\treturn vec2f(primal, primal * (1.0 - primal) * value.y);',
 		'}',
+		'',
+		'fn computeDualSilu(value: vec2f) -> vec2f {',
+		'\tif (value.x < -104.0) {',
+		'\t\treturn vec2f(0.0, 0.0);',
+		'\t}',
+		'\tif (value.x >= 89.0) {',
+		'\t\treturn value;',
+		'\t}',
+		'\tlet decay = exp(-abs(value.x));',
+		'\tlet inv = 1.0 / (1.0 + decay);',
+		'\tlet prob = select(decay, 1.0, value.x >= 0.0) * inv;',
+		'\tlet complement = select(1.0, decay, value.x >= 0.0) * inv;',
+		'\treturn vec2f(value.x * prob, (prob * (1.0 + value.x * complement)) * value.y);',
+		'}',
+		'',
+		'fn computeDualTanh(value: vec2f) -> vec2f {',
+		'\tlet mag = abs(value.x);',
+		'\tlet primal = select(tanh(value.x), select(-1.0, 1.0, value.x > 0.0), mag >= 10.0);',
+		'\tlet decay = exp(-2.0 * mag);',
+		'\tlet denom = 1.0 + decay;',
+		'\tlet slope = select((4.0 * decay) / (denom * denom), 0.0, mag >= 45.0);',
+		'\treturn vec2f(primal, slope * value.y);',
+		'}',
 	].join('\n'),
 	uses: Object.freeze([WGSL_MATH]),
 	variants: Object.freeze([]),
@@ -3724,4 +3754,178 @@ export const WGSL_QUASI: WGSLFragment = Object.freeze({
 	].join('\n'),
 	uses: Object.freeze([]),
 	variants: Object.freeze([]),
+})
+
+/**
+ * Holds the fragment of overflow-safe neural activation and gradient helpers linking `WGSL_MATH` and `WGSL_SPECIAL`.
+ *
+ * @remarks
+ * Declares `uses: [WGSL_MATH, WGSL_SPECIAL]`, executes `0` `fma()` calls, and provides
+ * `computeSilu`, `computeSiluGradient`, `computeSwiglu`, `computeSwigluGradient`, `computeGelu`,
+ * `computeGeluTanh`, and `computeSigmoidGradient`. Every derivative helper computes `1 - sigmoid`
+ * directly as `select(1.0, decay, x >= 0.0) / (1.0 + decay)` to prevent catastrophic cancellation,
+ * and `computeGelu` evaluates `0.5 * x * computeErfc(-x / sqrt(2))` to preserve accuracy in the
+ * negative tail. Notice `computeSigmoidGradient(value, grad)` expects pre-activation `value`.
+ * `computeWGSLSilu`, `computeWGSLSwiglu`, `computeWGSLGelu`, and `computeWGSLGeluTanh` are the
+ * TypeScript twins.
+ *
+ * @example
+ * ```ts
+ * WGSL_ACTIVATION.name // 'activation'
+ * ```
+ */
+export const WGSL_ACTIVATION: WGSLFragment = Object.freeze({
+	name: 'activation',
+	source: [
+		'fn computeSilu(value: f32) -> f32 {',
+		'\tif (value < -104.0) {',
+		'\t\treturn 0.0;',
+		'\t}',
+		'\tif (value >= 89.0) {',
+		'\t\treturn value;',
+		'\t}',
+		'\treturn value * computeSigmoid(value);',
+		'}',
+		'',
+		'fn computeSiluGradient(value: f32, grad: f32) -> f32 {',
+		'\tif (value < -104.0) {',
+		'\t\treturn 0.0;',
+		'\t}',
+		'\tif (value >= 89.0) {',
+		'\t\treturn grad;',
+		'\t}',
+		'\tlet decay = exp(-abs(value));',
+		'\tlet inv = 1.0 / (1.0 + decay);',
+		'\tlet prob = select(decay, 1.0, value >= 0.0) * inv;',
+		'\tlet complement = select(1.0, decay, value >= 0.0) * inv;',
+		'\treturn grad * (prob * (1.0 + value * complement));',
+		'}',
+		'',
+		'fn computeSwiglu(gate: f32, value: f32) -> f32 {',
+		'\treturn computeSilu(gate) * value;',
+		'}',
+		'',
+		'fn computeSwigluGradient(gate: f32, value: f32, grad: f32) -> vec2f {',
+		'\tif (gate < -104.0) {',
+		'\t\treturn vec2f(0.0, 0.0);',
+		'\t}',
+		'\tif (gate >= 89.0) {',
+		'\t\treturn vec2f(grad * value, grad * gate);',
+		'\t}',
+		'\tlet decay = exp(-abs(gate));',
+		'\tlet inv = 1.0 / (1.0 + decay);',
+		'\tlet prob = select(decay, 1.0, gate >= 0.0) * inv;',
+		'\tlet complement = select(1.0, decay, gate >= 0.0) * inv;',
+		'\tlet dGate = grad * value * (prob * (1.0 + gate * complement));',
+		'\tlet dValue = grad * (gate * prob);',
+		'\treturn vec2f(dGate, dValue);',
+		'}',
+		'',
+		'fn computeGelu(value: f32) -> f32 {',
+		'\tif (value <= -14.3) {',
+		'\t\treturn 0.0;',
+		'\t}',
+		'\tif (value >= 14.3) {',
+		'\t\treturn value;',
+		'\t}',
+		'\treturn 0.5 * value * computeErfc(-value * 0.707106769);',
+		'}',
+		'',
+		'fn computeGeluTanh(value: f32) -> f32 {',
+		'\tif (value > 15.0) {',
+		'\t\treturn value;',
+		'\t}',
+		'\tif (value < -15.0) {',
+		'\t\treturn 0.0;',
+		'\t}',
+		'\tlet inner = 1.5957691 * (value + 0.044715 * (value * value * value));',
+		'\treturn value * computeSigmoid(inner);',
+		'}',
+		'',
+		'fn computeSigmoidGradient(value: f32, grad: f32) -> f32 {',
+		'\tif (abs(value) >= 89.0) {',
+		'\t\treturn 0.0;',
+		'\t}',
+		'\tlet decay = exp(-abs(value));',
+		'\tlet inv = 1.0 / (1.0 + decay);',
+		'\treturn grad * (decay * inv * inv);',
+		'}',
+	].join('\n'),
+	uses: Object.freeze([WGSL_MATH, WGSL_SPECIAL]),
+	variants: Object.freeze([]),
+})
+
+/**
+ * Holds the fragment that tracks and composes one-dimensional affine transitions `x -> scale * x + shift`.
+ *
+ * @remarks
+ * Declares `struct AffineState { scale: f32, shift: f32 }`, `fn emptyAffineState() -> AffineState`
+ * returning `(1.0, 0.0)`, and `fn mergeAffineState(left: AffineState, right: AffineState) ->
+ * AffineState`, applying `left` first and then `right` as
+ * `AffineState(right.scale * left.scale, right.scale * left.shift + right.shift)`. `computeWGSLAffine`
+ * is its TypeScript twin. It takes neither `Invocation` nor `Dispatch`, declares no workgroup
+ * storage, and reads no binding and no uniform member.
+ *
+ * @example
+ * ```ts
+ * WGSL_AFFINE.name // 'affine'
+ * ```
+ */
+export const WGSL_AFFINE: WGSLFragment = Object.freeze({
+	name: 'affine',
+	source: [
+		'struct AffineState {',
+		'\tscale: f32,',
+		'\tshift: f32,',
+		'}',
+		'',
+		'fn emptyAffineState() -> AffineState {',
+		'\treturn AffineState(1.0, 0.0);',
+		'}',
+		'',
+		'fn mergeAffineState(left: AffineState, right: AffineState) -> AffineState {',
+		'\treturn AffineState(right.scale * left.scale, right.scale * left.shift + right.shift);',
+		'}',
+	].join('\n'),
+	uses: Object.freeze([]),
+	variants: Object.freeze([]),
+})
+
+/**
+ * Maps each online monoid kind in `WGSL_MONOIDS` to its WGSL state layout metadata.
+ *
+ * @remarks
+ * Centralizes fragment tags, state helper fragments, struct type identifiers, and constructor field
+ * order for `createWGSLMonoidReduce`, `createWGSLMonoidScan`, and `renderWGSLMonoidShuffle`.
+ *
+ * @example
+ * ```ts
+ * WGSL_MONOID_LAYOUTS.affine.state // 'AffineState'
+ * ```
+ */
+export const WGSL_MONOID_LAYOUTS: Readonly<Record<WGSLMonoid, WGSLMonoidLayout>> = Object.freeze({
+	exp: Object.freeze({
+		tag: 'Exp',
+		fragment: WGSL_MATH,
+		state: 'OnlineExp',
+		fields: Object.freeze(['peak', 'mass'] as const),
+	}),
+	moments: Object.freeze({
+		tag: 'Moments',
+		fragment: WGSL_WELFORD,
+		state: 'OnlineMoments',
+		fields: Object.freeze(['count', 'mean', 'square'] as const),
+	}),
+	compensated: Object.freeze({
+		tag: 'Compensated',
+		fragment: WGSL_COMPENSATED,
+		state: 'CompensatedSum',
+		fields: Object.freeze(['sum', 'error'] as const),
+	}),
+	affine: Object.freeze({
+		tag: 'Affine',
+		fragment: WGSL_AFFINE,
+		state: 'AffineState',
+		fields: Object.freeze(['scale', 'shift'] as const),
+	}),
 })

@@ -1,7 +1,9 @@
 import type {
+	WGSLAffinePair,
 	WGSLFloatPair,
 	WGSLFragment,
 	WGSLGrid,
+	WGSLMonoid,
 	WGSLProgram,
 	WGSLRenderOptions,
 	WGSLSection,
@@ -10,12 +12,16 @@ import type {
 } from './types.js'
 import {
 	isArray,
+	isBoolean,
+	isNonEmptyString,
 	isNonNegativeInteger,
 	isNumber,
+	isRecord,
 	isSafeInteger,
+	isString,
 	preview,
 } from '@orkestrel/contract'
-import { WGSL_EXTENSIONS, WGSL_LANGUAGES } from './constants.js'
+import { WGSL_EXTENSIONS, WGSL_LANGUAGES, WGSL_MONOID_LAYOUTS } from './constants.js'
 import { WGSLError } from './errors.js'
 import { isWGSLFloatPair } from './validators.js'
 
@@ -1783,4 +1789,282 @@ export function sampleWGSLSobol2(index: number): readonly [number, number] {
 	const y = (bits1 >>> 8) * 5.960_464_477_539_063e-8
 	const point: readonly [number, number] = [x, y]
 	return Object.freeze(point)
+}
+
+/**
+ * Computes the SiLU activation `value * sigmoid(value)` in IEEE single precision, pairing with `computeSilu` in `WGSL_ACTIVATION`.
+ *
+ * @remarks
+ * Guards `value < -104` to `0` and `value >= 89` to `Math.fround(value)`, evaluates sigmoid
+ * with `exp(-|value|)`, and returns single-precision values matching `computeSilu`. Thrown with code
+ * `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The real input
+ * @returns The activated `f32` value
+ *
+ * @example
+ * ```ts
+ * computeWGSLSilu(0) // 0
+ * ```
+ */
+export function computeWGSLSilu(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(`A SiLU input must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	if (Number.isNaN(value)) return Number.NaN
+	const x = Math.fround(value)
+	if (x < -104) return 0
+	if (x >= 89) return x
+	const decay = Math.fround(Math.exp(Math.fround(-Math.abs(x))))
+	const prob = Math.fround(Math.fround(x >= 0 ? 1 : decay) / Math.fround(1 + decay))
+	return Math.fround(x * prob)
+}
+
+/**
+ * Computes the SwiGLU gated activation `computeWGSLSilu(gate) * value` in IEEE single precision, pairing with `computeSwiglu` in `WGSL_ACTIVATION`.
+ *
+ * @remarks
+ * Thrown with code `ARGUMENT` when `gate` or `value` is not a number.
+ *
+ * @param gate - The gating input
+ * @param value - The linear branch input
+ * @returns The gated `f32` product
+ *
+ * @example
+ * ```ts
+ * computeWGSLSwiglu(0, 3) // 0
+ * ```
+ */
+export function computeWGSLSwiglu(gate: number, value: number): number {
+	if (!isNumber(gate) || !isNumber(value)) {
+		throw new WGSLError(
+			`SwiGLU inputs must be numbers; received (${preview(gate)}, ${preview(value)}).`,
+			{ code: 'ARGUMENT', context: { gate, value } },
+		)
+	}
+	return Math.fround(computeWGSLSilu(gate) * Math.fround(value))
+}
+
+/**
+ * Computes the exact Gaussian Error Linear Unit `0.5 * value * erfc(-value / sqrt(2))` in IEEE single precision, pairing with `computeGelu` in `WGSL_ACTIVATION`.
+ *
+ * @remarks
+ * Guards `value <= -14.3` to `0` and `value >= 14.3` to `Math.fround(value)` to prevent
+ * infinity-times-zero `NaN` propagation, and delegates the negative tail to `computeWGSLErfc` for
+ * cancellation-free accuracy. Thrown with code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The real input
+ * @returns The GELU-activated `f32` value
+ *
+ * @example
+ * ```ts
+ * computeWGSLGelu(0) // 0
+ * ```
+ */
+export function computeWGSLGelu(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(`A GELU input must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	if (Number.isNaN(value)) return Number.NaN
+	const x = Math.fround(value)
+	if (x <= -14.3) return 0
+	if (x >= 14.3) return x
+	const invSqrt2 = Math.fround(0.707_106_769)
+	const tail = Math.fround(computeWGSLErfc(Math.fround(-x * invSqrt2)))
+	return Math.fround(0.5 * x * tail)
+}
+
+/**
+ * Computes the tanh-approximated GELU activation with cancellation-free sigmoid composition in IEEE single precision, pairing with `computeGeluTanh` in `WGSL_ACTIVATION`.
+ *
+ * @remarks
+ * Evaluates `x * sigmoid(1.5957691 * (x + 0.044715 * x^3))` with `x > 15` -> `x` and `x < -15` -> `0`
+ * bounds, matching `computeGeluTanh` without negative-tail cancellation or `x^3` overflow. Thrown
+ * with code `ARGUMENT` when `value` is not a number.
+ *
+ * @param value - The real input
+ * @returns The tanh-GELU `f32` value
+ *
+ * @example
+ * ```ts
+ * computeWGSLGeluTanh(0) // 0
+ * ```
+ */
+export function computeWGSLGeluTanh(value: number): number {
+	if (!isNumber(value)) {
+		throw new WGSLError(`A tanh-GELU input must be a number; received ${preview(value)}.`, {
+			code: 'ARGUMENT',
+			context: { value },
+		})
+	}
+	if (Number.isNaN(value)) return Number.NaN
+	const x = Math.fround(value)
+	if (x > 15) return x
+	if (x < -15) return 0
+	const x2 = Math.fround(x * x)
+	const x3 = Math.fround(x2 * x)
+	const inner = Math.fround(
+		Math.fround(1.595_769_1) * Math.fround(x + Math.fround(Math.fround(0.044_715) * x3)),
+	)
+	const decay = Math.fround(Math.exp(Math.fround(-Math.abs(inner))))
+	const prob = Math.fround(Math.fround(inner >= 0 ? 1 : decay) / Math.fround(1 + decay))
+	return Math.fround(x * prob)
+}
+
+/**
+ * Composes two 1D affine maps `left` then `right` (`x -> right.scale * (left.scale * x + left.shift) + right.shift`) in IEEE single precision, pairing with `mergeAffineState` in `WGSL_AFFINE`.
+ *
+ * @remarks
+ * `left` is the earlier transition and `right` is the subsequent transition, returning
+ * `{ scale: Math.fround(right.scale * left.scale), shift: Math.fround(right.scale * left.shift + right.shift) }`.
+ * Notice composition is associative mathematically but not commutative (`left` before `right`).
+ * Thrown with code `ARGUMENT` when either operand is not a plain `{ scale, shift }` record with
+ * numeric fields.
+ *
+ * @param left - The first affine transition applied
+ * @param right - The second affine transition applied after `left`
+ * @returns The composed affine pair, frozen
+ *
+ * @example
+ * ```ts
+ * computeWGSLAffine({ scale: 2, shift: 1 }, { scale: 3, shift: 4 }) // { scale: 6, shift: 7 }
+ * ```
+ */
+export function computeWGSLAffine(left: WGSLAffinePair, right: WGSLAffinePair): WGSLAffinePair {
+	if (
+		!isRecord(left) ||
+		!isRecord(right) ||
+		!isNumber(left.scale) ||
+		!isNumber(left.shift) ||
+		!isNumber(right.scale) ||
+		!isNumber(right.shift)
+	) {
+		throw new WGSLError(
+			'An affine composition needs { scale, shift } objects with numeric fields.',
+			{
+				code: 'ARGUMENT',
+				context: { left, right },
+			},
+		)
+	}
+	const ls = Math.fround(left.scale)
+	const lt = Math.fround(left.shift)
+	const rs = Math.fround(right.scale)
+	const rt = Math.fround(right.shift)
+	return Object.freeze({
+		scale: Math.fround(rs * ls),
+		shift: Math.fround(Math.fround(rs * lt) + rt),
+	})
+}
+
+/**
+ * Computes the in-place Fast Walsh-Hadamard Transform of a power-of-two `f32` vector, pairing with `createWGSLHadamard`.
+ *
+ * @remarks
+ * Requires `values.length >= 2` and a power of two (`(n & (n - 1)) === 0`). Runs radix-2
+ * butterflies `(a, b) -> (a + b, a - b)` across stages `1, 2, 4, ..., n / 2` in IEEE single
+ * precision and multiplies by `1 / sqrt(n)` when `normalized` is `true` (default), making the
+ * normalized transform involutive in exact arithmetic (`H(H(x)) ≈ x` within a few `f32` ULP).
+ * Thrown with code `ARGUMENT` when `values` is not an array of numbers of power-of-two length `>= 2`,
+ * or when `normalized` is provided and not a boolean.
+ *
+ * @param values - Input vector of power-of-two length `>= 2`
+ * @param normalized - Divides by `sqrt(values.length)` when `true` (default)
+ * @returns The transformed single-precision elements, frozen
+ *
+ * @example
+ * ```ts
+ * computeWGSLHadamard([1, 1, 1, 1]) // [2, 0, 0, 0]
+ * ```
+ */
+export function computeWGSLHadamard(
+	values: readonly number[],
+	normalized = true,
+): readonly number[] {
+	if (!isBoolean(normalized)) {
+		throw new WGSLError(
+			`The Hadamard normalized option must be a boolean; received ${preview(normalized)}.`,
+			{ code: 'ARGUMENT', context: { normalized } },
+		)
+	}
+	if (
+		!isArray(values) ||
+		values.length < 2 ||
+		(values.length & (values.length - 1)) !== 0 ||
+		!values.every(isNumber)
+	) {
+		throw new WGSLError(
+			`A Hadamard transform requires an array of numbers whose length is a power of two of at least 2; received length ${isArray(values) ? values.length : preview(values)}.`,
+			{ code: 'ARGUMENT', context: { length: isArray(values) ? values.length : undefined } },
+		)
+	}
+	const length = values.length
+	const buffer = values.map((entry) => Math.fround(entry))
+	for (let stride = 1; stride < length; stride <<= 1) {
+		for (let i = 0; i < length; i += 1) {
+			const partner = i ^ stride
+			if (partner > i) {
+				const left = buffer[i] ?? 0
+				const right = buffer[partner] ?? 0
+				buffer[i] = Math.fround(left + right)
+				buffer[partner] = Math.fround(left - right)
+			}
+		}
+	}
+	if (normalized) {
+		const invScale = Math.fround(1 / Math.fround(Math.sqrt(length)))
+		for (let i = 0; i < length; i += 1) {
+			buffer[i] = Math.fround((buffer[i] ?? 0) * invScale)
+		}
+	}
+	return Object.freeze(buffer)
+}
+
+/**
+ * Renders a WGSL field-wise subgroup shuffle expression rebuilding one monoid state struct.
+ *
+ * @remarks
+ * Looks up the monoid's WGSL struct identifier and ordered field list in `WGSL_MONOID_LAYOUTS` and
+ * expands each field through `${shuffle}(${target}.${field}, ${operand})`. Thrown with code
+ * `ARGUMENT` when `monoid` is not a key in `WGSL_MONOID_LAYOUTS` or when `shuffle`, `target`, or
+ * `operand` is not a non-empty string.
+ *
+ * @param monoid - The monoid state kind (`'exp'`, `'moments'`, `'compensated'`, or `'affine'`)
+ * @param shuffle - The WGSL subgroup shuffle builtin identifier (`subgroupShuffle`, `subgroupShuffleXor`, or `subgroupShuffleUp`)
+ * @param target - The WGSL struct variable identifier being shuffled
+ * @param operand - The WGSL shuffle lane, XOR mask, or delta expression
+ * @returns The rendered WGSL struct constructor call
+ *
+ * @example
+ * ```ts
+ * renderWGSLMonoidShuffle('affine', 'subgroupShuffleXor', 'acc', 'stride')
+ * // 'AffineState(subgroupShuffleXor(acc.scale, stride), subgroupShuffleXor(acc.shift, stride))'
+ * ```
+ */
+export function renderWGSLMonoidShuffle(
+	monoid: WGSLMonoid,
+	shuffle: string,
+	target: string,
+	operand: string,
+): string {
+	if (!isString(monoid) || !Object.hasOwn(WGSL_MONOID_LAYOUTS, monoid)) {
+		throw new WGSLError(
+			`A monoid shuffle kind must name a member of WGSL_MONOIDS; received ${preview(monoid)}.`,
+			{ code: 'ARGUMENT', context: { monoid } },
+		)
+	}
+	if (!isNonEmptyString(shuffle) || !isNonEmptyString(target) || !isNonEmptyString(operand)) {
+		throw new WGSLError(
+			'A monoid shuffle requires non-empty strings for shuffle, target, and operand.',
+			{ code: 'ARGUMENT', context: { shuffle, target, operand } },
+		)
+	}
+	const layout = WGSL_MONOID_LAYOUTS[monoid]
+	return `${layout.state}(${layout.fields.map((field) => `${shuffle}(${target}.${field}, ${operand})`).join(', ')})`
 }

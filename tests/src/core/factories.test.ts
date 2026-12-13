@@ -4,8 +4,10 @@ import {
 	createWGSLBroadcast,
 	createWGSLCompact,
 	createWGSLFragment,
+	createWGSLHadamard,
 	createWGSLHistogram,
 	createWGSLMonoidReduce,
+	createWGSLMonoidScan,
 	createWGSLPairSort,
 	createWGSLPartition,
 	createWGSLPermute,
@@ -20,10 +22,13 @@ import {
 	createWGSLStruct,
 	createWGSLTranspose,
 	renderWGSLProgram,
+	WGSL_ACTIVATION,
+	WGSL_AFFINE,
 	WGSL_COMPENSATED,
 	WGSL_HISTOGRAM_SIZES,
 	WGSL_JOIN,
 	WGSL_MATH,
+	WGSL_MONOIDS,
 	WGSL_ORDER,
 	WGSL_PEAK,
 	WGSL_PLACE,
@@ -1322,6 +1327,40 @@ describe('Tier 2 compute canon factories', () => {
 			createWGSLSegmentedReduce({ workgroup: 64, operation: 'max', element: 'vec2f' }),
 			...WGSL_WORKGROUPS.map((workgroup) => createWGSLRadixRank({ workgroup })),
 			...WGSL_REDUCE_ELEMENTS.map((element) => createWGSLPermute({ workgroup: 64, element })),
+			...([2, 4, 8] as const).flatMap((width) => [
+				createWGSLReduce({
+					workgroup: 64,
+					width,
+					operation: 'sum',
+					element: 'f32',
+					reordered: false,
+				}),
+				createWGSLReduce({
+					workgroup: 64,
+					width,
+					operation: 'sum',
+					element: 'f32',
+					reordered: true,
+				}),
+				createWGSLMonoidReduce({ workgroup: 64, width, monoid: 'affine' }),
+				createWGSLSort({ workgroup: 64, width, order: 'ascending', element: 'f32' }),
+				createWGSLPairSort({ workgroup: 64, width, order: 'descending', element: 'f32' }),
+			]),
+			...WGSL_MONOIDS.flatMap((monoid) => [
+				createWGSLMonoidScan({ workgroup: 64, monoid }),
+				createWGSLMonoidScan({ workgroup: 64, monoid, exclusive: true, reverse: true }),
+				createWGSLMonoidScan({
+					workgroup: 64,
+					monoid,
+					exclusive: false,
+					reverse: true,
+					reordered: true,
+				}),
+			]),
+			...([2, 4, 8, 64] as const).flatMap((width) => [
+				createWGSLHadamard({ workgroup: 64, width, normalized: true }),
+				createWGSLHadamard({ workgroup: 64, width, normalized: false }),
+			]),
 		]
 		const reserved = new Set(WGSL_RESERVED_WORDS)
 		const bannedMembers = new Set(['data', 'info', 'item', 'items', 'obj', 'kind', 'type'])
@@ -1335,8 +1374,10 @@ describe('Tier 2 compute canon factories', () => {
 			for (const body of bodies) {
 				expect(body).not.toContain('fma(')
 				const sharedMatches = body.match(/var<workgroup>\s+[A-Za-z0-9_]+/gu) ?? []
-				expect(sharedMatches).toHaveLength(1)
-				expect(sharedMatches[0]).toBe(`var<workgroup> ${fragment.name}Shared`)
+				expect(sharedMatches.length).toBeLessThanOrEqual(1)
+				expect(sharedMatches[0] ?? `var<workgroup> ${fragment.name}Shared`).toBe(
+					`var<workgroup> ${fragment.name}Shared`,
+				)
 				for (const structMatch of body.matchAll(/struct\s+([A-Za-z0-9_]+)\s*\{([^}]+)\}/gu)) {
 					const structName = requireValue(structMatch[1])
 					const structBody = requireValue(structMatch[2])
@@ -1351,13 +1392,13 @@ describe('Tier 2 compute canon factories', () => {
 				}
 				for (const declMatch of body.matchAll(/\b(?:fn|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b/gu)) {
 					const ident = requireValue(declMatch[1])
-					expect(reserved.has(ident)).toBe(false)
+					expect(reserved.has(ident), `${fragment.name}:${ident}`).toBe(false)
 				}
 				for (const fnMatch of body.matchAll(/fn\s+[A-Za-z0-9_]+\(([^)]*)\)/gu)) {
 					const params = requireValue(fnMatch[1])
 					for (const paramMatch of params.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:/gu)) {
 						const param = requireValue(paramMatch[1])
-						expect(reserved.has(param)).toBe(false)
+						expect(reserved.has(param), `${fragment.name}:${param}`).toBe(false)
 					}
 				}
 			}
@@ -1412,7 +1453,7 @@ describe('Tier 2 compute canon factories', () => {
 			expect.objectContaining({ code: 'ARGUMENT', context: { workgroup: 128, width: 256 } }),
 		)
 
-		for (const badWidth of [0, -0, 8, 48, 512, Number.NaN]) {
+		for (const badWidth of [0, -0, 12, 48, 512, Number.NaN]) {
 			expect(() =>
 				Reflect.apply(createWGSLSort, undefined, [
 					{ workgroup: 64, width: badWidth, order: 'ascending', element: 'u32' },
@@ -2357,4 +2398,60 @@ describe('Tier 2 multi-subgroup collective simulation', () => {
 			}
 		},
 	)
+
+	it('creates narrow width<=4 pure-register subgroup variants, monoid scans, and Hadamard transforms cleanly', () => {
+		expect(WGSL_REDUCE_WIDTHS).toStrictEqual([2, 4, 8, 16, 32, 64, 128, 256])
+		expect(WGSL_MONOIDS).toStrictEqual(['exp', 'moments', 'compensated', 'affine'])
+
+		for (const width of [2, 4] as const) {
+			const r0 = createWGSLReduce({ workgroup: 64, width, operation: 'sum', element: 'f32' })
+			const r1 = createWGSLReduce({
+				workgroup: 64,
+				width,
+				operation: 'sum',
+				element: 'f32',
+				reordered: true,
+			})
+			const m0 = createWGSLMonoidReduce({ workgroup: 64, width, monoid: 'affine' })
+			const s0 = createWGSLSort({ workgroup: 64, width, order: 'ascending', element: 'u32' })
+			const p0 = createWGSLPairSort({ workgroup: 64, width, order: 'descending', element: 'f32' })
+			const h0 = createWGSLHadamard({ workgroup: 64, width })
+			for (const frag of [r0, r1, m0, s0, p0, h0]) {
+				const variantBody = requireValue(frag.variants[0]).source
+				expect(variantBody).not.toContain('var<workgroup>')
+			}
+		}
+
+		const aff = createWGSLMonoidReduce({ workgroup: 64, monoid: 'affine' })
+		expect(aff.uses).toStrictEqual([WGSL_AFFINE])
+		expect(aff.name).toBe('monoidReduceAffine64')
+
+		const scanDet = createWGSLMonoidScan({
+			workgroup: 64,
+			monoid: 'affine',
+			exclusive: true,
+			reverse: true,
+		})
+		expect(scanDet.name).toBe('monoidScanReverseExclusiveAffine64')
+		expect(scanDet.uses).toStrictEqual([WGSL_AFFINE])
+		expect(scanDet.variants).toStrictEqual([])
+
+		const scanSg = createWGSLMonoidScan({ workgroup: 64, monoid: 'exp', reordered: true })
+		expect(scanSg.variants).toHaveLength(2)
+
+		const h64 = createWGSLHadamard({ workgroup: 64, width: 16, normalized: false })
+		expect(h64.name).toBe('hadamardRaw64Width16')
+		expect(h64.variants).toHaveLength(1)
+		expect(WGSL_ACTIVATION.uses).toHaveLength(2)
+
+		expect(() => createWGSLHadamard({ workgroup: 64, width: 128 })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT', context: { workgroup: 64, width: 128 } }),
+		)
+		expect(() =>
+			Reflect.apply(createWGSLMonoidScan, undefined, [{ workgroup: 64, monoid: 'bad' }]),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() => createWGSLMonoidScan({ workgroup: 64, monoid: 'affine', name: 'step' })).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+	})
 })
