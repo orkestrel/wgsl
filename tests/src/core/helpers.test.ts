@@ -16,6 +16,7 @@ import {
 	computeWGSLOffset,
 	computeWGSLPhilox,
 	computeWGSLPolar,
+	computeWGSLNormalizationScale,
 	computeWGSLSilu,
 	computeWGSLSwiglu,
 	createWGSLFragment,
@@ -38,6 +39,7 @@ import {
 	narrowWGSLE5M2,
 	narrowWGSLHalf,
 	packWGSLBytes,
+	readWGSLUnalignedWord,
 	renderWGSLFragment,
 	renderWGSLMonoidShuffle,
 	renderWGSLProgram,
@@ -47,6 +49,10 @@ import {
 	sampleWGSLPlastic2,
 	sampleWGSLSobol2,
 	unpackWGSLBytes,
+	unpackWGSLQ4KScale,
+	unpackWGSLQ5Code,
+	unpackWGSLQ6KQuad,
+	unpackWGSLUnsignedBytes,
 	WGSL_BFLOAT,
 	WGSL_BYTES,
 	WGSL_COMPENSATED,
@@ -62,10 +68,12 @@ import {
 	WGSL_MATH,
 	WGSL_MATRIX,
 	WGSL_MORTON,
+	WGSL_NORMALIZATION,
 	WGSL_ORDER,
 	WGSL_PEAK,
 	WGSL_PLACE,
 	WGSL_POLAR_COEFFICIENTS,
+	WGSL_QUANTIZED,
 	WGSL_QUASI,
 	WGSL_QUATERNION,
 	WGSL_RANDOM,
@@ -943,6 +951,8 @@ describe('renderWGSLFragment', () => {
 			WGSL_MORTON,
 			WGSL_FP8,
 			WGSL_QUASI,
+			WGSL_QUANTIZED,
+			WGSL_NORMALIZATION,
 		]
 		const texts = shipped.flatMap((fragment) =>
 			OPTION_SETS.map((options) => renderWGSLFragment(fragment, options)),
@@ -963,6 +973,18 @@ describe('renderWGSLFragment', () => {
 				context: { cycle: ['first', 'second', 'first'] },
 			}),
 		)
+	})
+
+	it('renders Wave W3a fragments and the packed_4x8_integer_dot_product variant of WGSL_BYTES', () => {
+		expect(renderWGSLFragment(WGSL_BYTES)).toContain('fn readUnalignedWord(')
+		expect(
+			renderWGSLFragment(WGSL_BYTES, {
+				languages: { packed_4x8_integer_dot_product: true },
+			}),
+		).toContain('unpack4xU8')
+		expect(renderWGSLFragment(WGSL_MATH)).toContain('fn finishOnlineExp(')
+		expect(renderWGSLFragment(WGSL_QUANTIZED)).toContain('fn unpackQ4KScale(')
+		expect(renderWGSLFragment(WGSL_NORMALIZATION)).toContain('fn computeNormalizationScale(')
 	})
 })
 
@@ -2240,6 +2262,154 @@ describe('sampleWGSLHalton, sampleWGSLPlastic2, and sampleWGSLSobol2', () => {
 			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
 		expect(() => computeWGSLPolar([1, 0, 0, 1], 0)).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+	})
+})
+
+describe('readWGSLUnalignedWord and unpackWGSLUnsignedBytes', () => {
+	it('reads unaligned u32 words matching DataView and unpacks unsigned bytes across all offsets', () => {
+		const words = [0, 0xffff_ffff, 0x8000_0000, 0x0123_4567, 0x89ab_cdef] as const
+		const raw = new Uint8Array(8)
+		const dv = new DataView(raw.buffer)
+		for (const low of words) {
+			for (const high of words) {
+				dv.setUint32(0, low, true)
+				dv.setUint32(4, high, true)
+				for (let offset = 0; offset < 4; offset += 1) {
+					expect(readWGSLUnalignedWord(low, high, offset)).toBe(dv.getUint32(offset, true))
+					expect(readWGSLUnalignedWord(low, high, offset + 4)).toBe(dv.getUint32(offset, true))
+				}
+			}
+		}
+		expect(readWGSLUnalignedWord(0x1234_5678, 0xffff_ffff, 0)).toBe(0x1234_5678)
+		expect(unpackWGSLUnsignedBytes(0x80ff_7f01)).toStrictEqual([1, 127, 255, 128])
+		expect(unpackWGSLUnsignedBytes(0)).toStrictEqual([0, 0, 0, 0])
+		expect(unpackWGSLUnsignedBytes(0xffff_ffff)).toStrictEqual([255, 255, 255, 255])
+
+		for (const bad of [-1, 1.5, 0x1_0000_0000, Number.NaN]) {
+			expect(() => readWGSLUnalignedWord(bad, 0, 0)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT' }),
+			)
+			expect(() => readWGSLUnalignedWord(0, bad, 0)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT' }),
+			)
+			expect(() => readWGSLUnalignedWord(0, 0, bad)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT' }),
+			)
+			expect(() => unpackWGSLUnsignedBytes(bad)).toThrow(
+				expect.objectContaining({ code: 'ARGUMENT' }),
+			)
+		}
+	})
+})
+
+describe('unpackWGSLQ4KScale, unpackWGSLQ6KQuad, and unpackWGSLQ5Code', () => {
+	it('unpacks GGML Q4_K scales, Q6_K quads across 2^24 byte triples, and Q5 codes bit-identically', () => {
+		const raw = new Uint8Array(12)
+		const dv = new DataView(raw.buffer)
+		for (let trial = 0; trial < 256; trial += 1) {
+			const w0 = (Math.imul(trial + 1, 0x9e37_79b1) ^ 0x1357_9bdf) >>> 0
+			const w1 = (Math.imul(trial + 3, 0x85eb_ca77) ^ 0x2468_ace0) >>> 0
+			const w2 = (Math.imul(trial + 7, 0xc2b2_ae3d) ^ 0xdead_beef) >>> 0
+			dv.setUint32(0, w0, true)
+			dv.setUint32(4, w1, true)
+			dv.setUint32(8, w2, true)
+			for (let part = 0; part < 16; part += 1) {
+				const p = part & 7
+				const refScale =
+					p < 4 ? (raw[p] ?? 0) & 63 : ((raw[p + 4] ?? 0) & 0xf) | (((raw[p - 4] ?? 0) >>> 6) << 4)
+				const refMin =
+					p < 4 ? (raw[p + 4] ?? 0) & 63 : ((raw[p + 4] ?? 0) >>> 4) | (((raw[p] ?? 0) >>> 6) << 4)
+				expect(unpackWGSLQ4KScale([w0, w1, w2], part)).toStrictEqual([refScale, refMin])
+			}
+		}
+
+		// Exhaustive 2^24 sweep of Q6_K byte triples against infer inline bit formula & [-32, 31] range.
+		const diffMask = new Int32Array(1)
+		const rangeViolation = new Int32Array(1)
+		for (let first = 0; first < 256; first += 1) {
+			for (let second = 0; second < 256; second += 1) {
+				for (let high = 0; high < 256; high += 1) {
+					const q = unpackWGSLQ6KQuad(first, second, high)
+					const r0 = ((first & 0xf) | ((high & 3) << 4)) - 32
+					const r1 = ((second & 0xf) | (((high >> 2) & 3) << 4)) - 32
+					const r2 = ((first >> 4) | (((high >> 4) & 3) << 4)) - 32
+					const r3 = ((second >> 4) | (((high >> 6) & 3) << 4)) - 32
+					diffMask[0] = (diffMask[0] ?? 0) | (q[0] ^ r0) | (q[1] ^ r1) | (q[2] ^ r2) | (q[3] ^ r3)
+					rangeViolation[0] =
+						(rangeViolation[0] ?? 0) |
+						Number(
+							q[0] < -32 ||
+								q[0] > 31 ||
+								q[1] < -32 ||
+								q[1] > 31 ||
+								q[2] < -32 ||
+								q[2] > 31 ||
+								q[3] < -32 ||
+								q[3] > 31,
+						)
+				}
+			}
+		}
+		expect(diffMask[0]).toBe(0)
+		expect(rangeViolation[0]).toBe(0)
+
+		// Exhaustive Q5_0/Q5_1 code extraction across 256 bytes x 32 lanes x 3 high masks.
+		const q5Diff = new Int32Array(1)
+		for (let packed = 0; packed < 256; packed += 1) {
+			for (let lane = 0; lane < 32; lane += 1) {
+				const oneHot = (1 << lane) >>> 0
+				for (const high of [0, 0xffff_ffff, oneHot]) {
+					const got = unpackWGSLQ5Code(packed, high, lane)
+					const ref =
+						lane < 16
+							? (packed & 0xf) | (((high >>> lane) << 4) & 0x10)
+							: (packed >>> 4) | ((high >>> (lane - 4)) & 0x10)
+					q5Diff[0] = (q5Diff[0] ?? 0) | (got ^ ref)
+				}
+			}
+		}
+		expect(q5Diff[0]).toBe(0)
+
+		expect(() => Reflect.apply(unpackWGSLQ4KScale, undefined, [[0, 0], 0])).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => unpackWGSLQ4KScale([0, 0, -1], 0)).toThrow(
+			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+		expect(() => unpackWGSLQ6KQuad(0, 0, -1)).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+		expect(() => unpackWGSLQ5Code(0, -1, 0)).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+})
+
+describe('computeWGSLNormalizationScale', () => {
+	it('computes normalization scale as a correctly rounded f32 oracle including IEEE-754 edge cases', () => {
+		expect(computeWGSLNormalizationScale(0, 1, 0)).toBe(Number.POSITIVE_INFINITY)
+		expect(computeWGSLNormalizationScale(-0.0, 1, 0)).toBe(Number.POSITIVE_INFINITY)
+		expect(Number.isNaN(computeWGSLNormalizationScale(-1, 1, 0))).toBe(true)
+		expect(Number.isNaN(computeWGSLNormalizationScale(Number.NaN, 1, 0))).toBe(true)
+		expect(computeWGSLNormalizationScale(1e-40, 1, 1e-12)).toBeCloseTo(1e6, 0)
+		expect(computeWGSLNormalizationScale(3e38, 1, 1e-6)).toBeGreaterThan(0)
+
+		const f32Bits = new Uint32Array(1)
+		const f32View = new Float32Array(f32Bits.buffer)
+		for (const [sq, count, eps] of [
+			[12.5, 64, 1e-6],
+			[1e-30, 8, 1e-12],
+			[1e20, 1024, 1e-5],
+			[1, 1, 0],
+		] as const) {
+			const got = computeWGSLNormalizationScale(sq, count, eps)
+			const oracle = Math.fround(1 / Math.sqrt(sq / count + eps))
+			f32View[0] = got
+			const gotBits = f32Bits[0] ?? 0
+			f32View[0] = oracle
+			const oracleBits = f32Bits[0] ?? 0
+			expect(Math.abs(gotBits - oracleBits)).toBeLessThanOrEqual(2)
+		}
+
+		expect(() => Reflect.apply(computeWGSLNormalizationScale, undefined, ['1', 1, 1e-6])).toThrow(
 			expect.objectContaining({ code: 'ARGUMENT' }),
 		)
 	})

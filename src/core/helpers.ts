@@ -2321,3 +2321,245 @@ export function computeWGSLPolar(matrix: readonly number[], stages = 7): readonl
 	}
 	return Object.freeze(cur)
 }
+
+/**
+ * Reads a little-endian unaligned 32-bit word spanning `low` and `high` at byte `offset`, as `readUnalignedWord` in `WGSL_BYTES` does.
+ *
+ * @remarks
+ * Uses `((high << (31 - shift)) << 1)` so byte offset `0` drops `high` without JavaScript/WGSL
+ * 5-bit shift-count masking bugs. Thrown with code `ARGUMENT` when any argument is not an unsigned
+ * 32-bit safe integer (`0..0xffffffff`).
+ *
+ * @param low - Aligned lower `u32` word
+ * @param high - Aligned upper `u32` word immediately following `low`
+ * @param offset - Byte offset (masked `& 3` internally)
+ * @returns The unaligned unsigned 32-bit word (`0..0xffffffff`)
+ *
+ * @example
+ * ```ts
+ * readWGSLUnalignedWord(0x04030201, 0x08070605, 1) // 0x05040302
+ * ```
+ */
+export function readWGSLUnalignedWord(low: number, high: number, offset: number): number {
+	if (
+		!isSafeInteger(low) ||
+		low < 0 ||
+		low > 0xffff_ffff ||
+		!isSafeInteger(high) ||
+		high < 0 ||
+		high > 0xffff_ffff ||
+		!isSafeInteger(offset) ||
+		offset < 0 ||
+		offset > 0xffff_ffff
+	) {
+		throw new WGSLError(
+			`An unaligned word read expects unsigned 32-bit integers; received (${preview(low)}, ${preview(high)}, ${preview(offset)}).`,
+			{ code: 'ARGUMENT', context: { low, high, offset } },
+		)
+	}
+	const shift = (offset & 3) * 8
+	return ((low >>> shift) | ((high << (31 - shift)) << 1)) >>> 0
+}
+
+/**
+ * Unpacks the 4 bytes of a `u32` word as unsigned integers, as `unpackUnsignedBytes` in `WGSL_BYTES` does.
+ *
+ * @remarks
+ * Byte 0, the lowest, comes first. Thrown with code `ARGUMENT` when `word` is not an integer from
+ * `0` to `0xffffffff`.
+ *
+ * @param word - The packed word
+ * @returns The 4 unsigned bytes, each from `0` to `255`, frozen
+ *
+ * @example
+ * ```ts
+ * unpackWGSLUnsignedBytes(0x80ff_7f01) // [1, 127, 255, 128]
+ * ```
+ */
+export function unpackWGSLUnsignedBytes(word: number): readonly [number, number, number, number] {
+	if (!isSafeInteger(word) || word < 0 || word > 0xffff_ffff) {
+		throw new WGSLError(
+			`A packed word must be an integer from 0 to 0xffffffff; received ${preview(word)}.`,
+			{ code: 'ARGUMENT', context: { word } },
+		)
+	}
+	return Object.freeze([
+		word & 0xff,
+		(word >>> 8) & 0xff,
+		(word >>> 16) & 0xff,
+		word >>> 24,
+	] as const)
+}
+
+/**
+ * Unpacks one `(scale, minimum)` 6-bit integer code pair from a GGML `Q4_K` 12-byte scale table, as `unpackQ4KScale` in `WGSL_QUANTIZED` does.
+ *
+ * @remarks
+ * Implements GGML `Q4_K` super-block scale and minimum bit packing (`get_scale_min_k4`) over three
+ * little-endian `u32` words for sub-block index `part & 7`. Thrown with code `ARGUMENT` when
+ * `words` is not a 3-element `u32` tuple or `part` is not an unsigned 32-bit integer.
+ *
+ * @param words - Three little-endian `u32` words holding the 12-byte GGML `Q4_K` scale block
+ * @param part - Sub-block index (`0..7`, masked `& 7` internally)
+ * @returns Frozen `[scale, minimum]` integer pair, each in `0..63`
+ *
+ * @example
+ * ```ts
+ * unpackWGSLQ4KScale([0x04030201, 0x08070605, 0], 0) // [1, 5]
+ * ```
+ */
+export function unpackWGSLQ4KScale(
+	words: readonly [number, number, number],
+	part: number,
+): readonly [number, number] {
+	if (
+		!isArray(words) ||
+		words.length !== 3 ||
+		!words.every((word) => isSafeInteger(word) && word >= 0 && word <= 0xffff_ffff) ||
+		!isSafeInteger(part) ||
+		part < 0 ||
+		part > 0xffff_ffff
+	) {
+		throw new WGSLError(
+			`A GGML Q4_K scale unpack requires a 3-word u32 tuple and a u32 part index; received (${preview(words)}, ${preview(part)}).`,
+			{ code: 'ARGUMENT', context: { words, part } },
+		)
+	}
+	const [low, middle, rest] = words
+	const index = part & 7
+	if (index < 4) {
+		const shift = index * 8
+		return Object.freeze([(low >>> shift) & 63, (middle >>> shift) & 63] as const)
+	}
+	const shift = (index - 4) * 8
+	const pair = (rest >>> shift) & 0xff
+	return Object.freeze([
+		(pair & 0xf) | (((low >>> (shift + 6)) & 3) << 4),
+		(pair >>> 4) | (((middle >>> (shift + 6)) & 3) << 4),
+	] as const)
+}
+
+/**
+ * Unpacks four signed 6-bit integer weight codes (offset by `-32`) from GGML `Q6_K` low-nibble and upper-bit bytes, as `unpackQ6KQuad` in `WGSL_QUANTIZED` does.
+ *
+ * @remarks
+ * Implements GGML `Q6_K` 6-bit reconstruction across one lane byte pair `(first, second)` and one
+ * shared `high` bit byte, masking each input to 8 bits and subtracting `32`. Thrown with code
+ * `ARGUMENT` when any input is not an unsigned 32-bit integer.
+ *
+ * @param first - First low-nibble `ql` byte
+ * @param second - Second low-nibble `ql` byte (`+32` stride)
+ * @param high - Shared 2-bit upper `qh` byte
+ * @returns Frozen 4-tuple of signed codes in `-32..31`
+ *
+ * @example
+ * ```ts
+ * unpackWGSLQ6KQuad(0, 0, 0) // [-32, -32, -32, -32]
+ * ```
+ */
+export function unpackWGSLQ6KQuad(
+	first: number,
+	second: number,
+	high: number,
+): readonly [number, number, number, number] {
+	if (
+		!isSafeInteger(first) ||
+		first < 0 ||
+		first > 0xffff_ffff ||
+		!isSafeInteger(second) ||
+		second < 0 ||
+		second > 0xffff_ffff ||
+		!isSafeInteger(high) ||
+		high < 0 ||
+		high > 0xffff_ffff
+	) {
+		throw new WGSLError(
+			`A GGML Q6_K quad unpack expects unsigned 32-bit integers; received (${preview(first)}, ${preview(second)}, ${preview(high)}).`,
+			{ code: 'ARGUMENT', context: { first, second, high } },
+		)
+	}
+	const low0 = first & 0xff
+	const low1 = second & 0xff
+	const upper = high & 0xff
+	return Object.freeze([
+		((low0 & 0xf) | ((upper & 3) << 4)) - 32,
+		((low1 & 0xf) | (((upper >>> 2) & 3) << 4)) - 32,
+		((low0 >>> 4) | (((upper >>> 4) & 3) << 4)) - 32,
+		((low1 >>> 4) | (((upper >>> 6) & 3) << 4)) - 32,
+	] as const)
+}
+
+/**
+ * Extracts one 5-bit unsigned quant code (`0..31`) from GGML `Q5_0`/`Q5_1` packed nibble and high-bit words, as `unpackQ5Code` in `WGSL_QUANTIZED` does.
+ *
+ * @remarks
+ * Combines the lower nibble (`lane & 31 < 16`) or upper nibble of `packed & 0xff` with bit `lane & 31`
+ * of `high` shifted to bit `4`. Thrown with code `ARGUMENT` when any argument is not an unsigned
+ * 32-bit integer.
+ *
+ * @param packed - Packed `qs` byte carrying low and high nibbles
+ * @param high - Packed 32-bit `qh` fifth-bit word
+ * @param lane - Element index inside the 32-weight block (`0..31`, masked `& 31` internally)
+ * @returns Unsigned 5-bit code in `0..31`
+ *
+ * @example
+ * ```ts
+ * unpackWGSLQ5Code(0x25, 1, 0) // 21
+ * ```
+ */
+export function unpackWGSLQ5Code(packed: number, high: number, lane: number): number {
+	if (
+		!isSafeInteger(packed) ||
+		packed < 0 ||
+		packed > 0xffff_ffff ||
+		!isSafeInteger(high) ||
+		high < 0 ||
+		high > 0xffff_ffff ||
+		!isSafeInteger(lane) ||
+		lane < 0 ||
+		lane > 0xffff_ffff
+	) {
+		throw new WGSLError(
+			`A GGML Q5 code unpack expects unsigned 32-bit integers; received (${preview(packed)}, ${preview(high)}, ${preview(lane)}).`,
+			{ code: 'ARGUMENT', context: { packed, high, lane } },
+		)
+	}
+	const index = lane & 31
+	const byte = packed & 0xff
+	const nibble = index < 16 ? byte & 0xf : byte >>> 4
+	const bit = ((high >>> index) & 1) << 4
+	return nibble | bit
+}
+
+/**
+ * Computes a correctly rounded IEEE single-precision inverse-root-mean-square scale factor; GPU `inverseSqrt` in `WGSL_NORMALIZATION` agrees within `2` ULP.
+ *
+ * @remarks
+ * Evaluates `Math.fround(1 / Math.sqrt(Math.fround(mean + Math.fround(epsilon))))` where `mean = Math.fround(Math.fround(square) / Math.fround(count))`,
+ * taking the reciprocal before single-precision rounding so the oracle stays within `0.5` ULP of exact and GPU `inverseSqrt` agrees within `2` ULP.
+ * Thrown with code `ARGUMENT` when any argument is not a number.
+ *
+ * @param square - Sum of squared elements
+ * @param count - Divisor count (`width` for RMS/LayerNorm, `1` for unit L2 normalization)
+ * @param epsilon - Numerical stability floor added after division
+ * @returns The `f32` inverse scale factor
+ *
+ * @example
+ * ```ts
+ * computeWGSLNormalizationScale(4, 4, 0) // 1
+ * ```
+ */
+export function computeWGSLNormalizationScale(
+	square: number,
+	count: number,
+	epsilon: number,
+): number {
+	if (!isNumber(square) || !isNumber(count) || !isNumber(epsilon)) {
+		throw new WGSLError(
+			`Normalization scale expects numeric inputs; received (${preview(square)}, ${preview(count)}, ${preview(epsilon)}).`,
+			{ code: 'ARGUMENT', context: { square, count, epsilon } },
+		)
+	}
+	const mean = Math.fround(Math.fround(square) / Math.fround(count))
+	return Math.fround(1 / Math.sqrt(Math.fround(mean + Math.fround(epsilon))))
+}

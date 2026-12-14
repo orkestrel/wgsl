@@ -553,11 +553,13 @@ export const WGSL_HALF: WGSLFragment = Object.freeze({
  * Holds the fragment that reads, writes, and takes dot products of bytes, nibbles, and halves packed in a `u32` word.
  *
  * @remarks
- * Declares `signByte`, `readWordByte`, `readWordHalf`, `unpackSignedBytes`, `packSignedBytes`,
- * `unpackSignedNibbles`, `unpackUnsignedNibbles`, `packNibbles`, `dotSignedBytes`, and
- * `dotUnsignedBytes`. The `packed_4x8_integer_dot_product` variant delegates `dotSignedBytes` and
- * `dotUnsignedBytes` to `dot4I8Packed` and `dot4U8Packed` with bit-identical (`exact`) results.
- * `unpackWGSLBytes` and `packWGSLBytes` are its TypeScript twins.
+ * Declares `signByte`, `readWordByte`, `readWordHalf`, `readUnalignedWord`, `unpackSignedBytes`,
+ * `unpackUnsignedBytes`, `packSignedBytes`, `unpackSignedNibbles`, `unpackUnsignedNibbles`,
+ * `packNibbles`, `dotSignedBytes`, and `dotUnsignedBytes`. The `packed_4x8_integer_dot_product`
+ * variant delegates `unpackSignedBytes`, `unpackUnsignedBytes`, `dotSignedBytes`, and
+ * `dotUnsignedBytes` to `unpack4xI8`, `unpack4xU8`, `dot4I8Packed`, and `dot4U8Packed` with
+ * bit-identical (`exact`) results. `readWGSLUnalignedWord`, `unpackWGSLBytes`,
+ * `unpackWGSLUnsignedBytes`, and `packWGSLBytes` are its TypeScript twins.
  *
  * @example
  * ```ts
@@ -579,9 +581,18 @@ export const WGSL_BYTES: WGSLFragment = Object.freeze({
 		'\treturn (word >> ((lane & 1u) * 16u)) & 0xffffu;',
 		'}',
 		'',
+		'fn readUnalignedWord(low: u32, high: u32, offset: u32) -> u32 {',
+		'\tlet shift = (offset & 3u) * 8u;',
+		'\treturn (low >> shift) | ((high << (31u - shift)) << 1u);',
+		'}',
+		'',
 		'fn unpackSignedBytes(word: u32) -> vec4i {',
 		'\tlet spread = vec4u(word << 24u, word << 16u, word << 8u, word);',
 		'\treturn bitcast<vec4i>(spread) >> vec4u(24u);',
+		'}',
+		'',
+		'fn unpackUnsignedBytes(word: u32) -> vec4u {',
+		'\treturn vec4u(word & 0xffu, (word >> 8u) & 0xffu, (word >> 16u) & 0xffu, word >> 24u);',
 		'}',
 		'',
 		'fn packSignedBytes(quad: vec4i) -> u32 {',
@@ -632,9 +643,17 @@ export const WGSL_BYTES: WGSLFragment = Object.freeze({
 				'\treturn (word >> ((lane & 1u) * 16u)) & 0xffffu;',
 				'}',
 				'',
+				'fn readUnalignedWord(low: u32, high: u32, offset: u32) -> u32 {',
+				'\tlet shift = (offset & 3u) * 8u;',
+				'\treturn (low >> shift) | ((high << (31u - shift)) << 1u);',
+				'}',
+				'',
 				'fn unpackSignedBytes(word: u32) -> vec4i {',
-				'\tlet spread = vec4u(word << 24u, word << 16u, word << 8u, word);',
-				'\treturn bitcast<vec4i>(spread) >> vec4u(24u);',
+				'\treturn unpack4xI8(word);',
+				'}',
+				'',
+				'fn unpackUnsignedBytes(word: u32) -> vec4u {',
+				'\treturn unpack4xU8(word);',
 				'}',
 				'',
 				'fn packSignedBytes(quad: vec4i) -> u32 {',
@@ -782,7 +801,7 @@ export const WGSL_FLOAT: WGSLFragment = Object.freeze({
  * Holds the fragment of numerically stable scalar elementary helpers and streaming log-sum-exp and Euclidean norm monoids.
  *
  * @remarks
- * Declares `OnlineExp` (`emptyOnlineExp`, `pushOnlineExp`, `mergeOnlineExp`), `OnlineNorm`
+ * Declares `OnlineExp` (`emptyOnlineExp`, `pushOnlineExp`, `mergeOnlineExp`, `finishOnlineExp`), `OnlineNorm`
  * (`emptyOnlineNorm`, `pushOnlineNorm`, `mergeOnlineNorm`, `finishOnlineNorm`), and the pure scalar
  * helpers `computeLogOnePlus`, `computeExpMinusOne`, `computeHypot`, `computeLogAddExp`,
  * `computeLogOneMinusExp`, `computeSigmoid`, and `computeSoftplus`.
@@ -917,6 +936,10 @@ export const WGSL_MATH: WGSLFragment = Object.freeze({
 		'\tlet decay = exp(-abs(left.peak - right.peak));',
 		'\tlet mass = select(left.mass + right.mass * decay, left.mass * decay + right.mass, right.peak > left.peak);',
 		'\treturn OnlineExp(peak, mass);',
+		'}',
+		'',
+		'fn finishOnlineExp(state: OnlineExp) -> f32 {',
+		'\treturn state.peak + log(state.mass);',
 		'}',
 		'',
 		'fn emptyOnlineNorm() -> OnlineNorm {',
@@ -4032,6 +4055,94 @@ export const WGSL_POLAR: WGSLFragment = Object.freeze({
 				].join('\n'),
 			]
 		}),
+	].join('\n'),
+	uses: Object.freeze([]),
+	variants: Object.freeze([]),
+})
+
+/**
+ * Holds the fragment that unpacks integer weight and scale codes from GGML `Q4_K`, `Q6_K`, and `Q5_0`/`Q5_1` quantized blocks.
+ *
+ * @remarks
+ * Declares `uses: []`, executes `0` `fma()` calls, takes neither `Invocation` nor `Dispatch`, and
+ * declares no workgroup storage. Provides `unpackQ4KScale` (masking `part & 7u` so shifts never
+ * exceed `30` bits), `unpackQ6KQuad` (masking byte inputs with `& 0xffu` and offsetting 6-bit codes
+ * by `-32`), and `unpackQ5Code` (masking `lane & 31u` and `packed & 0xffu`). `unpackWGSLQ4KScale`,
+ * `unpackWGSLQ6KQuad`, and `unpackWGSLQ5Code` are its TypeScript twins.
+ *
+ * @example
+ * ```ts
+ * WGSL_QUANTIZED.name // 'quantized'
+ * ```
+ */
+export const WGSL_QUANTIZED: WGSLFragment = Object.freeze({
+	name: 'quantized',
+	source: [
+		'fn unpackQ4KScale(words: vec3u, part: u32) -> vec2u {',
+		'\tlet index = part & 7u;',
+		'\tif (index < 4u) {',
+		'\t\tlet shift = index * 8u;',
+		'\t\treturn vec2u((words.x >> shift) & 63u, (words.y >> shift) & 63u);',
+		'\t}',
+		'\tlet shift = (index - 4u) * 8u;',
+		'\tlet pair = (words.z >> shift) & 0xffu;',
+		'\treturn vec2u(',
+		'\t\t(pair & 0xfu) | (((words.x >> (shift + 6u)) & 3u) << 4u),',
+		'\t\t(pair >> 4u) | (((words.y >> (shift + 6u)) & 3u) << 4u),',
+		'\t);',
+		'}',
+		'',
+		'fn unpackQ6KQuad(first: u32, second: u32, high: u32) -> vec4i {',
+		'\tlet low0 = first & 0xffu;',
+		'\tlet low1 = second & 0xffu;',
+		'\tlet upper = high & 0xffu;',
+		'\treturn vec4i(',
+		'\t\ti32((low0 & 0xfu) | ((upper & 3u) << 4u)) - 32,',
+		'\t\ti32((low1 & 0xfu) | (((upper >> 2u) & 3u) << 4u)) - 32,',
+		'\t\ti32((low0 >> 4u) | (((upper >> 4u) & 3u) << 4u)) - 32,',
+		'\t\ti32((low1 >> 4u) | (((upper >> 6u) & 3u) << 4u)) - 32,',
+		'\t);',
+		'}',
+		'',
+		'fn unpackQ5Code(packed: u32, high: u32, lane: u32) -> u32 {',
+		'\tlet index = lane & 31u;',
+		'\tlet byte = packed & 0xffu;',
+		'\tlet nibble = select(byte >> 4u, byte & 0xfu, index < 16u);',
+		'\tlet bit = ((high >> index) & 1u) << 4u;',
+		'\treturn nibble | bit;',
+		'}',
+	].join('\n'),
+	uses: Object.freeze([]),
+	variants: Object.freeze([]),
+})
+
+/**
+ * Holds the fragment of scalar inverse-root-mean-square scale and unit or root-mean-square (RMS) normalization backward helpers.
+ *
+ * @remarks
+ * Declares `uses: []`, executes `0` `fma()` calls, takes neither `Invocation` nor `Dispatch`, and
+ * declares no workgroup storage. Provides `computeNormalizationScale` (`inverseSqrt` directly;
+ * `computeWGSLNormalizationScale` is its correctly rounded oracle agreeing within `2` ULP) and
+ * `computeNormalizationGradient` (`scale * (gradient - value * projection)`). Under the
+ * `projection` contract, RMS backward supplies `(scale * scale / count) * sum(gain * dy * x)`
+ * whereas unit (L2) normalization backward supplies `sum(y * dy)` with `count = 1.0` passed to
+ * `computeNormalizationScale`.
+ *
+ * @example
+ * ```ts
+ * WGSL_NORMALIZATION.name // 'normalization'
+ * ```
+ */
+export const WGSL_NORMALIZATION: WGSLFragment = Object.freeze({
+	name: 'normalization',
+	source: [
+		'fn computeNormalizationScale(square: f32, count: f32, epsilon: f32) -> f32 {',
+		'\treturn inverseSqrt(square / count + epsilon);',
+		'}',
+		'',
+		'fn computeNormalizationGradient(gradient: f32, value: f32, scale: f32, projection: f32) -> f32 {',
+		'\treturn scale * (gradient - value * projection);',
+		'}',
 	].join('\n'),
 	uses: Object.freeze([]),
 	variants: Object.freeze([]),

@@ -77,8 +77,10 @@ import {
 	WGSL_MATRIX,
 	WGSL_MONOIDS,
 	WGSL_MORTON,
+	WGSL_NORMALIZATION,
 	WGSL_ORDER,
 	WGSL_POLAR,
+	WGSL_QUANTIZED,
 	WGSL_QUASI,
 	WGSL_QUATERNION,
 	WGSL_RANDOM,
@@ -91,6 +93,12 @@ import {
 	WGSL_USAGE,
 	WGSL_WELFORD,
 	WGSL_WORKGROUPS,
+	computeWGSLNormalizationScale,
+	readWGSLUnalignedWord,
+	unpackWGSLQ4KScale,
+	unpackWGSLQ5Code,
+	unpackWGSLQ6KQuad,
+	unpackWGSLUnsignedBytes,
 	widenWGSLBFloat,
 	widenWGSLE4M3,
 	widenWGSLE5M2,
@@ -7749,6 +7757,300 @@ describe('Dawn execution', () => {
 				expect(Math.abs((bf[192 + rl] ?? 0) - rev.shift)).toBeLessThan(1e-4)
 				expect(Math.abs((sf[192 + rl] ?? 0) - rev.shift)).toBeLessThan(1e-4)
 				rev = computeWGSLDecay(rev, { decay: rd, shift: rs })
+			}
+		})
+
+		it.for([false, true] as const)(
+			'executes WGSL_BYTES unaligned bridge and unsigned/signed unpack across 65K sweep (packed4x8=%s)',
+			async (packed4x8, { skip }) => {
+				const { page, adapter } = await DAWN_SUITE.host
+				skip(
+					packed4x8 && !adapter.languages.includes('packed_4x8_integer_dot_product'),
+					'adapter lacks packed_4x8_integer_dot_product',
+				)
+				const shape = createWGSLStruct('Shape', { last: 'u32' })
+				const endWords = [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0x0102_0304] as const
+				const prog = createWGSLProgram({
+					name: 'w3aBytesDawn',
+					entry: {
+						name: 'main',
+						size: [64, 1, 1],
+						source: [
+							'\tlet idx = dispatch.workgroup_id.x * 64u + invocation.local_invocation_index;',
+							'\tlet low = (idx * 0x9e3779b1u) ^ 0x13579bdfu;',
+							'\tlet high = (idx * 0x85ebca77u) ^ 0xffffffffu;',
+							'\tlet off = idx & 3u;',
+							'\tlet bridged = readUnalignedWord(low, high, off);',
+							'\tlet uq = unpackUnsignedBytes(bridged);',
+							'\tlet sq = unpackSignedBytes(bridged);',
+							'\tlet endIdx = min(idx & 3u, shape.last);',
+							'\tlet endWord = readUnalignedWord(tail[endIdx], tail[min(endIdx + 1u, shape.last)], 0u);',
+							'\tout[idx * 4u] = bridged;',
+							'\tout[idx * 4u + 1u] = uq.x | (uq.y << 8u) | (uq.z << 16u) | (uq.w << 24u);',
+							'\tout[idx * 4u + 2u] = packSignedBytes(sq);',
+							'\tout[idx * 4u + 3u] = select(endWord, 1u, readUnalignedWord(low, 0xffffffffu, 0u) != low);',
+						].join('\n'),
+					},
+					slots: {
+						tail: { access: 'read', element: 'u32' },
+						out: { access: 'read_write', element: 'u32' },
+					},
+					uniform: { name: 'shape', struct: shape },
+					uses: [WGSL_BYTES],
+				})
+				const outCount = 65_536 * 4
+				const runRes = await evaluateDawnProgram(page, {
+					program: prog,
+					options: { languages: packed4x8 ? ['packed_4x8_integer_dot_product'] : [] },
+					buffers: [
+						{ size: endWords.length * 4, words: [...endWords] },
+						{ size: outCount * 4, words: [] },
+					],
+					slots: {
+						tail: { buffer: 0, offset: 0, size: endWords.length * 4 },
+						out: { buffer: 1, offset: 0, size: outCount * 4 },
+					},
+					batches: [
+						{
+							steps: [{ values: { last: 3 }, grid: [1024, 1, 1] }],
+							reads: [{ buffer: 1, offset: 0, count: outCount }],
+						},
+					],
+				})
+				expect(runRes.failure).toBeUndefined()
+				const bWords = requireValue(runRes.batches[0]?.reads[0])
+				const mismatch = new Uint32Array(1)
+				for (let idx = 0; idx < 65_536; idx += 1) {
+					const low = (Math.imul(idx, 0x9e37_79b1) ^ 0x1357_9bdf) >>> 0
+					const high = (Math.imul(idx, 0x85eb_ca77) ^ 0xffff_ffff) >>> 0
+					const expBridged = readWGSLUnalignedWord(low, high, idx & 3)
+					const expUnsigned = unpackWGSLUnsignedBytes(expBridged)
+					const expUWord =
+						((expUnsigned[0] ?? 0) |
+							((expUnsigned[1] ?? 0) << 8) |
+							((expUnsigned[2] ?? 0) << 16) |
+							((expUnsigned[3] ?? 0) << 24)) >>>
+						0
+					const expSigned = unpackWGSLBytes(expBridged)
+					const expSWord =
+						(((expSigned[0] ?? 0) & 0xff) |
+							(((expSigned[1] ?? 0) & 0xff) << 8) |
+							(((expSigned[2] ?? 0) & 0xff) << 16) |
+							(((expSigned[3] ?? 0) & 0xff) << 24)) >>>
+						0
+					const expEndWord = endWords[idx & 3] ?? 0
+					mismatch[0] =
+						(mismatch[0] ?? 0) |
+						((bWords[idx * 4] ?? 0) ^ expBridged) |
+						((bWords[idx * 4 + 1] ?? 0) ^ expUWord) |
+						((bWords[idx * 4 + 2] ?? 0) ^ expSWord) |
+						((bWords[idx * 4 + 3] ?? 0) ^ expEndWord)
+				}
+				expect(mismatch[0]).toBe(0)
+			},
+		)
+
+		it('executes WGSL_QUANTIZED over 65K sweep matching TS twins and text-equivalent inline WGSL', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const prog = createWGSLProgram({
+				name: 'w3aQuantizedDawn',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet idx = dispatch.workgroup_id.x * 64u + invocation.local_invocation_index;',
+						'\tlet w0 = (idx * 0x9e3779b1u) ^ 0x13579bdfu;',
+						'\tlet w1 = (idx * 0x85ebca77u) ^ 0x2468ace0u;',
+						'\tlet w2 = (idx * 0xc2b2ae3du) ^ 0xdeadbeefu;',
+						'\tlet part = idx & 7u;',
+						'\tlet q4 = unpackQ4KScale(vec3u(w0, w1, w2), part);',
+						'\tvar refQ4: vec2u;',
+						'\tif (part < 4u) {',
+						'\t\tlet s = part * 8u;',
+						'\t\trefQ4 = vec2u((w0 >> s) & 63u, (w1 >> s) & 63u);',
+						'\t} else {',
+						'\t\tlet s = (part - 4u) * 8u;',
+						'\t\tlet pr = (w2 >> s) & 0xffu;',
+						'\t\trefQ4 = vec2u((pr & 0xfu) | (((w0 >> (s + 6u)) & 3u) << 4u), (pr >> 4u) | (((w1 >> (s + 6u)) & 3u) << 4u));',
+						'\t}',
+						'\tlet b0 = w0 & 0xffu;',
+						'\tlet b1 = (w0 >> 8u) & 0xffu;',
+						'\tlet bh = w1 & 0xffu;',
+						'\tlet q6 = unpackQ6KQuad(b0, b1, bh);',
+						'\tlet rq0 = i32((b0 & 0xfu) | ((bh & 3u) << 4u)) - 32;',
+						'\tlet rq1 = i32((b1 & 0xfu) | (((bh >> 2u) & 3u) << 4u)) - 32;',
+						'\tlet rq2 = i32((b0 >> 4u) | (((bh >> 4u) & 3u) << 4u)) - 32;',
+						'\tlet rq3 = i32((b1 >> 4u) | (((bh >> 6u) & 3u) << 4u)) - 32;',
+						'\tlet lane = idx & 31u;',
+						'\tlet q5 = unpackQ5Code(b0, w2, lane);',
+						'\tlet refQ5 = select((b0 >> 4u) | ((w2 >> (lane - 4u)) & 0x10u), (b0 & 0xfu) | (((w2 >> lane) << 4u) & 0x10u), lane < 16u);',
+						'\tlet diff = select(0u, 1u, any(q4 != refQ4) || any(q6 != vec4i(rq0, rq1, rq2, rq3)) || q5 != refQ5);',
+						'\tout[idx * 4u] = q4.x | (q4.y << 8u) | (q5 << 16u);',
+						'\tout[idx * 4u + 1u] = u32(q6.x + 32) | (u32(q6.y + 32) << 8u) | (u32(q6.z + 32) << 16u) | (u32(q6.w + 32) << 24u);',
+						'\tout[idx * 4u + 2u] = diff;',
+						'\tout[idx * 4u + 3u] = 0u;',
+					].join('\n'),
+				},
+				slots: { out: { access: 'read_write', element: 'u32' } },
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_QUANTIZED],
+			})
+			const outCount = 65_536 * 4
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [{ size: outCount * 4, words: [] }],
+				slots: { out: { buffer: 0, offset: 0, size: outCount * 4 } },
+				batches: [
+					{
+						steps: [{ values: { count: 65_536 }, grid: [1024, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: outCount }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			const words = requireValue(res.batches[0]?.reads[0])
+			const mismatch = new Uint32Array(1)
+			for (let idx = 0; idx < 65_536; idx += 1) {
+				const w0 = (Math.imul(idx, 0x9e37_79b1) ^ 0x1357_9bdf) >>> 0
+				const w1 = (Math.imul(idx, 0x85eb_ca77) ^ 0x2468_ace0) >>> 0
+				const w2 = (Math.imul(idx, 0xc2b2_ae3d) ^ 0xdead_beef) >>> 0
+				const q4 = unpackWGSLQ4KScale([w0, w1, w2], idx & 7)
+				const q5 = unpackWGSLQ5Code(w0 & 0xff, w2, idx & 31)
+				const q6 = unpackWGSLQ6KQuad(w0 & 0xff, (w0 >>> 8) & 0xff, w1 & 0xff)
+				const p0 = ((q4[0] ?? 0) | ((q4[1] ?? 0) << 8) | (q5 << 16)) >>> 0
+				const p1 =
+					(((q6[0] ?? 0) + 32) |
+						(((q6[1] ?? 0) + 32) << 8) |
+						(((q6[2] ?? 0) + 32) << 16) |
+						(((q6[3] ?? 0) + 32) << 24)) >>>
+					0
+				mismatch[0] =
+					(mismatch[0] ?? 0) |
+					((words[idx * 4] ?? 0) ^ p0) |
+					((words[idx * 4 + 1] ?? 0) ^ p1) |
+					(words[idx * 4 + 2] ?? 0)
+			}
+			expect(mismatch[0]).toBe(0)
+		})
+
+		it('executes finishOnlineExp, mergeOnlineExp, and WGSL_NORMALIZATION matching text-equivalent inline WGSL and <= 2 ULP oracle', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			// [prevMaxBits, prevSumBits, newPeakBits, newSumBits, sqBits, cntBits, epsBits, gradBits, valBits, projBits]
+			const cases = [
+				// Normal + prevSum=0 + equal peaks + -3.4028234663852886e38 + Inf + NaN (positive-domain normalization inputs)
+				[-2.0, 0.0, 1.5, 2.25, 12.5, 64.0, 1e-6, 0.75, -0.5, 0.25],
+				[3.0, 1.5, 3.0, 2.5, 1e-20, 8.0, 1e-12, -1.25, 0.25, -0.5],
+				[-3.4028234663852886e38, 0.0, 0.0, 1.0, 1e20, 1024.0, 1e-5, 2.0, 1.5, 0.125],
+				[Number.POSITIVE_INFINITY, 1.0, 2.0, 1.0, 4.0, 4.0, 0.0, 1.0, 0.5, 0.25],
+				[
+					Number.NEGATIVE_INFINITY,
+					0.0,
+					Number.NEGATIVE_INFINITY,
+					0.0,
+					0.0,
+					1.0,
+					1e-12,
+					0.0,
+					0.0,
+					0.0,
+				],
+				[Number.NaN, 1.0, 1.0, 1.0, 1e-38, 1.0, 1e-6, 1.0, 0.5, 0.25],
+			] as const
+			const inWords = Array.from(new Uint32Array(new Float32Array(cases.flat()).buffer))
+			const outCount = cases.length * 6
+			const prog = createWGSLProgram({
+				name: 'w3aMathNormDawn',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet idx = invocation.local_invocation_index;',
+						'\tif (idx >= shape.count) { return; }',
+						'\tlet b = idx * 10u;',
+						'\tlet pMax = bitcast<f32>(inputs[b]);',
+						'\tlet pSum = bitcast<f32>(inputs[b + 1u]);',
+						'\tlet nPeak = bitcast<f32>(inputs[b + 2u]);',
+						'\tlet nSum = bitcast<f32>(inputs[b + 3u]);',
+						'\tlet merged = mergeOnlineExp(OnlineExp(pMax, pSum), OnlineExp(nPeak, nSum));',
+						'\tvar refMax = nPeak;',
+						'\tvar refSum = nSum;',
+						'\tif (pSum > 0.0) {',
+						'\t\tif (nSum <= 0.0) {',
+						'\t\t\trefMax = pMax; refSum = pSum;',
+						'\t\t} else if (pMax > nPeak) {',
+						'\t\t\trefMax = pMax; refSum = pSum + nSum * exp(nPeak - pMax);',
+						'\t\t} else {',
+						'\t\t\trefMax = nPeak; refSum = nSum + pSum * exp(pMax - nPeak);',
+						'\t\t}',
+						'\t}',
+						'\tlet fin = finishOnlineExp(merged);',
+						'\tlet refFin = refMax + log(refSum);',
+						'\tlet sq = bitcast<f32>(inputs[b + 4u]);',
+						'\tlet cnt = bitcast<f32>(inputs[b + 5u]);',
+						'\tlet eps = bitcast<f32>(inputs[b + 6u]);',
+						'\tlet grad = bitcast<f32>(inputs[b + 7u]);',
+						'\tlet val = bitcast<f32>(inputs[b + 8u]);',
+						'\tlet proj = bitcast<f32>(inputs[b + 9u]);',
+						'\tlet sc = computeNormalizationScale(sq, cnt, eps);',
+						'\tlet refSc = inverseSqrt(sq / cnt + eps);',
+						'\tlet gr = computeNormalizationGradient(grad, val, sc, proj);',
+						'\tlet refGr = refSc * (grad - val * proj);',
+						'\tout[idx * 6u] = bitcast<u32>(fin);',
+						'\tout[idx * 6u + 1u] = bitcast<u32>(refFin);',
+						'\tout[idx * 6u + 2u] = bitcast<u32>(merged.mass);',
+						'\tout[idx * 6u + 3u] = bitcast<u32>(refSum);',
+						'\tout[idx * 6u + 4u] = bitcast<u32>(sc);',
+						'\tout[idx * 6u + 5u] = select(1u, 0u, bitcast<u32>(sc) == bitcast<u32>(refSc) && bitcast<u32>(gr) == bitcast<u32>(refGr));',
+					].join('\n'),
+				},
+				slots: {
+					inputs: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_MATH, WGSL_NORMALIZATION],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: inWords.length * 4, words: inWords },
+					{ size: outCount * 4, words: [] },
+				],
+				slots: {
+					inputs: { buffer: 0, offset: 0, size: inWords.length * 4 },
+					out: { buffer: 1, offset: 0, size: outCount * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: cases.length }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: outCount }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			const words = requireValue(res.batches[0]?.reads[0])
+			const floats = computeWGSLFloats(words)
+			for (let rowIdx = 0; rowIdx < cases.length; rowIdx += 1) {
+				const row = requireValue(cases[rowIdx])
+				const finBits = words[rowIdx * 6] ?? 0
+				const refFinBits = words[rowIdx * 6 + 1] ?? 0
+				const massBits = words[rowIdx * 6 + 2] ?? 0
+				const refSumBits = words[rowIdx * 6 + 3] ?? 0
+				const scBits = words[rowIdx * 6 + 4] ?? 0
+				const normMismatch = words[rowIdx * 6 + 5] ?? 1
+				const finVal = floats[rowIdx * 6] ?? Number.NaN
+				const refFinVal = floats[rowIdx * 6 + 1] ?? Number.NaN
+				expect(Number.isNaN(finVal) ? Number.isNaN(refFinVal) : finBits === refFinBits).toBe(true)
+				const massVal = floats[rowIdx * 6 + 2] ?? Number.NaN
+				const refSumVal = floats[rowIdx * 6 + 3] ?? Number.NaN
+				expect(Number.isNaN(massVal) ? Number.isNaN(refSumVal) : massBits === refSumBits).toBe(true)
+
+				const oracle = computeWGSLNormalizationScale(row[4], row[5], row[6])
+				const oracleBits = new Uint32Array(Float32Array.of(oracle).buffer)[0] ?? 0
+				expect(Math.abs(scBits - oracleBits)).toBeLessThanOrEqual(2)
+				expect(normMismatch).toBe(0)
 			}
 		})
 	})
