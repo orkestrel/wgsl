@@ -1,6 +1,7 @@
 import type {
 	WGSLArgReduceInput,
 	WGSLBroadcastInput,
+	WGSLButterflyInput,
 	WGSLCompactInput,
 	WGSLFieldMap,
 	WGSLFourierInput,
@@ -4511,6 +4512,176 @@ export function createWGSLPolar(input: WGSLPolarInput): WGSLFragment {
 		name: stem,
 		source,
 		uses: [WGSL_POLAR],
+		workgroup,
+	})
+}
+
+/**
+ * Creates a frozen workgroup or partitioned ascending XOR butterfly reduction fragment for `sum`, `max`, `min`, `and`, `or`, `xor`, or `mul`.
+ *
+ * @remarks
+ * Declares at most one `var<workgroup> {stem}Shared: array<{element}, {workgroup}>` (`workgroup *
+ * sizeof(element)` bytes: `256` B for `f32` and `512` B for `vec2f` at workgroup `64`; `4` KiB
+ * for `vec4f` at workgroup `256`) and exposes `fn {stem}(invocation: Invocation, dispatch:
+ * Dispatch, value: {element}, lanes: u32) -> {element}`. Each ascending power-of-two stride (`1..width / 2`)
+ * executes under `lanes >= stride * 2u` and combines canonical `(lower, upper)` pairs (`(local &
+ * stride) == 0u`), reducing each aligned block of `min(2^floor(log2(lanes)), width)` lanes
+ * (`lanes <= 1` returns `value` unchanged; `lanes > width` caps at `width`); canonical `(lower,
+ * upper)` `select` ordering preserves cross-backend lane agreement on backends whose `min`/`max`
+ * break `±0` ties by operand order. Callers must pass a uniform `lanes` argument and never return
+ * early on `Invocation` before invoking the helper. Attaches a `linear: true` `subgroups` variant
+ * (`0` shared memory and `0` barriers when `width <= 4`; `subgroupShuffleXor` below
+ * `min(dispatch.subgroup_size, width)` and `{stem}Shared` above) with `0`-ULP agreement against
+ * the default body (`NaN` results compare as a class whose payload bits can differ, and `min`/`max`
+ * with a `NaN` operand are indeterminate). Thrown with code `ARGUMENT` for
+ * malformed options, an invalid `name`, `width > workgroup`, or bitwise operations on float
+ * elements.
+ *
+ * @param input - The butterfly reduction's workgroup count, optional width cap, required operation, element type, and name
+ * @returns The frozen butterfly reduction fragment
+ *
+ * @example
+ * ```ts
+ * createWGSLButterfly({ workgroup: 64, width: 16, operation: 'sum', element: 'f32' }).name // 'butterflySumF3264Width16'
+ * ```
+ */
+export function createWGSLButterfly(input: WGSLButterflyInput): WGSLFragment {
+	const resolved = resolveOptions(
+		input,
+		{
+			name: optionalOption(isString),
+			workgroup: requiredOption(literalOf(WGSL_WORKGROUPS)),
+			width: optionalOption(literalOf(WGSL_REDUCE_WIDTHS)),
+			operation: requiredOption(literalOf(WGSL_REDUCE_OPERATIONS)),
+			element: requiredOption(literalOf(WGSL_REDUCE_ELEMENTS)),
+		} satisfies OptionFieldsFor<WGSLButterflyInput>,
+		{
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWGSLButterfly')
+				return new WGSLError(`The butterfly reduction options are malformed: ${cause.message}`, {
+					code: 'ARGUMENT',
+					context: { reason: fault.reason, path: fault.path },
+					cause,
+				})
+			},
+			check: ({ name, workgroup, width, operation, element }) => {
+				if (name !== undefined && !isWGSLIdentifier(name)) {
+					throw new WGSLError(
+						`A butterfly reduction fragment name must be a valid WGSL identifier starting with a letter; received ${preview(name)}.`,
+						{ code: 'ARGUMENT', context: { name } },
+					)
+				}
+				if (width !== undefined && width > workgroup) {
+					throw new WGSLError(
+						`A butterfly reduction partition width (${width}) must not exceed its workgroup (${workgroup}).`,
+						{ code: 'ARGUMENT', context: { workgroup, width } },
+					)
+				}
+				if (
+					(operation === 'and' || operation === 'or' || operation === 'xor') &&
+					(element === 'f32' || element === 'vec2f' || element === 'vec4f')
+				) {
+					throw new WGSLError(
+						`Bitwise butterfly reduction operation ${preview(operation)} requires 'u32' or 'i32', never ${preview(element)}.`,
+						{ code: 'ARGUMENT', context: { operation, element } },
+					)
+				}
+			},
+		},
+	)
+	const { name, workgroup, width, operation, element } = resolved
+	const effectiveWidth = width ?? workgroup
+	const partitioned = effectiveWidth < workgroup
+	const operationTag = operation.slice(0, 1).toUpperCase() + operation.slice(1)
+	const elementTag = element.toUpperCase()
+	const stem =
+		name ??
+		(partitioned
+			? `butterfly${operationTag}${elementTag}${workgroup}Width${effectiveWidth}`
+			: `butterfly${operationTag}${elementTag}${workgroup}`)
+	const [opPrefix, opInfix, opSuffix] =
+		operation === 'sum'
+			? ['', ' + ', '']
+			: operation === 'mul'
+				? ['', ' * ', '']
+				: operation === 'max'
+					? ['max(', ', ', ')']
+					: operation === 'min'
+						? ['min(', ', ', ')']
+						: operation === 'and'
+							? ['', ' & ', '']
+							: operation === 'or'
+								? ['', ' | ', '']
+								: ['', ' ^ ', '']
+	const combineLeftRight = `${opPrefix}left${opInfix}right${opSuffix}`
+	const sharedLine = `var<workgroup> ${stem}Shared: array<${element}, ${workgroup}>;`
+	const headerLines = [
+		`fn ${stem}(invocation: Invocation, dispatch: Dispatch, value: ${element}, lanes: u32) -> ${element} {`,
+		'\tlet local = invocation.local_invocation_index;',
+		'\tvar acc = value;',
+	]
+	const canonicalLines = [
+		'\t\t\tlet isLower = (local & stride) == 0u;',
+		'\t\t\tlet left = select(other, acc, isLower);',
+		'\t\t\tlet right = select(acc, other, isLower);',
+		`\t\t\tacc = ${combineLeftRight};`,
+	]
+	const source = [
+		sharedLine,
+		'',
+		...headerLines,
+		`\tfor (var stride = 1u; stride < ${effectiveWidth}u; stride = stride << 1u) {`,
+		'\t\tif (lanes >= stride * 2u) {',
+		`\t\t\t${stem}Shared[local] = acc;`,
+		'\t\t\tworkgroupBarrier();',
+		`\t\t\tlet other = ${stem}Shared[local ^ stride];`,
+		...canonicalLines,
+		'\t\t\tworkgroupBarrier();',
+		'\t\t}',
+		'\t}',
+		'\treturn acc;',
+		'}',
+	].join('\n')
+	const variantSource =
+		effectiveWidth <= 4
+			? [
+					...headerLines,
+					`\tfor (var stride = 1u; stride < ${effectiveWidth}u; stride = stride << 1u) {`,
+					'\t\tif (lanes >= stride * 2u) {',
+					'\t\t\tlet other = subgroupShuffleXor(acc, stride);',
+					...canonicalLines,
+					'\t\t}',
+					'\t}',
+					'\treturn acc;',
+					'}',
+				].join('\n')
+			: [
+					sharedLine,
+					'',
+					...headerLines,
+					`\tlet inlineLimit = min(dispatch.subgroup_size, ${effectiveWidth}u);`,
+					'\tfor (var stride = 1u; stride < inlineLimit; stride = stride << 1u) {',
+					'\t\tif (lanes >= stride * 2u) {',
+					'\t\t\tlet other = subgroupShuffleXor(acc, stride);',
+					...canonicalLines,
+					'\t\t}',
+					'\t}',
+					`\tfor (var stride = inlineLimit; stride < ${effectiveWidth}u; stride = stride << 1u) {`,
+					'\t\tif (lanes >= stride * 2u) {',
+					`\t\t\t${stem}Shared[local] = acc;`,
+					'\t\t\tworkgroupBarrier();',
+					`\t\t\tlet other = ${stem}Shared[local ^ stride];`,
+					...canonicalLines,
+					'\t\t\tworkgroupBarrier();',
+					'\t\t}',
+					'\t}',
+					'\treturn acc;',
+					'}',
+				].join('\n')
+	return createWGSLFragment({
+		name: stem,
+		source,
+		variants: [{ extensions: ['subgroups'], linear: true, source: variantSource }],
 		workgroup,
 	})
 }

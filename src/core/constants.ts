@@ -558,8 +558,8 @@ export const WGSL_HALF: WGSLFragment = Object.freeze({
  * `packNibbles`, `dotSignedBytes`, and `dotUnsignedBytes`. The `packed_4x8_integer_dot_product`
  * variant delegates `unpackSignedBytes`, `unpackUnsignedBytes`, `dotSignedBytes`, and
  * `dotUnsignedBytes` to `unpack4xI8`, `unpack4xU8`, `dot4I8Packed`, and `dot4U8Packed` with
- * bit-identical (`exact`) results. `readWGSLUnalignedWord`, `unpackWGSLBytes`,
- * `unpackWGSLUnsignedBytes`, and `packWGSLBytes` are its TypeScript twins.
+ * bit-identical (`exact`) results. `readWGSLUnalignedWord`, `unpackWGSLSignedBytes`,
+ * `unpackWGSLUnsignedBytes`, and `packWGSLSignedBytes` are its TypeScript twins.
  *
  * @example
  * ```ts
@@ -1107,7 +1107,7 @@ export const WGSL_JOIN: WGSLFragment = Object.freeze({
 })
 
 /**
- * Lists the combining operations supported by `createWGSLReduce` and `createWGSLScan`.
+ * Lists the combining operations supported by `createWGSLReduce`, `createWGSLButterfly`, and `createWGSLScan`.
  *
  * @remarks
  * `and`, `or`, and `xor` operate bit-wise on `u32` and `i32` values and are refused for
@@ -1129,7 +1129,7 @@ export const WGSL_REDUCE_OPERATIONS = Object.freeze([
 ] as const)
 
 /**
- * Lists the element types supported by `createWGSLReduce`.
+ * Lists the element types supported by `createWGSLReduce` and `createWGSLButterfly`.
  *
  * @remarks
  * `WGSLReduceElement` derives from this list.
@@ -1142,7 +1142,7 @@ export const WGSL_REDUCE_OPERATIONS = Object.freeze([
 export const WGSL_REDUCE_ELEMENTS = Object.freeze(['u32', 'i32', 'f32', 'vec2f', 'vec4f'] as const)
 
 /**
- * Lists the partition widths supported by `createWGSLReduce`, `createWGSLMonoidReduce`, `createWGSLSort`, `createWGSLPairSort`, and `createWGSLHadamard`.
+ * Lists the partition widths supported by `createWGSLReduce`, `createWGSLButterfly`, `createWGSLMonoidReduce`, `createWGSLSort`, `createWGSLPairSort`, and `createWGSLHadamard`.
  *
  * @remarks
  * `WGSLReduceWidth` derives from this list. A chosen width must not exceed the fragment's
@@ -2989,37 +2989,24 @@ export const WGSL_SPECIAL: WGSLFragment = Object.freeze({
 })
 
 /**
- * Holds the fragment of complex arithmetic (`vec2f` as real and imaginary) and radix-2 FFT butterfly helpers.
+ * Holds the dependency-free fragment of complex arithmetic (`vec2f` as real and imaginary): conjugation, multiplication, and Smith overflow-safe division.
  *
  * @remarks
- * Declares `uses: [WGSL_MATH, WGSL_SPECIAL]` (`computeHypot`, `computeCosPi`, `computeSinPi`),
- * executes `0` `fma()` calls, declares `struct ComplexPair { even: vec2f, odd: vec2f }`, and
- * provides `conjugateComplex`, `multiplyComplex`, overflow-safe Smith `divideComplex`,
- * `computeComplexSqrt`, `computeComplexExp`, `computeComplexLog`, `computeTwiddle`, and
- * `computeRadixButterfly`. Callers compute magnitude directly with `computeHypot(value.x, value.y)`.
- * Domain boundaries: `divideComplex` prescales magnitudes `> 1.0e37` to avoid intermediate
- * overflow, returns `vec2f(0.0, 0.0)` for finite dividends over `(±Infinity, ±Infinity)`, and
- * produces IEEE division-by-zero components at `(0.0, 0.0)`; `computeComplexSqrt` prescales tiny
- * and subnormal inputs (`2^64`, post-scaled by `2^-32`) and large finite inputs (`> 1.0e37`,
- * `0.25`, post-scaled by `2.0`), taking the principal branch on the negative real axis;
- * `computeComplexLog` prescales large finite inputs (`> 2^60`, `2^-66`) and tiny nonzero inputs
- * (`2^64`) to avoid intermediate `computeHypot` and `atan2` overflow or FTZ underflow, yielding
- * `(-Infinity, atan2)` at zero; and `computeTwiddle` returns `vec2f(1.0, 0.0)` when `count == 0u`.
+ * Declares `uses: []`, executes `0` `fma()` calls, takes neither `Invocation` nor `Dispatch`, and
+ * declares no workgroup storage. Provides `conjugateComplex`, `multiplyComplex`, and overflow-safe
+ * Smith `divideComplex`. Domain boundaries: `divideComplex` prescales magnitudes `> 1.0e37` to
+ * avoid intermediate overflow, returns `vec2f(0.0, 0.0)` for finite dividends over
+ * `(±Infinity, ±Infinity)`, and produces IEEE division-by-zero components at `(0.0, 0.0)`.
  * `divideWGSLComplex` is the TypeScript twin of `divideComplex`.
  *
  * @example
  * ```ts
- * WGSL_COMPLEX.name // 'complex'
+ * WGSL_COMPLEX_ALGEBRA.name // 'complexAlgebra'
  * ```
  */
-export const WGSL_COMPLEX: WGSLFragment = Object.freeze({
-	name: 'complex',
+export const WGSL_COMPLEX_ALGEBRA: WGSLFragment = Object.freeze({
+	name: 'complexAlgebra',
 	source: [
-		'struct ComplexPair {',
-		'\teven: vec2f,',
-		'\todd: vec2f,',
-		'}',
-		'',
 		'fn conjugateComplex(value: vec2f) -> vec2f {',
 		'\treturn vec2f(value.x, -value.y);',
 		'}',
@@ -3066,6 +3053,40 @@ export const WGSL_COMPLEX: WGSLFragment = Object.freeze({
 		'\tlet ratio = c / d;',
 		'\tlet denom = d + c * ratio;',
 		'\treturn vec2f((a * ratio + b) / denom, (b * ratio - a) / denom);',
+		'}',
+	].join('\n'),
+	uses: Object.freeze([]),
+	variants: Object.freeze([]),
+})
+
+/**
+ * Holds the fragment of complex arithmetic (`vec2f` as real and imaginary) and radix-2 FFT butterfly helpers.
+ *
+ * @remarks
+ * Declares `uses: [WGSL_COMPLEX_ALGEBRA, WGSL_MATH, WGSL_SPECIAL]` (`conjugateComplex`,
+ * `multiplyComplex`, `divideComplex`, `computeHypot`, `computeCosPi`, `computeSinPi`), executes `0`
+ * `fma()` calls, declares `struct ComplexPair { even: vec2f, odd: vec2f }`, and provides
+ * `computeComplexSqrt`, `computeComplexExp`, `computeComplexLog`, `computeTwiddle`, and
+ * `computeRadixButterfly`. Callers compute magnitude directly with `computeHypot(value.x, value.y)`.
+ * Domain boundaries: `computeComplexSqrt` prescales tiny and subnormal inputs (`2^64`, post-scaled
+ * by `2^-32`) and large finite inputs (`> 1.0e37`, `0.25`, post-scaled by `2.0`), taking the
+ * principal branch on the negative real axis; `computeComplexLog` prescales large finite inputs
+ * (`> 2^60`, `2^-66`) and tiny nonzero inputs (`2^64`) to avoid intermediate `computeHypot` and
+ * `atan2` overflow or FTZ underflow, yielding `(-Infinity, atan2)` at zero; and `computeTwiddle`
+ * returns `vec2f(1.0, 0.0)` when `count == 0u`. `divideWGSLComplex` is the TypeScript twin of
+ * `divideComplex`.
+ *
+ * @example
+ * ```ts
+ * WGSL_COMPLEX.name // 'complex'
+ * ```
+ */
+export const WGSL_COMPLEX: WGSLFragment = Object.freeze({
+	name: 'complex',
+	source: [
+		'struct ComplexPair {',
+		'\teven: vec2f,',
+		'\todd: vec2f,',
 		'}',
 		'',
 		'fn computeComplexSqrt(value: vec2f) -> vec2f {',
@@ -3144,7 +3165,7 @@ export const WGSL_COMPLEX: WGSLFragment = Object.freeze({
 		'\treturn ComplexPair(even + rotated, even - rotated);',
 		'}',
 	].join('\n'),
-	uses: Object.freeze([WGSL_MATH, WGSL_SPECIAL]),
+	uses: Object.freeze([WGSL_COMPLEX_ALGEBRA, WGSL_MATH, WGSL_SPECIAL]),
 	variants: Object.freeze([]),
 })
 

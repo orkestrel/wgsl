@@ -38,7 +38,7 @@ import {
 	narrowWGSLE4M3,
 	narrowWGSLE5M2,
 	narrowWGSLHalf,
-	packWGSLBytes,
+	packWGSLSignedBytes,
 	readWGSLUnalignedWord,
 	renderWGSLFragment,
 	renderWGSLMonoidShuffle,
@@ -48,15 +48,16 @@ import {
 	sampleWGSLHalton,
 	sampleWGSLPlastic2,
 	sampleWGSLSobol2,
-	unpackWGSLBytes,
 	unpackWGSLQ4KScale,
 	unpackWGSLQ5Code,
 	unpackWGSLQ6KQuad,
+	unpackWGSLSignedBytes,
 	unpackWGSLUnsignedBytes,
 	WGSL_BFLOAT,
 	WGSL_BYTES,
 	WGSL_COMPENSATED,
 	WGSL_COMPLEX,
+	WGSL_COMPLEX_ALGEBRA,
 	WGSL_DOUBLE,
 	WGSL_DUAL,
 	WGSL_EFT,
@@ -357,6 +358,12 @@ describe('collectWGSLFragments', () => {
 		expect(
 			collectWGSLFragments([WGSL_DIAMOND_RIGHT, WGSL_DIAMOND_LEFT, WGSL_DIAMOND_BASE]),
 		).toStrictEqual([WGSL_DIAMOND_BASE, WGSL_DIAMOND_RIGHT, WGSL_DIAMOND_LEFT])
+	})
+
+	it('collects WGSL_COMPLEX_ALGEBRA once and first when reached beside WGSL_COMPLEX', () => {
+		const order = collectWGSLFragments([WGSL_COMPLEX, WGSL_COMPLEX_ALGEBRA])
+		expect(order[0]).toBe(WGSL_COMPLEX_ALGEBRA)
+		expect(order.filter((fragment) => fragment === WGSL_COMPLEX_ALGEBRA)).toHaveLength(1)
 	})
 
 	it('returns a frozen empty list for no roots', () => {
@@ -944,6 +951,7 @@ describe('renderWGSLFragment', () => {
 			WGSL_RANDOM,
 			WGSL_DOUBLE,
 			WGSL_SPECIAL,
+			WGSL_COMPLEX_ALGEBRA,
 			WGSL_COMPLEX,
 			WGSL_QUATERNION,
 			WGSL_DUAL,
@@ -975,7 +983,7 @@ describe('renderWGSLFragment', () => {
 		)
 	})
 
-	it('renders Wave W3a fragments and the packed_4x8_integer_dot_product variant of WGSL_BYTES', () => {
+	it('renders readUnalignedWord, finishOnlineExp, WGSL_QUANTIZED, and WGSL_NORMALIZATION bodies and the packed_4x8_integer_dot_product variant of WGSL_BYTES', () => {
 		expect(renderWGSLFragment(WGSL_BYTES)).toContain('fn readUnalignedWord(')
 		expect(
 			renderWGSLFragment(WGSL_BYTES, {
@@ -985,6 +993,9 @@ describe('renderWGSLFragment', () => {
 		expect(renderWGSLFragment(WGSL_MATH)).toContain('fn finishOnlineExp(')
 		expect(renderWGSLFragment(WGSL_QUANTIZED)).toContain('fn unpackQ4KScale(')
 		expect(renderWGSLFragment(WGSL_NORMALIZATION)).toContain('fn computeNormalizationScale(')
+		const complexAlgebra = renderWGSLFragment(WGSL_COMPLEX_ALGEBRA)
+		expect(complexAlgebra).toContain('fn multiplyComplex(')
+		expect(complexAlgebra).not.toContain('computeErf')
 	})
 })
 
@@ -1140,7 +1151,7 @@ describe('narrowWGSLBFloat', () => {
 	})
 })
 
-describe('unpackWGSLBytes', () => {
+describe('unpackWGSLSignedBytes', () => {
 	it.for([
 		{ word: 0x80ff_7f01, bytes: [1, 127, -1, -128] },
 		{ word: 0x0000_0000, bytes: [0, 0, 0, 0] },
@@ -1149,29 +1160,29 @@ describe('unpackWGSLBytes', () => {
 		{ word: 0x0000_0080, bytes: [-128, 0, 0, 0] },
 		{ word: 0x7fff_ffff, bytes: [-1, -1, -1, 127] },
 	])('unpacks $word byte 0 first', ({ word, bytes }) => {
-		const unpacked = unpackWGSLBytes(word)
+		const unpacked = unpackWGSLSignedBytes(word)
 		expect(unpacked).toStrictEqual(bytes)
 		expect(Object.isFrozen(unpacked)).toBe(true)
 	})
 
 	it.for([-1, 2 ** 32, 0.5, Number.NaN])('refuses %s with ARGUMENT', (word) => {
-		expect(() => unpackWGSLBytes(word)).toThrow(
+		expect(() => unpackWGSLSignedBytes(word)).toThrow(
 			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT', context: { word } }),
 		)
 	})
 })
 
-describe('packWGSLBytes', () => {
+describe('packWGSLSignedBytes', () => {
 	it('packs byte 0 lowest', () => {
-		expect(packWGSLBytes([1, 127, -1, -128])).toBe(0x80ff_7f01)
-		expect(packWGSLBytes([0, 0, 0, 0])).toBe(0)
-		expect(packWGSLBytes([-1, -1, -1, -1])).toBe(0xffff_ffff)
+		expect(packWGSLSignedBytes([1, 127, -1, -128])).toBe(0x80ff_7f01)
+		expect(packWGSLSignedBytes([0, 0, 0, 0])).toBe(0)
+		expect(packWGSLSignedBytes([-1, -1, -1, -1])).toBe(0xffff_ffff)
 	})
 
-	it('inverts unpackWGSLBytes for every WGSL_BYTES_WORDS word', () => {
-		expect(WGSL_BYTES_WORDS.map((word) => packWGSLBytes(unpackWGSLBytes(word)))).toStrictEqual(
-			WGSL_BYTES_WORDS,
-		)
+	it('inverts unpackWGSLSignedBytes for every WGSL_BYTES_WORDS word', () => {
+		expect(
+			WGSL_BYTES_WORDS.map((word) => packWGSLSignedBytes(unpackWGSLSignedBytes(word))),
+		).toStrictEqual(WGSL_BYTES_WORDS)
 	})
 
 	it.for([
@@ -1183,7 +1194,7 @@ describe('packWGSLBytes', () => {
 		{ label: '5 bytes', values: [1, 2, 3, 4, 5] },
 		{ label: 'a string', values: '1234' },
 	])('refuses $label with ARGUMENT', ({ values }) => {
-		expect(() => Reflect.apply(packWGSLBytes, undefined, [values])).toThrow(
+		expect(() => Reflect.apply(packWGSLSignedBytes, undefined, [values])).toThrow(
 			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT', context: { values } }),
 		)
 	})
@@ -2384,7 +2395,7 @@ describe('unpackWGSLQ4KScale, unpackWGSLQ6KQuad, and unpackWGSLQ5Code', () => {
 })
 
 describe('computeWGSLNormalizationScale', () => {
-	it('computes normalization scale as a correctly rounded f32 oracle including IEEE-754 edge cases', () => {
+	it('computes the normalization scale within 1 ULP of an f64 oracle over f32-rounded inputs and preserves IEEE-754 edge cases', () => {
 		expect(computeWGSLNormalizationScale(0, 1, 0)).toBe(Number.POSITIVE_INFINITY)
 		expect(computeWGSLNormalizationScale(-0.0, 1, 0)).toBe(Number.POSITIVE_INFINITY)
 		expect(Number.isNaN(computeWGSLNormalizationScale(-1, 1, 0))).toBe(true)
@@ -2401,12 +2412,14 @@ describe('computeWGSLNormalizationScale', () => {
 			[1, 1, 0],
 		] as const) {
 			const got = computeWGSLNormalizationScale(sq, count, eps)
-			const oracle = Math.fround(1 / Math.sqrt(sq / count + eps))
+			const oracle = Math.fround(
+				1 / Math.sqrt(Math.fround(sq) / Math.fround(count) + Math.fround(eps)),
+			)
 			f32View[0] = got
 			const gotBits = f32Bits[0] ?? 0
 			f32View[0] = oracle
 			const oracleBits = f32Bits[0] ?? 0
-			expect(Math.abs(gotBits - oracleBits)).toBeLessThanOrEqual(2)
+			expect(Math.abs(gotBits - oracleBits)).toBeLessThanOrEqual(1)
 		}
 
 		expect(() => Reflect.apply(computeWGSLNormalizationScale, undefined, ['1', 1, 1e-6])).toThrow(

@@ -18,6 +18,7 @@ describe('src core entry', () => {
 			'WGSL_BYTES',
 			'WGSL_COMPENSATED',
 			'WGSL_COMPLEX',
+			'WGSL_COMPLEX_ALGEBRA',
 			'WGSL_DOUBLE',
 			'WGSL_DUAL',
 			'WGSL_EFT',
@@ -92,6 +93,7 @@ describe('src core entry', () => {
 			'computeWGSLSwiglu',
 			'createWGSLArgReduce',
 			'createWGSLBroadcast',
+			'createWGSLButterfly',
 			'createWGSLCompact',
 			'createWGSLFourier',
 			'createWGSLFragment',
@@ -138,7 +140,7 @@ describe('src core entry', () => {
 			'narrowWGSLE4M3',
 			'narrowWGSLE5M2',
 			'narrowWGSLHalf',
-			'packWGSLBytes',
+			'packWGSLSignedBytes',
 			'readWGSLUnalignedWord',
 			'renderWGSLFragment',
 			'renderWGSLMonoidShuffle',
@@ -148,10 +150,10 @@ describe('src core entry', () => {
 			'sampleWGSLHalton',
 			'sampleWGSLPlastic2',
 			'sampleWGSLSobol2',
-			'unpackWGSLBytes',
 			'unpackWGSLQ4KScale',
 			'unpackWGSLQ5Code',
 			'unpackWGSLQ6KQuad',
+			'unpackWGSLSignedBytes',
 			'unpackWGSLUnsignedBytes',
 			'widenWGSLBFloat',
 			'widenWGSLE4M3',
@@ -674,6 +676,7 @@ describe('src core entry', () => {
 		const tier2 = [
 			entry.WGSL_DOUBLE,
 			entry.WGSL_SPECIAL,
+			entry.WGSL_COMPLEX_ALGEBRA,
 			entry.WGSL_COMPLEX,
 			entry.WGSL_QUATERNION,
 			entry.WGSL_DUAL,
@@ -688,6 +691,7 @@ describe('src core entry', () => {
 		expect(tier2.map((fragment) => fragment.name)).toStrictEqual([
 			'double',
 			'special',
+			'complexAlgebra',
 			'complex',
 			'quaternion',
 			'dual',
@@ -711,7 +715,12 @@ describe('src core entry', () => {
 		).toBe(true)
 		expect(entry.WGSL_DOUBLE.uses).toStrictEqual([entry.WGSL_EFT])
 		expect(entry.WGSL_SPECIAL.uses).toStrictEqual([entry.WGSL_EFT, entry.WGSL_DOUBLE])
-		expect(entry.WGSL_COMPLEX.uses).toStrictEqual([entry.WGSL_MATH, entry.WGSL_SPECIAL])
+		expect(entry.WGSL_COMPLEX_ALGEBRA.uses).toStrictEqual([])
+		expect(entry.WGSL_COMPLEX.uses).toStrictEqual([
+			entry.WGSL_COMPLEX_ALGEBRA,
+			entry.WGSL_MATH,
+			entry.WGSL_SPECIAL,
+		])
 		expect(entry.WGSL_QUATERNION.uses).toStrictEqual([])
 		expect(entry.WGSL_DUAL.uses).toStrictEqual([entry.WGSL_MATH])
 		expect(entry.WGSL_MATRIX.uses).toStrictEqual([])
@@ -742,10 +751,10 @@ describe('src core entry', () => {
 			[entry.WGSL_SPECIAL, 'fn computeCosPi(value: f32) -> f32 {'],
 			[entry.WGSL_SPECIAL, 'fn computeBesselZero(value: f32) -> f32 {'],
 			[entry.WGSL_SPECIAL, 'fn computeScaledBesselZero(value: f32) -> f32 {'],
+			[entry.WGSL_COMPLEX_ALGEBRA, 'fn conjugateComplex(value: vec2f) -> vec2f {'],
+			[entry.WGSL_COMPLEX_ALGEBRA, 'fn multiplyComplex(left: vec2f, right: vec2f) -> vec2f {'],
+			[entry.WGSL_COMPLEX_ALGEBRA, 'fn divideComplex(left: vec2f, right: vec2f) -> vec2f {'],
 			[entry.WGSL_COMPLEX, 'struct ComplexPair {'],
-			[entry.WGSL_COMPLEX, 'fn conjugateComplex(value: vec2f) -> vec2f {'],
-			[entry.WGSL_COMPLEX, 'fn multiplyComplex(left: vec2f, right: vec2f) -> vec2f {'],
-			[entry.WGSL_COMPLEX, 'fn divideComplex(left: vec2f, right: vec2f) -> vec2f {'],
 			[entry.WGSL_COMPLEX, 'fn computeComplexSqrt(value: vec2f) -> vec2f {'],
 			[entry.WGSL_COMPLEX, 'fn computeComplexExp(value: vec2f) -> vec2f {'],
 			[entry.WGSL_COMPLEX, 'fn computeComplexLog(value: vec2f) -> vec2f {'],

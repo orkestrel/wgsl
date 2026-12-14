@@ -33,17 +33,17 @@ The `@orkestrel/wgsl` entry is host-independent and reads no browser or Node glo
 - **Math and compute canon.** Static Tier 1 and Tier 2 fragments cover `WGSL_PLACE`, `WGSL_SUM`,
   `WGSL_PEAK`, `WGSL_HALF`, `WGSL_BYTES`, `WGSL_BFLOAT`, `WGSL_FLOAT`, `WGSL_MATH`, `WGSL_JOIN`,
   `WGSL_WELFORD`, `WGSL_COMPENSATED`, `WGSL_HASH`, `WGSL_TILE`, `WGSL_ORDER`, `WGSL_EFT`,
-  `WGSL_RANDOM`, `WGSL_DOUBLE`, `WGSL_SPECIAL`, `WGSL_COMPLEX`, `WGSL_QUATERNION`, `WGSL_DUAL`,
+  `WGSL_RANDOM`, `WGSL_DOUBLE`, `WGSL_SPECIAL`, `WGSL_COMPLEX_ALGEBRA`, `WGSL_COMPLEX`, `WGSL_QUATERNION`, `WGSL_DUAL`,
   `WGSL_MATRIX`, `WGSL_MORTON`, `WGSL_FP8`, and `WGSL_QUASI`, all executing `0` `fma()` calls and
   paired with TypeScript host twins (`widenWGSLHalf`, `narrowWGSLHalf`, `widenWGSLBFloat`,
-  `narrowWGSLBFloat`, `unpackWGSLBytes`, `packWGSLBytes`, `encodeWGSLFloatOrder`,
+  `narrowWGSLBFloat`, `unpackWGSLSignedBytes`, `packWGSLSignedBytes`, `encodeWGSLFloatOrder`,
   `decodeWGSLFloatOrder`, `computeWGSLPhilox`, `computeWGSLErf`, `computeWGSLErfc`,
   `computeWGSLInverseErf`, `computeWGSLLogGamma`, `divideWGSLComplex`, `multiplyWGSLQuaternion`,
   `rotateWGSLVector`, `invertWGSLMatrix3`, `encodeWGSLMorton2`, `decodeWGSLMorton2`,
   `encodeWGSLMorton3`, `decodeWGSLMorton3`, `encodeWGSLDouble`, `decodeWGSLDouble`,
   `widenWGSLE4M3`, `narrowWGSLE4M3`, `widenWGSLE5M2`, `narrowWGSLE5M2`, `sampleWGSLHalton`,
   `sampleWGSLPlastic2`, and `sampleWGSLSobol2`) and the `isWGSLFloatPair` validator. Parameterized
-  factories (`createWGSLReduce`, `createWGSLArgReduce`, `createWGSLScan`, `createWGSLBroadcast`,
+  factories (`createWGSLReduce`, `createWGSLButterfly`, `createWGSLArgReduce`, `createWGSLScan`, `createWGSLBroadcast`,
   `createWGSLSort`, `createWGSLPairSort`, `createWGSLMonoidReduce`, `createWGSLTranspose`,
   `createWGSLCompact`, `createWGSLPartition`, `createWGSLHistogram`, `createWGSLSegmentedScan`,
   `createWGSLSegmentedReduce`, `createWGSLRadixRank`, and `createWGSLPermute`) build

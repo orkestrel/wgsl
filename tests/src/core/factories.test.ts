@@ -2,6 +2,7 @@ import type { WGSLFragment, WGSLOverride, WGSLScalar, WGSLSlot, WGSLVariant } fr
 import {
 	createWGSLArgReduce,
 	createWGSLBroadcast,
+	createWGSLButterfly,
 	createWGSLCompact,
 	createWGSLFourier,
 	createWGSLFragment,
@@ -2514,6 +2515,123 @@ describe('Tier 2 multi-subgroup collective simulation', () => {
 		)
 		expect(() => createWGSLPolar({ tile: 8, name: 'target' })).toThrow(
 			expect.objectContaining({ code: 'ARGUMENT' }),
+		)
+	})
+})
+
+describe('createWGSLButterfly', () => {
+	it('builds canonical ascending butterfly fragments with default stems and single workgroup arrays', () => {
+		const full = createWGSLButterfly({ workgroup: 64, operation: 'sum', element: 'f32' })
+		expect([full.name, full.workgroup]).toStrictEqual(['butterflySumF3264', 64])
+		expect(Object.isFrozen(full)).toBe(true)
+		expect(full.uses).toStrictEqual([])
+		expect(full.variants).toStrictEqual([
+			expect.objectContaining({
+				extensions: ['subgroups'],
+				linear: true,
+			}),
+		])
+		expect(full.source.split('var<workgroup>').length - 1).toBe(1)
+		expect(full.source).toContain('var<workgroup> butterflySumF3264Shared: array<f32, 64>;')
+		expect(full.source).toContain('lanes >= stride * 2u')
+		expect(full.source).toContain('select(other, acc, isLower)')
+		expect(full.source).toContain('select(acc, other, isLower)')
+		expect(full.variants[0]?.source).toContain('select(other, acc, isLower)')
+		expect(full.variants[0]?.source).toContain('select(acc, other, isLower)')
+
+		const narrowWidth = createWGSLButterfly({
+			workgroup: 64,
+			width: 16,
+			operation: 'sum',
+			element: 'f32',
+		})
+		expect(narrowWidth.name).toBe('butterflySumF3264Width16')
+
+		const vec2Width = createWGSLButterfly({
+			workgroup: 64,
+			width: 16,
+			operation: 'sum',
+			element: 'vec2f',
+		})
+		expect(vec2Width.name).toBe('butterflySumVEC2F64Width16')
+		expect(vec2Width.source).toContain(
+			'var<workgroup> butterflySumVEC2F64Width16Shared: array<vec2f, 64>;',
+		)
+
+		const named = createWGSLButterfly({
+			name: 'reduceD',
+			workgroup: 64,
+			width: 16,
+			operation: 'sum',
+			element: 'f32',
+		})
+		expect(named.name).toBe('reduceD')
+		expect(named.source).toContain('var<workgroup> reduceDShared: array<f32, 64>;')
+		expect(named.source).toContain(
+			'fn reduceD(invocation: Invocation, dispatch: Dispatch, value: f32, lanes: u32) -> f32 {',
+		)
+
+		const width4 = createWGSLButterfly({
+			workgroup: 64,
+			width: 4,
+			operation: 'min',
+			element: 'i32',
+		})
+		const width4Variant = width4.variants[0]
+		expect(width4Variant?.source).not.toContain('var<workgroup>')
+		expect(width4Variant?.source).toContain('subgroupShuffleXor(acc, stride)')
+		expect(width4Variant?.source).toContain('lanes >= stride * 2u')
+		expect(width4Variant?.source).toContain('select(other, acc, isLower)')
+		expect(width4Variant?.source).toContain('select(acc, other, isLower)')
+
+		const width8 = createWGSLButterfly({
+			workgroup: 64,
+			width: 8,
+			operation: 'max',
+			element: 'u32',
+		})
+		const width8Variant = width8.variants[0]
+		expect(width8Variant?.source).toContain(
+			'var<workgroup> butterflyMaxU3264Width8Shared: array<u32, 64>;',
+		)
+		expect(width8Variant?.source).toContain('let inlineLimit = min(dispatch.subgroup_size, 8u);')
+	})
+
+	it.for([
+		{
+			label: 'width > workgroup',
+			input: { workgroup: 64, width: 128, operation: 'sum', element: 'f32' },
+		},
+		{ label: 'and on f32', input: { workgroup: 64, operation: 'and', element: 'f32' } },
+		{ label: 'and on vec2f', input: { workgroup: 64, operation: 'and', element: 'vec2f' } },
+		{ label: 'and on vec4f', input: { workgroup: 64, operation: 'and', element: 'vec4f' } },
+		{ label: 'or on f32', input: { workgroup: 64, operation: 'or', element: 'f32' } },
+		{ label: 'or on vec2f', input: { workgroup: 64, operation: 'or', element: 'vec2f' } },
+		{ label: 'or on vec4f', input: { workgroup: 64, operation: 'or', element: 'vec4f' } },
+		{ label: 'xor on f32', input: { workgroup: 64, operation: 'xor', element: 'f32' } },
+		{ label: 'xor on vec2f', input: { workgroup: 64, operation: 'xor', element: 'vec2f' } },
+		{ label: 'xor on vec4f', input: { workgroup: 64, operation: 'xor', element: 'vec4f' } },
+		{
+			label: 'invalid name',
+			input: { name: '1bad', workgroup: 64, operation: 'sum', element: 'u32' },
+		},
+		{ label: 'empty name', input: { name: '', workgroup: 64, operation: 'sum', element: 'u32' } },
+		{
+			label: 'reserved name step',
+			input: { name: 'step', workgroup: 64, operation: 'sum', element: 'u32' },
+		},
+		{
+			label: 'reserved name target',
+			input: { name: 'target', workgroup: 64, operation: 'sum', element: 'u32' },
+		},
+		{ label: 'missing operation', input: { workgroup: 64, element: 'f32' } },
+		{ label: 'unknown element', input: { workgroup: 64, operation: 'sum', element: 'f16' } },
+		{ label: 'null input', input: null },
+		{ label: 'string input', input: 'sum' },
+		{ label: 'number input', input: 42 },
+	])('refuses $label with ARGUMENT', ({ input }) => {
+		expect(() => Reflect.apply(createWGSLButterfly, undefined, [input])).toThrow(
+			expect.objectContaining({ name: 'WGSLError', code: 'ARGUMENT' }),
 		)
 	})
 })

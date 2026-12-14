@@ -511,10 +511,10 @@ export function narrowWGSLBFloat(value: number): number {
  *
  * @example
  * ```ts
- * unpackWGSLBytes(0x80ff_7f01) // [1, 127, -1, -128]
+ * unpackWGSLSignedBytes(0x80ff_7f01) // [1, 127, -1, -128]
  * ```
  */
-export function unpackWGSLBytes(word: number): readonly [number, number, number, number] {
+export function unpackWGSLSignedBytes(word: number): readonly [number, number, number, number] {
 	if (!isSafeInteger(word) || word < 0 || word > 0xffff_ffff) {
 		throw new WGSLError(
 			`A packed word must be an integer from 0 to 0xffffffff; received ${preview(word)}.`,
@@ -534,18 +534,18 @@ export function unpackWGSLBytes(word: number): readonly [number, number, number,
  * Packs 4 signed bytes into a `u32` word, as `packSignedBytes` in `WGSL_BYTES` does.
  *
  * @remarks
- * The first value lands in byte 0, the lowest, so it inverts `unpackWGSLBytes`. Thrown with code
- * `ARGUMENT` when `values` is not an array of 4 integers, each from `-128` to `127`.
+ * The first value lands in byte 0, the lowest, so it inverts `unpackWGSLSignedBytes`. Thrown with
+ * code `ARGUMENT` when `values` is not an array of 4 integers, each from `-128` to `127`.
  *
  * @param values - The 4 signed bytes, byte 0 first
  * @returns The packed word, from `0` to `0xffffffff`
  *
  * @example
  * ```ts
- * packWGSLBytes([1, 127, -1, -128]) // 0x80ff7f01
+ * packWGSLSignedBytes([1, 127, -1, -128]) // 0x80ff7f01
  * ```
  */
-export function packWGSLBytes(values: readonly [number, number, number, number]): number {
+export function packWGSLSignedBytes(values: readonly [number, number, number, number]): number {
 	if (
 		!isArray(values) ||
 		values.length !== 4 ||
@@ -1028,7 +1028,7 @@ export function computeWGSLLogGamma(value: number): number {
 }
 
 /**
- * Divides two complex numbers using overflow-safe Smith division, as `divideComplex` in `WGSL_COMPLEX` does.
+ * Divides two complex numbers using overflow-safe Smith division, as `divideComplex` in `WGSL_COMPLEX_ALGEBRA` does.
  *
  * @remarks
  * Prescales operands near the `f64` overflow threshold so finite quotients up to `±Number.MAX_VALUE`

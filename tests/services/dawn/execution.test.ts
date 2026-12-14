@@ -17,8 +17,10 @@ import {
 	computeWGSLSwiglu,
 	createWGSLArgReduce,
 	createWGSLBroadcast,
+	createWGSLButterfly,
 	createWGSLCompact,
 	createWGSLFourier,
+	createWGSLFragment,
 	createWGSLHadamard,
 	createWGSLHistogram,
 	createWGSLMonoidReduce,
@@ -52,20 +54,21 @@ import {
 	narrowWGSLE4M3,
 	narrowWGSLE5M2,
 	narrowWGSLHalf,
-	packWGSLBytes,
+	packWGSLSignedBytes,
 	renderWGSLFragment,
 	renderWGSLProgram,
 	rotateWGSLVector,
 	sampleWGSLHalton,
 	sampleWGSLPlastic2,
 	sampleWGSLSobol2,
-	unpackWGSLBytes,
+	unpackWGSLSignedBytes,
 	WGSL_ACTIVATION,
 	WGSL_ARG_REDUCE_OPERATIONS,
 	WGSL_BFLOAT,
 	WGSL_BYTES,
 	WGSL_COMPENSATED,
 	WGSL_COMPLEX,
+	WGSL_COMPLEX_ALGEBRA,
 	WGSL_DOUBLE,
 	WGSL_DUAL,
 	WGSL_EFT,
@@ -527,10 +530,10 @@ describe('Dawn execution', () => {
 				WGSL_BYTES_WORDS.map((word, index) => (word >>> ((index & 1) * 16)) & 0xffff),
 			)
 			expect(words.slice(count * 4, count * 8)).toStrictEqual(
-				WGSL_BYTES_WORDS.flatMap((word) => unpackWGSLBytes(word).map((value) => value >>> 0)),
+				WGSL_BYTES_WORDS.flatMap((word) => unpackWGSLSignedBytes(word).map((value) => value >>> 0)),
 			)
 			expect(words.slice(count * 8, count * 9)).toStrictEqual(
-				WGSL_BYTES_WORDS.map((word) => packWGSLBytes(unpackWGSLBytes(word))),
+				WGSL_BYTES_WORDS.map((word) => packWGSLSignedBytes(unpackWGSLSignedBytes(word))),
 			)
 		})
 
@@ -7831,7 +7834,7 @@ describe('Dawn execution', () => {
 							((expUnsigned[2] ?? 0) << 16) |
 							((expUnsigned[3] ?? 0) << 24)) >>>
 						0
-					const expSigned = unpackWGSLBytes(expBridged)
+					const expSigned = unpackWGSLSignedBytes(expBridged)
 					const expSWord =
 						(((expSigned[0] ?? 0) & 0xff) |
 							(((expSigned[1] ?? 0) & 0xff) << 8) |
@@ -8052,6 +8055,548 @@ describe('Dawn execution', () => {
 				expect(Math.abs(scBits - oracleBits)).toBeLessThanOrEqual(2)
 				expect(normMismatch).toBe(0)
 			}
+		})
+
+		it('executes createWGSLButterfly matching infer reduceD and reduceD2 bit-for-bit across all lanes caps', async () => {
+			const { page, adapter } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { lanes: 'u32', step: 'u32' })
+			const bF32 = createWGSLButterfly({
+				workgroup: 64,
+				width: 16,
+				operation: 'sum',
+				element: 'f32',
+			})
+			const bVec2 = createWGSLButterfly({
+				workgroup: 64,
+				width: 16,
+				operation: 'sum',
+				element: 'vec2f',
+			})
+			const prog = createWGSLProgram({
+				name: 'w3bButterflyInferParity',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet v1 = bitcast<f32>(in1[l]);',
+						'\tlet v2 = vec2f(bitcast<f32>(in2[l * 2u]), bitcast<f32>(in2[l * 2u + 1u]));',
+						'\tvar ref1 = v1;',
+						'\tfor (var s = 1u; s < 16u; s = s << 1u) {',
+						'\t\tif (shape.lanes >= s * 2u) {',
+						'\t\t\trefSh1[l] = ref1;',
+						'\t\t\tworkgroupBarrier();',
+						'\t\t\tref1 = ref1 + refSh1[l ^ s];',
+						'\t\t\tworkgroupBarrier();',
+						'\t\t}',
+						'\t}',
+						'\tvar ref2 = v2;',
+						'\tfor (var s = 1u; s < 16u; s = s << 1u) {',
+						'\t\tif (shape.lanes >= s * 2u) {',
+						'\t\t\trefSh2A[l] = ref2.x;',
+						'\t\t\trefSh2B[l] = ref2.y;',
+						'\t\t\tworkgroupBarrier();',
+						'\t\t\tref2.x = ref2.x + refSh2A[l ^ s];',
+						'\t\t\tref2.y = ref2.y + refSh2B[l ^ s];',
+						'\t\t\tworkgroupBarrier();',
+						'\t\t}',
+						'\t}',
+						'\tlet got1 = butterflySumF3264Width16(invocation, dispatch, v1, shape.lanes);',
+						'\tlet got2 = butterflySumVEC2F64Width16(invocation, dispatch, v2, shape.lanes);',
+						'\tlet base = (shape.step * 64u + l) * 6u;',
+						'\tout[base] = bitcast<u32>(got1);',
+						'\tout[base + 1u] = bitcast<u32>(ref1);',
+						'\tout[base + 2u] = bitcast<u32>(got2.x);',
+						'\tout[base + 3u] = bitcast<u32>(ref2.x);',
+						'\tout[base + 4u] = bitcast<u32>(got2.y);',
+						'\tout[base + 5u] = bitcast<u32>(ref2.y);',
+					].join('\n'),
+				},
+				slots: {
+					in1: { access: 'read', element: 'u32' },
+					in2: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [
+					bF32,
+					bVec2,
+					createWGSLFragment({
+						name: 'inferRefShared',
+						source: [
+							'var<workgroup> refSh1: array<f32, 64>;',
+							'var<workgroup> refSh2A: array<f32, 64>;',
+							'var<workgroup> refSh2B: array<f32, 64>;',
+						].join('\n'),
+					}),
+				],
+			})
+			const in1Vals = Array.from({ length: 64 }, (_, i) =>
+				i === 0
+					? 1e10
+					: i === 1
+						? -1e10
+						: i === 2
+							? 0.25
+							: i === 3
+								? -0.0
+								: i < 16
+									? Math.fround((i - 7) * 0.125)
+									: i === 16
+										? Number.POSITIVE_INFINITY
+										: i === 17
+											? Number.NEGATIVE_INFINITY
+											: i === 32
+												? Number.NaN
+												: i < 48
+													? Math.fround(1e-40 * (i + 1))
+													: Math.fround((i - 50) * 0.0625),
+			)
+			const in2Vals = Array.from({ length: 128 }, (_, i) =>
+				Math.fround(((i % 13) - 6) * 0.125 + (i === 4 ? 1e9 : i === 6 ? -1e9 : 0)),
+			)
+			const in1Words = computeWGSLWords(in1Vals)
+			const in2Words = computeWGSLWords(in2Vals)
+			const lanesList = [0, 1, 2, 3, 5, 6, 7, 8, 15, 16, 17, 64, 0xffff_ffff] as const
+			const outCount = lanesList.length * 64 * 6
+			const modeList = adapter.subgroups.supported ? ([false, true] as const) : ([false] as const)
+			for (const useSubgroups of modeList) {
+				const res = await evaluateDawnProgram(
+					page,
+					{
+						program: prog,
+						options: { extensions: { subgroups: useSubgroups } },
+						buffers: [
+							{ size: in1Words.length * 4, words: in1Words },
+							{ size: in2Words.length * 4, words: in2Words },
+							{ size: outCount * 4, words: [] },
+						],
+						slots: {
+							in1: { buffer: 0, offset: 0, size: in1Words.length * 4 },
+							in2: { buffer: 1, offset: 0, size: in2Words.length * 4 },
+							out: { buffer: 2, offset: 0, size: outCount * 4 },
+						},
+						batches: [
+							{
+								steps: lanesList.map((lanes, step) => ({
+									values: { lanes, step },
+									grid: [1, 1, 1],
+								})),
+								reads: [{ buffer: 2, offset: 0, count: outCount }],
+							},
+						],
+					},
+					useSubgroups ? ['subgroups'] : [],
+				)
+				expect(res.failure).toBeUndefined()
+				const words = requireValue(res.batches[0]?.reads[0])
+				const floats = computeWGSLFloats(words)
+				for (let stepIdx = 0; stepIdx < lanesList.length; stepIdx += 1) {
+					const cap = Math.min(lanesList[stepIdx] ?? 0, 16)
+					const host1 = in1Vals.slice()
+					for (let s = 1; s < 16; s <<= 1) {
+						const prev = host1.slice()
+						for (let l = 0; l < 64; l += 1) {
+							host1[l] =
+								cap >= s * 2 ? Math.fround((prev[l] ?? 0) + (prev[l ^ s] ?? 0)) : (prev[l] ?? 0)
+						}
+					}
+					for (let l = 0; l < 64; l += 1) {
+						const base = (stepIdx * 64 + l) * 6
+						const g1Bits = words[base] ?? 0
+						const r1Bits = words[base + 1] ?? 0
+						const g1Val = floats[base] ?? Number.NaN
+						const r1Val = floats[base + 1] ?? Number.NaN
+						expect(Number.isNaN(g1Val) ? Number.isNaN(r1Val) : g1Bits === r1Bits).toBe(true)
+						const h1 = host1[l] ?? Number.NaN
+						expect(
+							Number.isFinite(h1)
+								? l < 16 || l >= 48
+									? g1Val === h1
+									: true
+								: Number.isNaN(h1) === Number.isNaN(g1Val),
+						).toBe(true)
+						expect(words[base + 2]).toBe(words[base + 3])
+						expect(words[base + 4]).toBe(words[base + 5])
+					}
+				}
+			}
+		})
+
+		it('proves 0-ULP parity between default and subgroups butterfly across elements, operations, and hybrid split widths', async ({
+			skip,
+		}) => {
+			const { page, adapter } = await DAWN_SUITE.host
+			skip(!adapter.subgroups.supported, 'adapter lacks subgroups extension')
+			const shape = createWGSLStruct('Shape', { lanes: 'u32' })
+			const bF32Ops = (['sum', 'mul', 'max', 'min'] as const).map((op) =>
+				createWGSLButterfly({ workgroup: 64, width: 64, operation: op, element: 'f32' }),
+			)
+			const bU32Ops = (['sum', 'mul', 'max', 'min', 'and', 'or', 'xor'] as const).map((op) =>
+				createWGSLButterfly({ workgroup: 64, width: 16, operation: op, element: 'u32' }),
+			)
+			const bI32Ops = (['sum', 'mul', 'max', 'min', 'and', 'or', 'xor'] as const).map((op) =>
+				createWGSLButterfly({ workgroup: 64, width: 16, operation: op, element: 'i32' }),
+			)
+			const bVec2Ops = (['sum', 'mul', 'max', 'min'] as const).map((op) =>
+				createWGSLButterfly({ workgroup: 64, width: 32, operation: op, element: 'vec2f' }),
+			)
+			const bVec4Ops = (['sum', 'max', 'min'] as const).map((op) =>
+				createWGSLButterfly({ workgroup: 64, width: 8, operation: op, element: 'vec4f' }),
+			)
+			const bWidth4 = createWGSLButterfly({
+				workgroup: 64,
+				width: 4,
+				operation: 'sum',
+				element: 'f32',
+			})
+			const bVec4Mul = createWGSLButterfly({
+				workgroup: 64,
+				width: 4,
+				operation: 'mul',
+				element: 'vec4f',
+			})
+			const readSubgroupSize = createWGSLFragment({
+				name: 'readSubgroupSize',
+				source: 'fn readSubgroupSize(dispatch: Dispatch) -> u32 {\n\treturn 0u;\n}',
+				variants: [
+					{
+						extensions: ['subgroups'],
+						linear: true,
+						source:
+							'fn readSubgroupSize(dispatch: Dispatch) -> u32 {\n\treturn dispatch.subgroup_size;\n}',
+					},
+				],
+			})
+			const prog64 = createWGSLProgram({
+				name: 'w3bButterflyParity64',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet f = bitcast<f32>(fin[l]);',
+						'\tlet u = uin[l];',
+						'\tlet iv = bitcast<i32>(uin[l]);',
+						'\tlet v2 = vec2f(f, bitcast<f32>(fin[(l + 17u) & 63u]));',
+						'\tlet v4 = vec4f(v2.x, v2.y, bitcast<f32>(fin[(l + 31u) & 63u]), 1.0);',
+						'\tvar h = 0u;',
+						'\th = h ^ bitcast<u32>(butterflySumF3264(invocation, dispatch, f, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyMulF3264(invocation, dispatch, 1.0 + f * 0.015625, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyMaxF3264(invocation, dispatch, f, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyMinF3264(invocation, dispatch, f, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflySumF3264Width4(invocation, dispatch, f, shape.lanes));',
+						'\th = h ^ butterflySumU3264Width16(invocation, dispatch, u, shape.lanes);',
+						'\th = h ^ butterflyMulU3264Width16(invocation, dispatch, u | 1u, shape.lanes);',
+						'\th = h ^ butterflyMaxU3264Width16(invocation, dispatch, u, shape.lanes);',
+						'\th = h ^ butterflyMinU3264Width16(invocation, dispatch, u, shape.lanes);',
+						'\th = h ^ butterflyAndU3264Width16(invocation, dispatch, u, shape.lanes);',
+						'\th = h ^ butterflyOrU3264Width16(invocation, dispatch, u, shape.lanes);',
+						'\th = h ^ butterflyXorU3264Width16(invocation, dispatch, u, shape.lanes);',
+						'\th = h ^ bitcast<u32>(butterflySumI3264Width16(invocation, dispatch, iv, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyMulI3264Width16(invocation, dispatch, iv | 1i, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyMaxI3264Width16(invocation, dispatch, iv, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyMinI3264Width16(invocation, dispatch, iv, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyAndI3264Width16(invocation, dispatch, iv, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyOrI3264Width16(invocation, dispatch, iv, shape.lanes));',
+						'\th = h ^ bitcast<u32>(butterflyXorI3264Width16(invocation, dispatch, iv, shape.lanes));',
+						'\tlet r2a = butterflySumVEC2F64Width32(invocation, dispatch, v2, shape.lanes);',
+						'\tlet r2b = butterflyMulVEC2F64Width32(invocation, dispatch, vec2f(1.0) + v2 * 0.015625, shape.lanes);',
+						'\tlet r2c = butterflyMaxVEC2F64Width32(invocation, dispatch, v2, shape.lanes);',
+						'\tlet r2d = butterflyMinVEC2F64Width32(invocation, dispatch, v2, shape.lanes);',
+						'\th = h ^ bitcast<u32>(r2a.x) ^ bitcast<u32>(r2a.y) ^ bitcast<u32>(r2b.x) ^ bitcast<u32>(r2b.y) ^ bitcast<u32>(r2c.x) ^ bitcast<u32>(r2c.y) ^ bitcast<u32>(r2d.x) ^ bitcast<u32>(r2d.y);',
+						'\tlet r4a = butterflySumVEC4F64Width8(invocation, dispatch, v4, shape.lanes);',
+						'\tlet r4b = butterflyMulVEC4F64Width4(invocation, dispatch, vec4f(1.0) + v4 * 0.015625, shape.lanes);',
+						'\tlet r4c = butterflyMaxVEC4F64Width8(invocation, dispatch, v4, shape.lanes);',
+						'\tlet r4d = butterflyMinVEC4F64Width8(invocation, dispatch, v4, shape.lanes);',
+						'\tout[l] = h ^ bitcast<u32>(r4a.x) ^ bitcast<u32>(r4a.w) ^ bitcast<u32>(r4b.y) ^ bitcast<u32>(r4c.z) ^ bitcast<u32>(r4d.w);',
+						'\tif (l == 0u) { out[64u] = readSubgroupSize(dispatch); }',
+					].join('\n'),
+				},
+				slots: {
+					fin: { access: 'read', element: 'u32' },
+					uin: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [
+					readSubgroupSize,
+					...bF32Ops,
+					...bU32Ops,
+					...bI32Ops,
+					...bVec2Ops,
+					...bVec4Ops,
+					bWidth4,
+					bVec4Mul,
+				],
+			})
+			const fWords = computeWGSLWords(
+				Array.from({ length: 64 }, (_, i) => Math.fround((((i * 7) % 19) - 9) * 0.25)),
+			)
+			const uWords = Array.from(
+				{ length: 64 },
+				(_, i) => (Math.imul(i + 1, 0x9e37_79b1) ^ 0x1357_9bdf) >>> 0,
+			)
+			const base64 = await evaluateDawnProgram(page, {
+				program: prog64,
+				options: { extensions: { subgroups: false } },
+				buffers: [
+					{ size: 256, words: fWords },
+					{ size: 256, words: uWords },
+					{ size: 260, words: [] },
+				],
+				slots: {
+					fin: { buffer: 0, offset: 0, size: 256 },
+					uin: { buffer: 1, offset: 0, size: 256 },
+					out: { buffer: 2, offset: 0, size: 260 },
+				},
+				batches: [
+					{
+						steps: [{ values: { lanes: 64 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 2, offset: 0, count: 65 }],
+					},
+				],
+			})
+			const sg64 = await evaluateDawnProgram(
+				page,
+				{
+					program: prog64,
+					options: { extensions: { subgroups: true } },
+					buffers: [
+						{ size: 256, words: fWords },
+						{ size: 256, words: uWords },
+						{ size: 260, words: [] },
+					],
+					slots: {
+						fin: { buffer: 0, offset: 0, size: 256 },
+						uin: { buffer: 1, offset: 0, size: 256 },
+						out: { buffer: 2, offset: 0, size: 260 },
+					},
+					batches: [
+						{
+							steps: [{ values: { lanes: 64 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 2, offset: 0, count: 65 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(base64.failure).toBeUndefined()
+			expect(sg64.failure).toBeUndefined()
+			const baseReads = requireValue(base64.batches[0]?.reads[0])
+			const sgReads = requireValue(sg64.batches[0]?.reads[0])
+			expect(sgReads[64]).toBeGreaterThanOrEqual(4)
+			expect(sgReads.slice(0, 64)).toStrictEqual(baseReads.slice(0, 64))
+
+			const b128 = createWGSLButterfly({
+				workgroup: 256,
+				width: 128,
+				operation: 'sum',
+				element: 'f32',
+			})
+			const prog256 = createWGSLProgram({
+				name: 'w3bButterflyHybrid256',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source:
+						'\tlet l = invocation.local_invocation_index;\n\tout[l] = bitcast<u32>(butterflySumF32256Width128(invocation, dispatch, bitcast<f32>(fin[l]), shape.lanes));',
+				},
+				slots: {
+					fin: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [b128],
+			})
+			const f256 = computeWGSLWords(
+				Array.from({ length: 256 }, (_, i) => Math.fround(((i % 23) - 11) * 0.5)),
+			)
+			const base256 = await evaluateDawnProgram(page, {
+				program: prog256,
+				options: { extensions: { subgroups: false } },
+				buffers: [
+					{ size: 1024, words: f256 },
+					{ size: 1024, words: [] },
+				],
+				slots: {
+					fin: { buffer: 0, offset: 0, size: 1024 },
+					out: { buffer: 1, offset: 0, size: 1024 },
+				},
+				batches: [
+					{
+						steps: [{ values: { lanes: 128 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: 256 }],
+					},
+				],
+			})
+			const sg256 = await evaluateDawnProgram(
+				page,
+				{
+					program: prog256,
+					options: { extensions: { subgroups: true } },
+					buffers: [
+						{ size: 1024, words: f256 },
+						{ size: 1024, words: [] },
+					],
+					slots: {
+						fin: { buffer: 0, offset: 0, size: 1024 },
+						out: { buffer: 1, offset: 0, size: 1024 },
+					},
+					batches: [
+						{
+							steps: [{ values: { lanes: 128 }, grid: [1, 1, 1] }],
+							reads: [{ buffer: 1, offset: 0, count: 256 }],
+						},
+					],
+				},
+				['subgroups'],
+			)
+			expect(sg256.batches[0]?.reads[0]).toStrictEqual(base256.batches[0]?.reads[0])
+		})
+
+		it('keeps every lane in each butterfly group bit-identical including +/-0 min and max', async () => {
+			const { page, adapter } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { lanes: 'u32' })
+			const bMin = createWGSLButterfly({
+				workgroup: 64,
+				width: 16,
+				operation: 'min',
+				element: 'f32',
+			})
+			const bMax = createWGSLButterfly({
+				workgroup: 64,
+				width: 16,
+				operation: 'max',
+				element: 'f32',
+			})
+			const prog = createWGSLProgram({
+				name: 'w3bButterflySignedZero',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet l = invocation.local_invocation_index;',
+						'\tlet v = bitcast<f32>(inputs[l]);',
+						'\tout[l] = bitcast<u32>(butterflyMinF3264Width16(invocation, dispatch, v, shape.lanes));',
+						'\tout[64u + l] = bitcast<u32>(butterflyMaxF3264Width16(invocation, dispatch, v, shape.lanes));',
+					].join('\n'),
+				},
+				slots: {
+					inputs: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [bMin, bMax],
+			})
+			const zeroSignBits = Array.from({ length: 64 }, (_, i) =>
+				i < 32
+					? i % 2 === 0
+						? 0x0000_0000
+						: 0x8000_0000
+					: (computeWGSLWords([Math.fround((i % 7) - 3)])[0] ?? 0),
+			)
+			const modes = adapter.subgroups.supported ? ([false, true] as const) : ([false] as const)
+			for (const useSubgroups of modes) {
+				const res = await evaluateDawnProgram(
+					page,
+					{
+						program: prog,
+						options: { extensions: { subgroups: useSubgroups } },
+						buffers: [
+							{ size: 256, words: zeroSignBits },
+							{ size: 512, words: [] },
+						],
+						slots: {
+							inputs: { buffer: 0, offset: 0, size: 256 },
+							out: { buffer: 1, offset: 0, size: 512 },
+						},
+						batches: [
+							{
+								steps: [{ values: { lanes: 16 }, grid: [1, 1, 1] }],
+								reads: [{ buffer: 1, offset: 0, count: 128 }],
+							},
+						],
+					},
+					useSubgroups ? ['subgroups'] : [],
+				)
+				expect(res.failure).toBeUndefined()
+				const out = requireValue(res.batches[0]?.reads[0])
+				for (let group = 0; group < 4; group += 1) {
+					const gMin = out[group * 16]
+					const gMax = out[64 + group * 16]
+					for (let offset = 1; offset < 16; offset += 1) {
+						expect(out[group * 16 + offset]).toBe(gMin)
+						expect(out[64 + group * 16 + offset]).toBe(gMax)
+					}
+				}
+			}
+		})
+
+		it('compiles WGSL_COMPLEX_ALGEBRA standalone and matches infer RoPE arithmetic bit-identically', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const prog = createWGSLProgram({
+				name: 'w3bComplexRopeDawn',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet idx = invocation.local_invocation_index;',
+						'\tif (idx >= shape.count) { return; }',
+						'\tlet b = idx * 4u;',
+						'\tlet first = bitcast<f32>(inputs[b]);',
+						'\tlet second = bitcast<f32>(inputs[b + 1u]);',
+						'\tlet cosine = bitcast<f32>(inputs[b + 2u]);',
+						'\tlet sine = bitcast<f32>(inputs[b + 3u]);',
+						'\tlet fwd = multiplyComplex(vec2f(first, second), vec2f(cosine, sine));',
+						'\tlet inv = multiplyComplex(vec2f(first, second), conjugateComplex(vec2f(cosine, sine)));',
+						'\tlet refFwdX = first * cosine - second * sine;',
+						'\tlet refFwdY = second * cosine + first * sine;',
+						'\tlet refInvX = first * cosine + second * sine;',
+						'\tlet refInvY = second * cosine - first * sine;',
+						'\tout[b] = select(1u, 0u, bitcast<u32>(fwd.x) == bitcast<u32>(refFwdX));',
+						'\tout[b + 1u] = select(1u, 0u, bitcast<u32>(fwd.y) == bitcast<u32>(refFwdY));',
+						'\tout[b + 2u] = select(1u, 0u, bitcast<u32>(inv.x) == bitcast<u32>(refInvX));',
+						'\tout[b + 3u] = select(1u, 0u, bitcast<u32>(inv.y) == bitcast<u32>(refInvY));',
+					].join('\n'),
+				},
+				slots: {
+					inputs: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_COMPLEX_ALGEBRA],
+			})
+			expect(renderWGSLProgram(prog)).not.toContain('fn computeErf(')
+			const ropeInputs = [
+				[1.5, -2.25, 0.8, 0.6],
+				[-0.5, 3.0, 0.0, 1.0],
+				[0.0, -0.0, -1.0, 0.0],
+				[1e-20, -1e-20, 0.70710677, -0.70710677],
+				[42.5, 13.75, -0.5, 0.8660254],
+			] as const
+			const inWords = Array.from(new Uint32Array(new Float32Array(ropeInputs.flat()).buffer))
+			const outCount = ropeInputs.length * 4
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: inWords.length * 4, words: inWords },
+					{ size: outCount * 4, words: [] },
+				],
+				slots: {
+					inputs: { buffer: 0, offset: 0, size: inWords.length * 4 },
+					out: { buffer: 1, offset: 0, size: outCount * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count: ropeInputs.length }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 1, offset: 0, count: outCount }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.batches[0]?.reads[0]).toStrictEqual(Array.from({ length: outCount }, () => 0))
 		})
 	})
 })

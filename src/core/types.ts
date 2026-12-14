@@ -1220,7 +1220,7 @@ export type WGSLReduceOperation = (typeof WGSL_REDUCE_OPERATIONS)[number]
 export type WGSLReduceElement = (typeof WGSL_REDUCE_ELEMENTS)[number]
 
 /**
- * Holds a partition width supported by `createWGSLReduce`, `createWGSLMonoidReduce`, `createWGSLSort`, and `createWGSLPairSort`.
+ * Holds a partition width supported by `createWGSLReduce`, `createWGSLButterfly`, `createWGSLMonoidReduce`, `createWGSLSort`, and `createWGSLPairSort`.
  *
  * @example
  * ```ts
@@ -1258,6 +1258,34 @@ export interface WGSLReduceInput {
 	readonly element: WGSLReduceElement
 	/** Permits subgroup reordering during reduction when `true`; keeps a fixed binary tree combine order when `false`. Default: `false`. */
 	readonly reordered?: boolean
+}
+
+/**
+ * Carries the input `createWGSLButterfly` builds an ascending XOR butterfly reduction fragment from.
+ *
+ * @remarks
+ * `operation` is required (`'and'`, `'or'`, and `'xor'` take `'u32'` or `'i32'` only;
+ * `createWGSLButterfly` refuses floating-point elements with them under code `ARGUMENT`). `width`
+ * defaults to `workgroup` and must not exceed `workgroup`. Both the default shared-memory body and
+ * the `subgroups` variant combine canonical `(lower, upper)` lane pairs at each ascending power-of-two
+ * stride (`1..width / 2`) gated by `lanes >= stride * 2u`.
+ *
+ * @example
+ * ```ts
+ * const input: WGSLButterflyInput = { workgroup: 64, width: 16, operation: 'sum', element: 'f32' }
+ * ```
+ */
+export interface WGSLButterflyInput {
+	/** Names the fragment. Default: a name built from `operation`, `element`, `workgroup`, and `width`. */
+	readonly name?: string
+	/** Holds the workgroup invocation count the butterfly reduction needs. */
+	readonly workgroup: WGSLWorkgroup
+	/** Holds the maximum power-of-two lane span reduced inside each workgroup. Default: `workgroup`. */
+	readonly width?: WGSLReduceWidth
+	/** Names the combining operation. */
+	readonly operation: WGSLReduceOperation
+	/** Names the element type reduced. */
+	readonly element: WGSLReduceElement
 }
 
 /**
