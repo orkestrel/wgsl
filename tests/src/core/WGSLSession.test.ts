@@ -1,11 +1,33 @@
+import type { WGSLProgram } from '@src/core'
 import {
 	collectWGSLSections,
+	createWGSLArgReduce,
+	createWGSLBroadcast,
+	createWGSLButterfly,
+	createWGSLCompact,
+	createWGSLFourier,
 	createWGSLFragment,
+	createWGSLHadamard,
+	createWGSLHistogram,
+	createWGSLMonoidReduce,
+	createWGSLMonoidScan,
+	createWGSLPairSort,
+	createWGSLPartition,
+	createWGSLPermute,
+	createWGSLPolar,
 	createWGSLProgram,
+	createWGSLReduce,
+	createWGSLRadixRank,
+	createWGSLScan,
+	createWGSLSegmentedReduce,
+	createWGSLSegmentedScan,
 	createWGSLSession,
+	createWGSLSort,
 	createWGSLStruct,
+	createWGSLTranspose,
 	isWGSLError,
 	WGSL_HALF,
+	WGSL_JOIN,
 	WGSL_PEAK,
 	WGSL_PLACE,
 	WGSL_SUM,
@@ -16,16 +38,36 @@ import { createRecorder, requireValue, waitForCondition, waitForDelay } from '@o
 import { describe, expect, it } from 'vitest'
 import {
 	createWGSLSetlike,
+	WGSL_ADD_PROGRAM,
+	WGSL_BARRIER_PROGRAM,
+	WGSL_BFLOAT_PROGRAM,
 	WGSL_BROKEN_MARKER,
 	WGSL_BROKEN_PROGRAM,
+	WGSL_BYTES_PROGRAM,
+	WGSL_COMPOSED_PROGRAM,
 	WGSL_COPY_PROGRAM,
 	WGSL_COUNT_SHAPE,
+	WGSL_DIAMOND_PROGRAM,
+	WGSL_DIVERGENT_PROGRAM,
+	WGSL_EMPTY_PROGRAM,
 	WGSL_FILL_PROGRAM,
+	WGSL_FLOAT_PROGRAM,
+	WGSL_GATED_PROGRAM,
 	WGSL_HALF_PROGRAM,
+	WGSL_JOIN_PROGRAM,
+	WGSL_MATH_PROGRAM,
+	WGSL_MEGA_PROGRAM,
+	WGSL_ONLINE_PROGRAM,
+	WGSL_PAIR_PROGRAM,
 	WGSL_PEAK_PROGRAM,
 	WGSL_PLACE_PROGRAM,
+	WGSL_POINTER_PROGRAM,
+	WGSL_ROW_PROGRAM,
+	WGSL_SLICE_PROGRAM,
+	WGSL_SPLIT_PROGRAM,
 	WGSL_STORAGE_USAGE,
 	WGSL_SUM_PROGRAM,
+	WGSL_WIDE_PROGRAM,
 	WGSLCounter,
 } from '../../setup.js'
 
@@ -62,6 +104,298 @@ const BROKEN_MESSAGE = Object.freeze({
 	offset: 0,
 	message: "cannot initialize let of type 'u32' with value of type 'abstract-float'",
 } as const)
+
+const WORKGROUP_SLOTS = Object.freeze({
+	destination: { access: 'read_write', element: 'u32' },
+} as const)
+const WORKGROUP_ENTRY = Object.freeze({
+	name: 'main',
+	size: [1, 1, 1],
+	source: '',
+} as const)
+const WORKGROUP_PASS_CASES: ReadonlyArray<{
+	readonly label: string
+	readonly features: readonly string[]
+	readonly limit: number
+	readonly source: string
+}> = Object.freeze([
+	{
+		label: '4096 f32 elements (16384 bytes)',
+		features: [],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<f32, 4096>;',
+	},
+	{
+		label: '8192 f16 elements (16384 bytes)',
+		features: ['shader-f16'],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<f16, 8192>;',
+	},
+	{
+		label: '2048 vec2f elements (16384 bytes)',
+		features: [],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<vec2<f32>, 2048>;',
+	},
+	{
+		label: '1024 vec3f elements with 16-byte array stride (16384 bytes)',
+		features: [],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<vec3<f32>, 1024>;',
+	},
+	{
+		label: '2048 vec3h elements with 8-byte array stride (16384 bytes)',
+		features: ['shader-f16'],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<vec3<f16>, 2048>;',
+	},
+	{
+		label: '1024 vec4f elements (16384 bytes)',
+		features: [],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<vec4f, 1024>;',
+	},
+	{
+		label: '4096 atomic<u32> elements (16384 bytes)',
+		features: [],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<atomic<u32>, 4096>;',
+	},
+	{
+		label: '341 mat3x3f elements (16368 bytes)',
+		features: [],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<mat3x3f, 341>;',
+	},
+	{
+		label: 'nested array<array<vec3f, 4>, 256> (16384 bytes)',
+		features: [],
+		limit: 16_384,
+		source: 'var<workgroup> sharedBuf: array<array<vec3f, 4>, 256>;',
+	},
+	{
+		label: '512 aligned struct elements (16384 bytes)',
+		features: ['shader-f16'],
+		limit: 16_384,
+		source: [
+			'struct Cell { head: f16, vec: vec3f, tail: f32, }',
+			'var<workgroup> sharedBuf: array<Cell, 512>;',
+		].join('\n'),
+	},
+	{
+		label: 'f32 scalar plus 4092 f32 array (16 + 16368 = 16384 bytes)',
+		features: [],
+		limit: 16_384,
+		source: 'var<workgroup> flag: f32;\nvar<workgroup> sharedBuf: array<f32, 4092>;',
+	},
+	{
+		label: 'commented-out huge arrays inside // and nested /* /* */ */',
+		features: [],
+		limit: 16_384,
+		source: [
+			'// var<workgroup> ignoredLine: array<f32, 10000>;',
+			'/* outer /* var<workgroup> ignoredInner: array<vec4f, 5000>; */ var<workgroup> ignoredOuter: array<f32, 10000>; */',
+			'/* // */ var<workgroup> liveA: array<f32, 64>;',
+			'// /* unclosed block inside line comment',
+			'var<workgroup> liveB: array<f32, 64>;',
+		].join('\n'),
+	},
+	{
+		label: '1536 vec4f elements (24576 bytes) under a 32768-byte limit',
+		features: [],
+		limit: 32_768,
+		source: 'var<workgroup> sharedBuf: array<vec4f, 1536>;',
+	},
+	{
+		label: 'conservatively skipped non-numeric or unknown types',
+		features: [],
+		limit: 16_384,
+		source: [
+			'fn dynamicLen() -> u32 { return 100000u; }',
+			'var<workgroup> unknownLen: array<f32, dynamicLen()>;',
+			'var<workgroup> unknownType: MissingStruct;',
+		].join('\n'),
+	},
+])
+
+const WORKGROUP_REJECT_CASES: ReadonlyArray<{
+	readonly label: string
+	readonly features: readonly string[]
+	readonly limit: number
+	readonly bytes: number
+	readonly source: string
+}> = Object.freeze([
+	{
+		label: '4097 f32 elements (16400 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_400,
+		source: 'var<workgroup> sharedBuf: array<f32, 4097>;',
+	},
+	{
+		label: '8193 f16 elements (16400 > 16384)',
+		features: ['shader-f16'],
+		limit: 16_384,
+		bytes: 16_400,
+		source: 'var<workgroup> sharedBuf: array<f16, 8193>;',
+	},
+	{
+		label: '2049 vec2f elements (16400 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_400,
+		source: 'var<workgroup> sharedBuf: array<vec2f, 2049>;',
+	},
+	{
+		label: '1025 vec3f elements with 16-byte stride (16400 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_400,
+		source: 'var<workgroup> sharedBuf: array<vec3<f32>, 1025>;',
+	},
+	{
+		label: '2049 vec3h elements with 8-byte stride (16400 > 16384)',
+		features: ['shader-f16'],
+		limit: 16_384,
+		bytes: 16_400,
+		source: 'var<workgroup> sharedBuf: array<vec3h, 2049>;',
+	},
+	{
+		label: '1025 vec4f elements (16400 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_400,
+		source: 'var<workgroup> sharedBuf: array<vec4<f32>, 1025>;',
+	},
+	{
+		label: '4097 atomic<u32> elements (16400 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_400,
+		source: 'var<workgroup> sharedBuf: array<atomic<u32>, 4097>;',
+	},
+	{
+		label: '342 mat3x3f elements (16416 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_416,
+		source: 'var<workgroup> sharedBuf: array<mat3x3f, 342>;',
+	},
+	{
+		label: 'nested array<array<vec3f, 4>, 257> (16448 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_448,
+		source: 'var<workgroup> sharedBuf: array<array<vec3f, 4>, 257>;',
+	},
+	{
+		label: '513 aligned struct elements with trailing padding (16416 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_416,
+		source: [
+			'struct TailPad { vec: vec4f, tail: f32, }',
+			'var<workgroup> sharedBuf: array<TailPad, 513>;',
+		].join('\n'),
+	},
+	{
+		label: 'f32 scalar plus 4093 f32 array (16 + 16384 = 16400 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_400,
+		source: 'var<workgroup> flag: f32;\nvar<workgroup> sharedBuf: array<f32, 4093>;',
+	},
+	{
+		label: 'module-scope const arithmetic array length (16400 > 16384)',
+		features: [],
+		limit: 16_384,
+		bytes: 16_400,
+		source: ['const BASE: u32 = 1024u;', 'var<workgroup> sharedBuf: array<vec4f, BASE + 1u>;'].join(
+			'\n',
+		),
+	},
+	{
+		label: '2049 vec4f elements (32784 > 32768)',
+		features: [],
+		limit: 32_768,
+		bytes: 32_784,
+		source: 'var<workgroup> sharedBuf: array<vec4f, 2049>;',
+	},
+])
+
+const TRANSITIVE_LEAF = createWGSLFragment({
+	name: 'transitiveLeaf',
+	source: 'var<workgroup> leafTile: array<f32, 2048>;',
+})
+const TRANSITIVE_MID = createWGSLFragment({
+	name: 'transitiveMid',
+	source: 'var<workgroup> midTile: array<f32, 2048>;',
+	uses: [TRANSITIVE_LEAF],
+})
+const VARIANT_BUDGET_FRAGMENT = createWGSLFragment({
+	name: 'variantBudget',
+	source: 'var<workgroup> variantTile: array<f32, 5000>;',
+	variants: [
+		{
+			extensions: ['f16'],
+			source: 'var<workgroup> variantTile: array<f16, 5000>;',
+		},
+	],
+})
+const EXISTING_WORKGROUP_FRAGMENTS = Object.freeze([
+	WGSL_PLACE,
+	WGSL_SUM,
+	WGSL_PEAK,
+	WGSL_JOIN,
+	createWGSLReduce({ workgroup: 256, operation: 'sum', element: 'f32' }),
+	createWGSLArgReduce({ workgroup: 256, operation: 'max', element: 'f32' }),
+	createWGSLScan({ workgroup: 256, element: 'u32', exclusive: true }),
+	createWGSLBroadcast({ workgroup: 256, element: 'f32' }),
+	createWGSLSort({ workgroup: 256, order: 'ascending', element: 'u32' }),
+	createWGSLPairSort({ workgroup: 256, order: 'descending', element: 'f32' }),
+	createWGSLMonoidReduce({ workgroup: 256, monoid: 'exp' }),
+	createWGSLMonoidScan({ workgroup: 256, monoid: 'exp' }),
+	createWGSLHadamard({ workgroup: 256 }),
+	createWGSLTranspose({ tile: 32, element: 'f32' }),
+	createWGSLCompact({ workgroup: 256 }),
+	createWGSLPartition({ workgroup: 256 }),
+	createWGSLHistogram({ workgroup: 64, bins: 256 }),
+	createWGSLSegmentedScan({ workgroup: 256, element: 'f32', exclusive: true }),
+	createWGSLSegmentedReduce({ workgroup: 256, operation: 'sum', element: 'f32' }),
+	createWGSLRadixRank({ workgroup: 256 }),
+	createWGSLPermute({ workgroup: 256, element: 'f32' }),
+	createWGSLFourier({ workgroup: 256 }),
+	createWGSLPolar({ tile: 16 }),
+	createWGSLButterfly({ workgroup: 256, operation: 'sum', element: 'f32' }),
+] as const)
+const EXISTING_SETUP_PROGRAMS: readonly WGSLProgram[] = Object.freeze([
+	WGSL_COPY_PROGRAM,
+	WGSL_FILL_PROGRAM,
+	WGSL_PAIR_PROGRAM,
+	WGSL_ADD_PROGRAM,
+	WGSL_EMPTY_PROGRAM,
+	WGSL_PLACE_PROGRAM,
+	WGSL_SUM_PROGRAM,
+	WGSL_PEAK_PROGRAM,
+	WGSL_HALF_PROGRAM,
+	WGSL_DIAMOND_PROGRAM,
+	WGSL_COMPOSED_PROGRAM,
+	WGSL_BARRIER_PROGRAM,
+	WGSL_DIVERGENT_PROGRAM,
+	WGSL_POINTER_PROGRAM,
+	WGSL_SLICE_PROGRAM,
+	WGSL_BYTES_PROGRAM,
+	WGSL_BFLOAT_PROGRAM,
+	WGSL_FLOAT_PROGRAM,
+	WGSL_MATH_PROGRAM,
+	WGSL_ONLINE_PROGRAM,
+	WGSL_JOIN_PROGRAM,
+	WGSL_ROW_PROGRAM,
+	WGSL_SPLIT_PROGRAM,
+	WGSL_GATED_PROGRAM,
+	WGSL_MEGA_PROGRAM,
+	WGSL_WIDE_PROGRAM,
+] as const)
 
 describe('WGSLSession', () => {
 	it('creates its uniform buffer and uniform layout and borrows the device', () => {
@@ -915,5 +1249,167 @@ describe('WGSLSession', () => {
 		expect(counter.count('createBuffer')).toBe(0)
 		const firstBatchTargets = counter.copies.calls.slice(0, 3).map(([, , dest]) => dest.size)
 		expect(firstBatchTargets).toStrictEqual([256, 1024, 4096])
+	})
+
+	it.for(WORKGROUP_PASS_CASES)(
+		'`prepare` accepts workgroup storage within limit for $label',
+		async ({ features, limit, source }) => {
+			const counter = new WGSLCounter({
+				features,
+				limits: { maxComputeWorkgroupStorageSize: limit },
+			})
+			const session = createWGSLSession(counter.device)
+			const fragment = createWGSLFragment({ name: 'sharedTile', source })
+			const program = createWGSLProgram({
+				name: 'budgetPass',
+				entry: WORKGROUP_ENTRY,
+				slots: WORKGROUP_SLOTS,
+				uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+				uses: [fragment],
+			})
+			await expect(session.prepare(program)).resolves.toHaveProperty('pipeline')
+			expect(counter.count('createShaderModule')).toBe(1)
+			expect(counter.count('createComputePipelineAsync')).toBe(1)
+		},
+	)
+
+	it.for(WORKGROUP_REJECT_CASES)(
+		'`prepare` refuses workgroup storage above limit with LIMIT before shader or pipeline creation for $label',
+		async ({ features, limit, bytes, source }) => {
+			const counter = new WGSLCounter({
+				features,
+				limits: { maxComputeWorkgroupStorageSize: limit },
+			})
+			const session = createWGSLSession(counter.device)
+			const fragment = createWGSLFragment({ name: 'sharedTile', source })
+			const program = createWGSLProgram({
+				name: 'budgetFail',
+				entry: WORKGROUP_ENTRY,
+				slots: WORKGROUP_SLOTS,
+				uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+				uses: [fragment],
+			})
+			await expect(session.prepare(program)).rejects.toMatchObject({
+				name: 'WGSLError',
+				code: 'LIMIT',
+				context: { name: 'budgetFail', bytes, limit },
+			})
+			expect(counter.count('createShaderModule')).toBe(0)
+			expect(counter.count('createComputePipelineAsync')).toBe(0)
+		},
+	)
+
+	it('`prepare` sums workgroup storage across transitive uses fragments before shader creation', async () => {
+		const fitting = createWGSLProgram({
+			name: 'transitiveFit',
+			entry: WORKGROUP_ENTRY,
+			slots: WORKGROUP_SLOTS,
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+			uses: [TRANSITIVE_MID],
+		})
+		const exceeding = createWGSLProgram({
+			name: 'transitiveOverflow',
+			entry: WORKGROUP_ENTRY,
+			slots: WORKGROUP_SLOTS,
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+			uses: [
+				TRANSITIVE_MID,
+				createWGSLFragment({ name: 'extraWord', source: 'var<workgroup> extra: f32;' }),
+			],
+		})
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		await expect(session.prepare(fitting)).resolves.toHaveProperty('pipeline')
+		counter.clear()
+		await expect(session.prepare(exceeding)).rejects.toMatchObject({
+			code: 'LIMIT',
+			context: { name: 'transitiveOverflow', bytes: 16_400, limit: 16_384 },
+		})
+		expect(counter.count('createShaderModule')).toBe(0)
+		expect(counter.count('createComputePipelineAsync')).toBe(0)
+	})
+
+	it('`prepare` validates workgroup storage for the selected f16 vs f32 variant', async () => {
+		const program = createWGSLProgram({
+			name: 'variantBudgetProgram',
+			entry: WORKGROUP_ENTRY,
+			slots: WORKGROUP_SLOTS,
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+			uses: [VARIANT_BUDGET_FRAGMENT],
+		})
+		const plainCounter = new WGSLCounter()
+		await expect(createWGSLSession(plainCounter.device).prepare(program)).rejects.toMatchObject({
+			code: 'LIMIT',
+			context: { name: 'variantBudgetProgram', bytes: 20_000, limit: 16_384 },
+		})
+		expect(plainCounter.count('createShaderModule')).toBe(0)
+
+		const f16Counter = new WGSLCounter({ features: ['shader-f16'] })
+		const f16Session = createWGSLSession(f16Counter.device)
+		await expect(f16Session.prepare(program, { extensions: { f16: false } })).rejects.toMatchObject(
+			{
+				code: 'LIMIT',
+				context: { name: 'variantBudgetProgram', bytes: 20_000, limit: 16_384 },
+			},
+		)
+		expect(f16Counter.count('createShaderModule')).toBe(0)
+		await expect(f16Session.prepare(program)).resolves.toHaveProperty('pipeline')
+		expect(f16Counter.count('createShaderModule')).toBe(1)
+	})
+
+	it('`prepare` resolves override constants and defaults when checking workgroup storage budget', async () => {
+		const program = createWGSLProgram({
+			name: 'overrideBudget',
+			entry: WORKGROUP_ENTRY,
+			slots: WORKGROUP_SLOTS,
+			uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+			overrides: { COUNT: { element: 'u32', value: 16 } },
+			uses: [
+				createWGSLFragment({
+					name: 'overrideTile',
+					source: 'var<workgroup> tile: array<f32, COUNT>;',
+				}),
+			],
+		})
+		const counter = new WGSLCounter()
+		const session = createWGSLSession(counter.device)
+		await expect(session.prepare(program)).resolves.toHaveProperty('pipeline')
+		expect(counter.count('createShaderModule')).toBe(1)
+		expect(counter.count('createComputePipelineAsync')).toBe(1)
+
+		await expect(session.prepare(program, { constants: { COUNT: 4097 } })).rejects.toMatchObject({
+			code: 'LIMIT',
+			context: { name: 'overrideBudget', bytes: 16_400, limit: 16_384 },
+		})
+		expect(counter.count('createShaderModule')).toBe(1)
+		expect(counter.count('createComputePipelineAsync')).toBe(1)
+
+		const freshCounter = new WGSLCounter()
+		await expect(
+			createWGSLSession(freshCounter.device).prepare(program, { constants: { COUNT: 4097 } }),
+		).rejects.toMatchObject({
+			code: 'LIMIT',
+			context: { name: 'overrideBudget', bytes: 16_400, limit: 16_384 },
+		})
+		expect(freshCounter.count('createShaderModule')).toBe(0)
+		expect(freshCounter.count('createComputePipelineAsync')).toBe(0)
+	})
+
+	it('`prepare` produces zero false refusals across existing programs and maximum-size factories', async () => {
+		const counter = new WGSLCounter({ features: ['shader-f16', 'subgroups'] })
+		const session = createWGSLSession(counter.device)
+		const factoryPrograms = EXISTING_WORKGROUP_FRAGMENTS.map((fragment, index) =>
+			createWGSLProgram({
+				name: `factoryCheck${index}`,
+				entry: { name: 'main', size: [fragment.workgroup ?? 64, 1, 1], source: '' },
+				slots: WORKGROUP_SLOTS,
+				uniform: { name: 'shape', struct: WGSL_COUNT_SHAPE },
+				uses: [fragment],
+			}),
+		)
+		const results = await Promise.all(
+			[...EXISTING_SETUP_PROGRAMS, ...factoryPrograms].map((program) => session.prepare(program)),
+		)
+		expect(results.every((statement) => statement.pipeline !== undefined)).toBe(true)
 	})
 })

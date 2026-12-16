@@ -79,7 +79,8 @@ import { WGSLStatement } from './WGSLStatement.js'
  * synchronous push and pop of a `validation` error scope; a compiler error rejects that `prepare`
  * with code `COMPILE` and its `line`, `column`, and section attribution in `context` while the
  * session stays `open`. Thrown with code `LIMIT` when `uniform.size`, a staging allocation, a
- * uniform struct size, a workgroup size, or a slot count passes the device's limits; with code
+ * uniform struct size, a workgroup size, linked workgroup storage, or a slot count passes the
+ * device's limits; with code
  * `VALIDATION` when half-precision storage slots lack an active `f16` extension or `batch()` is
  * called while another batch is open; and with code `ARGUMENT` for malformed options or invalid
  * override constants. Staging buffers lease through a best-fit power-of-two pool that retains up to
@@ -360,6 +361,7 @@ export class WGSLSession implements WGSLSessionInterface {
 		const slotList = slotEntries.map(([, slot]) => slot)
 		this.#fit(name, entry.size, slotList.length, program.uniform.struct.size)
 		const text = renderWGSLProgram(program, renderOptions)
+		this.#budget(name, text, program.overrides, resolved.constants)
 		const layout = this.#layout(slotList)
 		const pipelineKey = constantsKey.length === 0 ? text : `${text}\0${constantsKey}`
 		const ready = this.#ready.get(pipelineKey)
@@ -495,6 +497,600 @@ export class WGSLSession implements WGSLSessionInterface {
 				},
 			)
 		}
+	}
+
+	// Rejects a linked program whose static var<workgroup> declarations exceed maxComputeWorkgroupStorageSize.
+	#budget(
+		name: string,
+		text: string,
+		overrides: WGSLOverrideMap,
+		supplied: Readonly<Record<string, unknown>> | undefined,
+	): void {
+		const limit = this.#device.limits?.maxComputeWorkgroupStorageSize ?? 16_384
+		const stripped = this.#stripComments(text)
+		const moduleScope = this.#extractModuleScope(stripped)
+		const constants = this.#collectNumericConstants(moduleScope, overrides, supplied)
+		const aliases = this.#collectAliases(moduleScope)
+		const structs = this.#collectStructs(stripped)
+		const cache = new Map<string, { readonly size: number; readonly align: number }>()
+		const matches = [
+			...moduleScope.matchAll(
+				/\bvar\s*<\s*workgroup\s*>\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*([^;=]+?)\s*(?:=[^;]*)?;/gu,
+			),
+		]
+		const bytes = matches.reduce((total, match) => {
+			const typeText = match[1]?.trim() ?? ''
+			const layout = this.#resolveWGSLType(typeText, structs, aliases, constants, cache, new Set())
+			if (layout === undefined) return total
+			const aligned = Math.ceil(layout.size / layout.align) * layout.align
+			const padded = Math.ceil(aligned / 16) * 16
+			return total + padded
+		}, 0)
+		if (bytes > limit) {
+			throw new WGSLError(
+				`The workgroup storage of ${preview(name)} requires ${bytes} bytes, exceeding the device limit of ${limit} bytes.`,
+				{ code: 'LIMIT', context: { name, bytes, limit } },
+			)
+		}
+	}
+
+	// Strips WGSL line comments and nested block comments while keeping token separation.
+	#stripComments(source: string): string {
+		const chunks: string[] = []
+		let depth = 0
+		let inLine = false
+		let skipNext = false
+		let spanStart = 0
+		for (let index = 0; index < source.length; index += 1) {
+			if (skipNext) {
+				skipNext = false
+				continue
+			}
+			const ch = source[index]
+			const next = source[index + 1]
+			if (inLine) {
+				if (ch === '\n') {
+					inLine = false
+					spanStart = index
+				}
+				continue
+			}
+			if (depth > 0) {
+				if (ch === '/' && next === '*') {
+					depth += 1
+					skipNext = true
+				} else if (ch === '*' && next === '/') {
+					depth -= 1
+					skipNext = true
+					if (depth === 0) {
+						chunks.push(' ')
+						spanStart = index + 2
+					}
+				}
+				continue
+			}
+			if (ch === '/' && next === '/') {
+				if (index > spanStart) chunks.push(source.slice(spanStart, index))
+				inLine = true
+				skipNext = true
+			} else if (ch === '/' && next === '*') {
+				if (index > spanStart) chunks.push(source.slice(spanStart, index))
+				depth = 1
+				skipNext = true
+			}
+		}
+		if (depth === 0 && !inLine && spanStart < source.length) {
+			chunks.push(source.slice(spanStart))
+		}
+		return chunks.join('')
+	}
+
+	// Replaces braced block bodies with empty braces so module-scope matching ignores function bodies.
+	#extractModuleScope(source: string): string {
+		const chunks: string[] = []
+		let braceDepth = 0
+		let spanStart = 0
+		for (let index = 0; index < source.length; index += 1) {
+			const ch = source[index]
+			if (ch === '{') {
+				if (braceDepth === 0) chunks.push(source.slice(spanStart, index + 1))
+				braceDepth += 1
+			} else if (ch === '}' && braceDepth > 0) {
+				braceDepth -= 1
+				if (braceDepth === 0) spanStart = index
+			}
+		}
+		if (braceDepth === 0 && spanStart < source.length) {
+			chunks.push(source.slice(spanStart))
+		}
+		return chunks.join('')
+	}
+
+	// Collects numeric override and module-scope const values for array-length resolution.
+	#collectNumericConstants(
+		moduleScope: string,
+		overrides: WGSLOverrideMap,
+		supplied: Readonly<Record<string, unknown>> | undefined,
+	): ReadonlyMap<string, number> {
+		const constants = new Map<string, number>()
+		for (const [key, declaration] of Object.entries(overrides)) {
+			if (declaration.element !== 'u32' && declaration.element !== 'i32') continue
+			const raw =
+				supplied !== undefined && Object.hasOwn(supplied, key) ? supplied[key] : declaration.value
+			if (isSafeInteger(raw)) constants.set(key, raw)
+		}
+		for (const match of moduleScope.matchAll(
+			/\boverride\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^=]+?))?\s*=\s*([^;]+)\s*;/gu,
+		)) {
+			const ident = match[1]
+			const scalarType = match[2]?.trim()
+			const expr = match[3]
+			if (ident === undefined || expr === undefined || constants.has(ident)) continue
+			if (scalarType !== undefined && scalarType !== 'u32' && scalarType !== 'i32') continue
+			const evaluated = this.#evaluateCount(expr, constants)
+			if (evaluated !== undefined) constants.set(ident, evaluated)
+		}
+		const constDecls = [
+			...moduleScope.matchAll(
+				/\bconst\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^=]+?))?\s*=\s*([^;]+)\s*;/gu,
+			),
+		].flatMap((match): ReadonlyArray<readonly [string, string]> => {
+			const ident = match[1]
+			const scalarType = match[2]?.trim()
+			const expr = match[3]
+			if (ident === undefined || expr === undefined) return []
+			if (scalarType !== undefined && scalarType !== 'u32' && scalarType !== 'i32') return []
+			return [[ident, expr]]
+		})
+		for (let pass = 0; pass < constDecls.length; pass += 1) {
+			for (const [constName, expr] of constDecls) {
+				if (constants.has(constName)) continue
+				const evaluated = this.#evaluateCount(expr, constants)
+				if (evaluated !== undefined) constants.set(constName, evaluated)
+			}
+		}
+		return constants
+	}
+
+	// Collects module-scope WGSL type aliases.
+	#collectAliases(moduleScope: string): ReadonlyMap<string, string> {
+		const aliases = new Map<string, string>()
+		for (const match of moduleScope.matchAll(
+			/\b(?:alias|type)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+)\s*;/gu,
+		)) {
+			const aliasName = match[1]
+			const target = match[2]?.trim()
+			if (aliasName !== undefined && target !== undefined && target.length > 0) {
+				aliases.set(aliasName, target)
+			}
+		}
+		return aliases
+	}
+
+	// Collects declared WGSL structs and their unparsed member bodies.
+	#collectStructs(stripped: string): ReadonlyMap<string, string> {
+		const structs = new Map<string, string>()
+		for (const match of stripped.matchAll(/\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^{}]*)\}/gu)) {
+			const structName = match[1]
+			const body = match[2]
+			if (structName !== undefined && body !== undefined) structs.set(structName, body)
+		}
+		return structs
+	}
+
+	// Resolves a WGSL type expression to its byte size and alignment, or undefined if unresolvable.
+	#resolveWGSLType(
+		typeExpr: string,
+		structs: ReadonlyMap<string, string>,
+		aliases: ReadonlyMap<string, string>,
+		constants: ReadonlyMap<string, number>,
+		cache: Map<string, { readonly size: number; readonly align: number }>,
+		seen: ReadonlySet<string>,
+	): { readonly size: number; readonly align: number } | undefined {
+		const raw = typeExpr.trim()
+		if (raw.length === 0) return undefined
+		const aliasTarget = aliases.get(raw)
+		if (aliasTarget !== undefined) {
+			if (seen.has(raw)) return undefined
+			return this.#resolveWGSLType(
+				aliasTarget,
+				structs,
+				aliases,
+				constants,
+				cache,
+				new Set([...seen, raw]),
+			)
+		}
+		const cachedStruct = cache.get(raw)
+		if (cachedStruct !== undefined) return cachedStruct
+		const structBody = structs.get(raw)
+		if (structBody !== undefined) {
+			if (seen.has(raw)) return undefined
+			return this.#computeStructLayout(
+				raw,
+				structBody,
+				structs,
+				aliases,
+				constants,
+				cache,
+				new Set([...seen, raw]),
+			)
+		}
+		if (raw === 'f32' || raw === 'i32' || raw === 'u32' || raw === 'bool') {
+			return { size: 4, align: 4 }
+		}
+		if (raw === 'f16') return { size: 2, align: 2 }
+		if (raw === 'vec2f' || raw === 'vec2i' || raw === 'vec2u') return { size: 8, align: 8 }
+		if (raw === 'vec2h') return { size: 4, align: 4 }
+		if (raw === 'vec3f' || raw === 'vec3i' || raw === 'vec3u') return { size: 12, align: 16 }
+		if (raw === 'vec3h') return { size: 6, align: 8 }
+		if (raw === 'vec4f' || raw === 'vec4i' || raw === 'vec4u') return { size: 16, align: 16 }
+		if (raw === 'vec4h') return { size: 8, align: 8 }
+		const atomicMatch = raw.match(/^atomic\s*<\s*(.+)\s*>$/u)
+		if (atomicMatch !== null) {
+			const inner = this.#resolveWGSLType(
+				atomicMatch[1] ?? '',
+				structs,
+				aliases,
+				constants,
+				cache,
+				seen,
+			)
+			return inner !== undefined && inner.size === 4 && inner.align === 4 ? inner : undefined
+		}
+		const vecMatch = raw.match(/^vec([234])\s*<\s*(.+)\s*>$/u)
+		if (vecMatch !== null) {
+			const lanes = Number(vecMatch[1])
+			const elem = this.#resolveWGSLType(
+				vecMatch[2] ?? '',
+				structs,
+				aliases,
+				constants,
+				cache,
+				seen,
+			)
+			if (elem === undefined || elem.size !== elem.align || (elem.size !== 2 && elem.size !== 4)) {
+				return undefined
+			}
+			const align = (lanes === 2 ? 2 : 4) * elem.size
+			return { size: lanes * elem.size, align }
+		}
+		const matAliasMatch = raw.match(/^mat([234])x([234])([fh])$/u)
+		if (matAliasMatch !== null) {
+			const cols = Number(matAliasMatch[1])
+			const rows = Number(matAliasMatch[2])
+			const scalar = matAliasMatch[3] === 'h' ? 2 : 4
+			const colAlign = (rows === 2 ? 2 : 4) * scalar
+			return { size: cols * colAlign, align: colAlign }
+		}
+		const matMatch = raw.match(/^mat([234])x([234])\s*<\s*(.+)\s*>$/u)
+		if (matMatch !== null) {
+			const cols = Number(matMatch[1])
+			const rows = Number(matMatch[2])
+			const elem = this.#resolveWGSLType(
+				matMatch[3] ?? '',
+				structs,
+				aliases,
+				constants,
+				cache,
+				seen,
+			)
+			if (elem === undefined || elem.size !== elem.align || (elem.size !== 2 && elem.size !== 4)) {
+				return undefined
+			}
+			const colAlign = (rows === 2 ? 2 : 4) * elem.size
+			return { size: cols * colAlign, align: colAlign }
+		}
+		const arrayMatch = raw.match(/^array\s*<([\s\S]+)>$/u)
+		if (arrayMatch !== null) {
+			const args = this.#splitTopLevel(arrayMatch[1] ?? '', ',')
+			if (args.length !== 2) return undefined
+			const elem = this.#resolveWGSLType(args[0] ?? '', structs, aliases, constants, cache, seen)
+			const count = this.#evaluateCount(args[1] ?? '', constants)
+			if (elem === undefined || count === undefined || !isSafeInteger(count) || count <= 0) {
+				return undefined
+			}
+			const stride = Math.ceil(elem.size / elem.align) * elem.align
+			const size = stride * count
+			return isFiniteNumber(size) ? { size, align: elem.align } : undefined
+		}
+		return undefined
+	}
+
+	// Computes and caches WGSL struct byte size and alignment from its member declarations.
+	#computeStructLayout(
+		structName: string,
+		body: string,
+		structs: ReadonlyMap<string, string>,
+		aliases: ReadonlyMap<string, string>,
+		constants: ReadonlyMap<string, number>,
+		cache: Map<string, { readonly size: number; readonly align: number }>,
+		seen: ReadonlySet<string>,
+	): { readonly size: number; readonly align: number } | undefined {
+		const members = this.#splitTopLevel(body, ',')
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0)
+		if (members.length === 0) return undefined
+		const layout = members.reduce<{ readonly cursor: number; readonly align: number } | undefined>(
+			(acc, member) => {
+				if (acc === undefined) return undefined
+				const parsed = this.#parseMemberAttributes(member, constants, undefined, undefined)
+				if (parsed === undefined) return undefined
+				const colon = parsed.rest.indexOf(':')
+				if (colon === -1) return undefined
+				const memberType = parsed.rest.slice(colon + 1).trim()
+				const memberLayout = this.#resolveWGSLType(
+					memberType,
+					structs,
+					aliases,
+					constants,
+					cache,
+					seen,
+				)
+				if (memberLayout === undefined) return undefined
+				const align =
+					parsed.align !== undefined
+						? Math.max(memberLayout.align, parsed.align)
+						: memberLayout.align
+				const size =
+					parsed.size !== undefined ? Math.max(memberLayout.size, parsed.size) : memberLayout.size
+				const offset = Math.ceil(acc.cursor / align) * align
+				return { cursor: offset + size, align: Math.max(acc.align, align) }
+			},
+			{ cursor: 0, align: 1 },
+		)
+		if (layout === undefined) return undefined
+		const totalSize = Math.ceil(layout.cursor / layout.align) * layout.align
+		const result = { size: totalSize, align: layout.align }
+		cache.set(structName, result)
+		return result
+	}
+
+	// Extracts @align and @size member attributes before a struct field declaration.
+	#parseMemberAttributes(
+		text: string,
+		constants: ReadonlyMap<string, number>,
+		customAlign: number | undefined,
+		customSize: number | undefined,
+	):
+		| {
+				readonly align: number | undefined
+				readonly size: number | undefined
+				readonly rest: string
+		  }
+		| undefined {
+		const trimmed = text.trimStart()
+		if (!trimmed.startsWith('@')) return { align: customAlign, size: customSize, rest: trimmed }
+		const nameMatch = trimmed.match(/^@([A-Za-z_][A-Za-z0-9_]*)\s*/u)
+		if (nameMatch === null) return undefined
+		const attrName = nameMatch[1]
+		const afterName = nameMatch[0].length
+		if (trimmed[afterName] !== '(') {
+			return this.#parseMemberAttributes(
+				trimmed.slice(afterName),
+				constants,
+				customAlign,
+				customSize,
+			)
+		}
+		const closeIndex = this.#findClosingParen(trimmed, afterName)
+		if (closeIndex === -1) return undefined
+		const arg = trimmed.slice(afterName + 1, closeIndex)
+		const rest = trimmed.slice(closeIndex + 1)
+		if (attrName === 'align') {
+			const value = this.#evaluateCount(arg, constants)
+			if (value === undefined || value <= 0 || (value & (value - 1)) !== 0) return undefined
+			return this.#parseMemberAttributes(rest, constants, value, customSize)
+		}
+		if (attrName === 'size') {
+			const value = this.#evaluateCount(arg, constants)
+			if (value === undefined || value <= 0) return undefined
+			return this.#parseMemberAttributes(rest, constants, customAlign, value)
+		}
+		return this.#parseMemberAttributes(rest, constants, customAlign, customSize)
+	}
+
+	// Finds the matching ')' for '(' at openIndex, or -1 if unbalanced.
+	#findClosingParen(text: string, openIndex: number): number {
+		let depth = 0
+		for (let index = openIndex; index < text.length; index += 1) {
+			const ch = text[index]
+			if (ch === '(') depth += 1
+			else if (ch === ')') {
+				depth -= 1
+				if (depth === 0) return index
+			}
+		}
+		return -1
+	}
+
+	// Splits text on delimiter only outside <...>, (...), and [...] template/paren groups.
+	#splitTopLevel(text: string, delimiter: string): readonly string[] {
+		const parts: string[] = []
+		let angleDepth = 0
+		let parenDepth = 0
+		let bracketDepth = 0
+		let skipNext = false
+		let start = 0
+		for (let index = 0; index < text.length; index += 1) {
+			if (skipNext) {
+				skipNext = false
+				continue
+			}
+			const ch = text[index]
+			const next = text[index + 1]
+			if (ch === '(') parenDepth += 1
+			else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1)
+			else if (ch === '[') bracketDepth += 1
+			else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1)
+			else if (parenDepth === 0 && bracketDepth === 0) {
+				if (ch === '-' && next === '>') {
+					skipNext = true
+					continue
+				}
+				if (ch === '<') {
+					if (next === '<' || next === '=') skipNext = true
+					else angleDepth += 1
+					continue
+				}
+				if (ch === '>') {
+					if (next === '=') skipNext = true
+					else angleDepth = Math.max(0, angleDepth - 1)
+					continue
+				}
+			}
+			if (ch === delimiter && angleDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+				parts.push(text.slice(start, index))
+				start = index + 1
+			}
+		}
+		parts.push(text.slice(start))
+		return parts
+	}
+
+	// Evaluates a static integer expression of WGSL literals, const/override identifiers, and integer ops.
+	#evaluateCount(expr: string, constants: ReadonlyMap<string, number>): number | undefined {
+		const trimmed = expr.trim()
+		if (trimmed.length === 0) return undefined
+		const [value, next] = this.#parseBinary(trimmed, 0, 0, constants)
+		if (value === undefined || !isSafeInteger(value)) return undefined
+		return this.#skipSpaces(trimmed, next) === trimmed.length ? value : undefined
+	}
+
+	// Parses a binary expression at precedence level 0..5.
+	#parseBinary(
+		expr: string,
+		pos: number,
+		level: number,
+		constants: ReadonlyMap<string, number>,
+	): readonly [number | undefined, number] {
+		const [left, next] =
+			level >= 5
+				? this.#parseUnary(expr, pos, constants)
+				: this.#parseBinary(expr, pos, level + 1, constants)
+		return this.#parseBinaryTail(expr, next, left, level, constants)
+	}
+
+	// Continues parsing left-associative binary operators at precedence level 0..5.
+	#parseBinaryTail(
+		expr: string,
+		pos: number,
+		left: number | undefined,
+		level: number,
+		constants: ReadonlyMap<string, number>,
+	): readonly [number | undefined, number] {
+		const start = this.#skipSpaces(expr, pos)
+		const ch = expr[start]
+		const two = expr.slice(start, start + 2)
+		const op =
+			level === 0 && ch === '|' && two !== '||'
+				? '|'
+				: level === 1 && ch === '^'
+					? '^'
+					: level === 2 && ch === '&' && two !== '&&'
+						? '&'
+						: level === 3 && (two === '<<' || two === '>>')
+							? two
+							: level === 4 && (ch === '+' || ch === '-')
+								? ch
+								: level === 5 && (ch === '*' || ch === '/' || ch === '%')
+									? ch
+									: undefined
+		if (op === undefined) return [left, start]
+		const [right, next] =
+			level >= 5
+				? this.#parseUnary(expr, start + op.length, constants)
+				: this.#parseBinary(expr, start + op.length, level + 1, constants)
+		const raw =
+			left === undefined || right === undefined
+				? undefined
+				: op === '|'
+					? left | right
+					: op === '^'
+						? left ^ right
+						: op === '&'
+							? left & right
+							: op === '<<'
+								? right >= 0 && right <= 30
+									? left * 2 ** right
+									: undefined
+								: op === '>>'
+									? right >= 0 && right <= 31
+										? Math.floor(left / 2 ** right)
+										: undefined
+									: op === '+'
+										? left + right
+										: op === '-'
+											? left - right
+											: op === '*'
+												? left * right
+												: right === 0
+													? undefined
+													: op === '/'
+														? Math.trunc(left / right)
+														: left % right
+		const combined = raw !== undefined && isSafeInteger(raw) ? raw : undefined
+		return this.#parseBinaryTail(expr, next, combined, level, constants)
+	}
+
+	// Parses unary + or - before a primary integer expression.
+	#parseUnary(
+		expr: string,
+		pos: number,
+		constants: ReadonlyMap<string, number>,
+	): readonly [number | undefined, number] {
+		const start = this.#skipSpaces(expr, pos)
+		const ch = expr[start]
+		if (ch === '+' || ch === '-') {
+			const [inner, next] = this.#parseUnary(expr, start + 1, constants)
+			const value = inner === undefined ? undefined : ch === '-' ? -inner : inner
+			return [value !== undefined && isSafeInteger(value) ? value : undefined, next]
+		}
+		return this.#parsePrimary(expr, start, constants)
+	}
+
+	// Parses a parenthesized expression, WGSL integer literal, or known constant identifier.
+	#parsePrimary(
+		expr: string,
+		pos: number,
+		constants: ReadonlyMap<string, number>,
+	): readonly [number | undefined, number] {
+		const start = this.#skipSpaces(expr, pos)
+		const rest = expr.slice(start)
+		if (rest.startsWith('(')) {
+			const [inner, afterInner] = this.#parseBinary(expr, start + 1, 0, constants)
+			const close = this.#skipSpaces(expr, afterInner)
+			if (expr[close] !== ')') return [undefined, close]
+			return [inner, close + 1]
+		}
+		const hexMatch = rest.match(/^(0[xX][0-9A-Fa-f]+)([ui]?)(?![A-Za-z0-9_.])/u)
+		if (hexMatch !== null) {
+			const parsed = Number.parseInt(hexMatch[1] ?? '', 16)
+			return [isSafeInteger(parsed) ? parsed : undefined, start + hexMatch[0].length]
+		}
+		const decMatch = rest.match(/^([0-9]+)([ui]?)(?![A-Za-z0-9_.])/u)
+		if (decMatch !== null) {
+			const digits = decMatch[1] ?? ''
+			if (digits.length > 1 && digits.startsWith('0')) return [undefined, start]
+			const parsed = Number.parseInt(digits, 10)
+			return [isSafeInteger(parsed) ? parsed : undefined, start + decMatch[0].length]
+		}
+		const identMatch = rest.match(/^([A-Za-z_][A-Za-z0-9_]*)/u)
+		if (identMatch !== null) {
+			const afterIdent = this.#skipSpaces(expr, start + identMatch[0].length)
+			if (expr[afterIdent] === '(') return [undefined, afterIdent]
+			return [constants.get(identMatch[1] ?? ''), start + identMatch[0].length]
+		}
+		return [undefined, start]
+	}
+
+	// Advances pos past ASCII whitespace.
+	#skipSpaces(text: string, pos: number): number {
+		for (let index = pos; index < text.length; index += 1) {
+			const ch = text[index]
+			if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') return index
+		}
+		return text.length
 	}
 
 	// Returns the storage bind-group layout of one slot access and element-stride list, creating it once.
