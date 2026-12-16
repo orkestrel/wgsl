@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/wgsl",
-	"version": "0.0.11",
+	"version": "0.0.12",
 	"description": "Typed WGSL compute declarations, fragment linking, and a uniform slab for a borrowed GPUDevice.",
 	"keywords": [
 		"compute",
