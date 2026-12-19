@@ -38,6 +38,7 @@ import { createRecorder, requireValue, waitForCondition, waitForDelay } from '@o
 import { describe, expect, it } from 'vitest'
 import {
 	createWGSLSetlike,
+	wrapDeferredShaderDevice,
 	WGSL_ADD_PROGRAM,
 	WGSL_BARRIER_PROGRAM,
 	WGSL_BFLOAT_PROGRAM,
@@ -792,6 +793,19 @@ describe('WGSLSession', () => {
 		expect(() => session.batch()).toThrow(expect.objectContaining({ code: 'DESTROYED' }))
 		await expect(session.prepare(WGSL_FILL_PROGRAM)).rejects.toMatchObject({ code: 'DESTROYED' })
 		expect(session.status).toBe('destroyed')
+	})
+
+	it('`prepare` skips pipeline layout and pipeline creation when `destroy` runs during shader compilation', async () => {
+		const counter = new WGSLCounter()
+		const compilation = Promise.withResolvers<GPUCompilationInfo>()
+		const session = createWGSLSession(wrapDeferredShaderDevice(counter.device, compilation.promise))
+		const preparing = session.prepare(WGSL_FILL_PROGRAM)
+		const ending = session.destroy()
+		compilation.resolve({ messages: [] })
+		await expect(preparing).rejects.toMatchObject({ code: 'DESTROYED' })
+		await ending
+		expect(counter.count('createPipelineLayout')).toBe(0)
+		expect(counter.count('createComputePipelineAsync')).toBe(0)
 	})
 
 	it.for([

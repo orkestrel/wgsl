@@ -1198,7 +1198,7 @@ export class WGSLSession implements WGSLSessionInterface {
 		this.#pending.set(pipelineKey, created)
 		created.then(
 			(pipeline) => {
-				this.#ready.set(pipelineKey, pipeline)
+				if (this.#ending === undefined) this.#ready.set(pipelineKey, pipeline)
 				this.#pending.delete(pipelineKey)
 			},
 			(error: unknown) => {
@@ -1218,6 +1218,7 @@ export class WGSLSession implements WGSLSessionInterface {
 	): Promise<GPUComputePipeline> {
 		const { name, entry } = program
 		const module = await this.#module(program, text, renderOptions)
+		this.#check()
 		const device = this.#device
 		const groups = [layout, this.#uniform]
 		device.pushErrorScope('validation')
@@ -1229,6 +1230,7 @@ export class WGSLSession implements WGSLSessionInterface {
 				{ code: 'VALIDATION', context: { name, message: error.message } },
 			)
 		}
+		this.#check()
 		return this.#pipeline(module, layouts, name, entry.name, constants)
 	}
 

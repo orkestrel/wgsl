@@ -2526,3 +2526,17 @@ export async function collectWGSLTraceCases(): Promise<readonly MatrixCase[]> {
 		),
 	)
 }
+
+/** Wraps a fake `GPUDevice` so every created shader module waits on the supplied compilation info promise. */
+export function wrapDeferredShaderDevice(
+	device: GPUDevice,
+	info: Promise<GPUCompilationInfo>,
+): GPUDevice {
+	return {
+		...device,
+		createShaderModule: (descriptor: GPUShaderModuleDescriptor): GPUShaderModule => ({
+			...device.createShaderModule(descriptor),
+			getCompilationInfo: () => info,
+		}),
+	}
+}
