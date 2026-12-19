@@ -251,6 +251,24 @@ export function serviceDawn(override?: UserConfig): UserConfig {
 	return service('dawn', override)
 }
 
+// The laws this package states about its own real tree.
+// Standalone Node proof; reads the tree without a build, install, or service.
+export function tree(override?: UserConfig): UserConfig {
+	const project: UserConfig = {
+		resolve,
+		test: {
+			name: { label: 'tree', color: 'magenta' },
+			include: ['tests/tree.test.ts'],
+			setupFiles: ['./tests/setup.ts', './tests/setupServer.ts'],
+			pool: 'threads',
+			isolate: false,
+			environment: 'node',
+			browser: { enabled: false },
+		},
+	}
+	return mergeOverride(project, override)
+}
+
 export function distribution(override?: UserConfig): UserConfig {
 	const project: UserConfig = {
 		resolve,
@@ -297,6 +315,6 @@ export default defineConfig({
 	test: {
 		// Keep off: Vitest fsModuleCache misses --no-save installs; saves under 7% (2026-12-05).
 		fsModuleCache: false,
-		projects: [srcCore, policy, config, setup, guides, serviceDawn, distribution, probe],
+		projects: [srcCore, policy, config, setup, guides, tree, serviceDawn, distribution, probe],
 	},
 })
