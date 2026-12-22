@@ -12,6 +12,7 @@ import { fileURLToPath, URL } from 'node:url'
 import { chromium } from 'playwright'
 import { build } from 'vite'
 import {
+	computeWGSLFloats,
 	computeWGSLWords,
 	WGSL_ADD_PROGRAM,
 	WGSL_BARRIER_PROGRAM,
@@ -48,6 +49,7 @@ import {
 	WGSL_SUM_PROGRAM,
 	WGSL_SUM_VALUES,
 	WGSL_SUM_WORDS,
+	WGSL_TRIGONOMETRY_PROGRAM,
 	WGSL_WIDE_PROGRAM,
 } from './setup.js'
 
@@ -58,6 +60,11 @@ export const DAWN_PAGE_URL = 'https://dawn.test/'
 export const DAWN_ARGUMENTS: readonly string[] = Object.freeze([
 	'--enable-unsafe-webgpu',
 	'--force_high_performance_gpu',
+])
+
+/** Lists the Chromium arguments `PLAYWRIGHT_ADAPTER=software` adds to `DAWN_ARGUMENTS`, so the page's adapter is SwiftShader on every host. */
+export const DAWN_SOFTWARE_ARGUMENTS: readonly string[] = Object.freeze([
+	'--use-webgpu-adapter=swiftshader',
 ])
 
 /** Names the page global that holds the `@src/core` bundle `buildDawnCore` returns. */
@@ -266,11 +273,24 @@ export interface DawnRouteResult {
  * `PLAYWRIGHT_EXECUTABLE_PATH` outranks `PLAYWRIGHT_CHANNEL`, and an empty value counts as unset.
  * Default: the `chromium` channel, Playwright's full Chromium build in its headless mode.
  *
+ * `PLAYWRIGHT_ADAPTER=software` adds `DAWN_SOFTWARE_ARGUMENTS` to every launch, so the run proves
+ * nothing about a hardware adapter. An empty or unset value leaves the launch as it is; any other
+ * value throws an `Error`. Pairing `software` with `PLAYWRIGHT_WS_ENDPOINT` throws an `Error`, as
+ * the generated `configs/browsers.ts` resolver does, although a `service:dawn` run reads no endpoint.
+ *
  * @param environment - The process environment carrying the operator overrides
  * @returns Headless launch options carrying `DAWN_ARGUMENTS`
  */
 export function resolveDawnLaunch(environment: NodeJS.ProcessEnv): LaunchOptions {
-	const args = [...DAWN_ARGUMENTS]
+	const adapter = environment.PLAYWRIGHT_ADAPTER
+	if (adapter !== undefined && adapter.length > 0 && adapter !== 'software') {
+		throw new Error('PLAYWRIGHT_ADAPTER must be software or empty')
+	}
+	const endpoint = environment.PLAYWRIGHT_WS_ENDPOINT
+	if (adapter === 'software' && endpoint !== undefined && endpoint.length > 0) {
+		throw new Error('PLAYWRIGHT_ADAPTER=software cannot be used with PLAYWRIGHT_WS_ENDPOINT')
+	}
+	const args = [...DAWN_ARGUMENTS, ...(adapter === 'software' ? DAWN_SOFTWARE_ARGUMENTS : [])]
 	const executable = environment.PLAYWRIGHT_EXECUTABLE_PATH
 	if (executable !== undefined && executable.length > 0) {
 		return { headless: true, args, executablePath: executable }
@@ -328,7 +348,8 @@ export async function buildDawnCore(): Promise<string> {
 export async function createDawnHost(
 	environment: NodeJS.ProcessEnv = process.env,
 ): Promise<DawnHost> {
-	const browser = await chromium.launch(resolveDawnLaunch(environment))
+	const launch = resolveDawnLaunch(environment)
+	const browser = await chromium.launch(launch)
 	try {
 		const page = await browser.newPage()
 		await page.route(DAWN_PAGE_URL, (route) =>
@@ -359,7 +380,7 @@ export async function createDawnHost(
 		})
 		if (adapter === undefined) {
 			throw new Error(
-				`Chromium exposes no WebGPU adapter at ${DAWN_PAGE_URL} with ${DAWN_ARGUMENTS.join(' ')}: navigator.gpu is absent or requestAdapter() resolved null. Set PLAYWRIGHT_EXECUTABLE_PATH or PLAYWRIGHT_CHANNEL to a Chromium whose GPU process starts on this host.`,
+				`Chromium exposes no WebGPU adapter at ${DAWN_PAGE_URL} with ${(launch.args ?? []).join(' ')}: navigator.gpu is absent or requestAdapter() resolved null. Set PLAYWRIGHT_EXECUTABLE_PATH or PLAYWRIGHT_CHANNEL to a Chromium whose GPU process starts on this host, or PLAYWRIGHT_ADAPTER=software to select Chromium's software adapter.`,
 			)
 		}
 		await page.addScriptTag({ content: await buildDawnCore() })
@@ -1199,6 +1220,12 @@ export interface DawnRunResult {
 	readonly error: string | undefined
 }
 
+/** Pairs the adapter's native `sin` and `cos` of one angle. */
+export interface DawnTrigonometry {
+	readonly sine: number
+	readonly cosine: number
+}
+
 /** Holds the codes each fault contract of a session raised on a device, and what the device did after `destroy`. */
 export interface DawnFaults {
 	readonly second: string | undefined
@@ -1706,6 +1733,49 @@ export function createDawnProbeRun(
 			},
 		],
 	}
+}
+
+/**
+ * Creates a run that writes the native `sin` and `cos` of up to 64 angles through no `@src/core` fragment.
+ *
+ * @param angles - The angles in radians, at most 64
+ * @returns The run; its one read holds the angles, their `sin` values, and their `cos` values, each `angles.length` words
+ */
+export function createDawnTrigonometryRun(angles: readonly number[]): DawnRun {
+	return createDawnProbeRun(
+		WGSL_TRIGONOMETRY_PROGRAM,
+		computeWGSLWords(angles),
+		[1, 1, 1],
+		angles.length,
+		1024,
+		false,
+	)
+}
+
+/**
+ * Reads the adapter's native `sin` and `cos`, so a case can measure the error a helper inherits from them.
+ *
+ * @param page - A page `installDawnScenarios` prepared
+ * @param angles - The angles in radians, at most 64
+ * @returns The native values in angle order; thrown when the run fails
+ */
+export async function readDawnTrigonometry(
+	page: Page,
+	angles: readonly number[],
+): Promise<readonly DawnTrigonometry[]> {
+	const result = await evaluateDawnProgram(page, createDawnTrigonometryRun(angles))
+	const words = result.batches[0]?.reads[0]
+	if (result.failure !== undefined || result.error !== undefined || words === undefined) {
+		throw new Error(
+			`The native trigonometry run failed: ${result.failure?.message ?? result.error ?? 'no read'}.`,
+		)
+	}
+	const sines = computeWGSLFloats(words.slice(angles.length, angles.length * 2))
+	const cosines = computeWGSLFloats(words.slice(angles.length * 2, angles.length * 3))
+	return angles.map((_, index) => ({
+		sine: sines[index] ?? Number.NaN,
+		cosine: cosines[index] ?? Number.NaN,
+	}))
 }
 
 /** Holds the `WGSL_PLACE` run: a `[3, 2, 1]` grid of one-invocation workgroups writes places 0 to 5 as 1 to 6. */

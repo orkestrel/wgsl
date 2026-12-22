@@ -1237,3 +1237,17 @@ Chromium's WebGPU device:
 - [`setup.test.ts`](../tests/setup.test.ts)
 - [`distribution.test.ts`](../tests/distribution.test.ts)
 - [`guides.test.ts`](../tests/guides.test.ts)
+
+`npm run test:service:dawn` launches Playwright's `chromium` channel and requires a WebGPU adapter.
+Three environment variables change the launch, and an empty value counts as unset:
+
+- `PLAYWRIGHT_EXECUTABLE_PATH` names the browser executable, and it outranks `PLAYWRIGHT_CHANNEL`.
+- `PLAYWRIGHT_CHANNEL` names an installed browser channel, such as `msedge`.
+- `PLAYWRIGHT_ADAPTER=software` adds the `--use-webgpu-adapter=swiftshader` argument, which selects
+  Chromium's SwiftShader software adapter. Any other value throws an `Error`, and so does pairing
+  `software` with `PLAYWRIGHT_WS_ENDPOINT`.
+
+A software run proves nothing about a hardware adapter. With nothing set, Chromium picks the adapter,
+and on a host with no GPU it can pick SwiftShader too: Chromium 159.0.8154.6 did so on a Linux x64
+host with no GPU (read on 2026-12-22). A case whose bound is tighter than the adapter's native `sin`
+and `cos` measures them first and skips with the error it read.

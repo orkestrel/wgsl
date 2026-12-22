@@ -165,6 +165,7 @@ import {
 	executeDawnPlan,
 	installDawnScenarios,
 	readDawnScope,
+	readDawnTrigonometry,
 } from '../../setupServices.js'
 
 const DAWN_SUITE = new DawnSuite()
@@ -3572,6 +3573,18 @@ describe('Dawn execution', () => {
 	})
 
 	describe('tier 2 mathematical fragments and twins on Dawn', () => {
+		it('reads native sin and cos within the 2^-11 absolute error WGSL allows on [-π, π]', async () => {
+			const { page } = await DAWN_SUITE.host
+			const angles = Array.from({ length: 64 }, (_, i) =>
+				Math.fround(-Math.PI + (2 * Math.PI * (i + 0.5)) / 64),
+			)
+			const native = await readDawnTrigonometry(page, angles)
+			const sines = native.map((entry) => entry.sine)
+			const cosines = native.map((entry) => entry.cosine)
+			expect(measureMaxAbsError(sines, angles.map(Math.sin))).toBeLessThanOrEqual(2 ** -11)
+			expect(measureMaxAbsError(cosines, angles.map(Math.cos))).toBeLessThanOrEqual(2 ** -11)
+		})
+
 		it('compiles all 9 Tier 2 fragments standalone via renderWGSLFragment with zero Tint errors', async () => {
 			const { page } = await DAWN_SUITE.host
 			const device = await createDawnDevice(page)
@@ -4404,7 +4417,6 @@ describe('Dawn execution', () => {
 						'\tlet sqrtNegNeg = computeComplexSqrt(vec2f(-4.0, nZero));',
 						'\tlet expEuler = computeComplexExp(vec2f(0.0, 3.14159265));',
 						'\tlet logVal = computeComplexLog(vec2f(-3.0, 4.0));',
-						'\tlet expLog = computeComplexExp(logVal);',
 						'\tlet twZero = computeTwiddle(0u, 0u, false);',
 						'\tlet twQ = computeTwiddle(2u, 8u, false);',
 						'\tlet twQInv = computeTwiddle(2u, 8u, true);',
@@ -4428,8 +4440,8 @@ describe('Dawn execution', () => {
 						'\tout[17] = sqrtNegNeg.y;',
 						'\tout[18] = expEuler.x;',
 						'\tout[19] = expEuler.y;',
-						'\tout[20] = expLog.x;',
-						'\tout[21] = expLog.y;',
+						'\tout[20] = logVal.x;',
+						'\tout[21] = logVal.y;',
 						'\tout[22] = twZero.x;',
 						'\tout[23] = twZero.y;',
 						'\tout[24] = twQ.x;',
@@ -4538,8 +4550,9 @@ describe('Dawn execution', () => {
 			expect(f.slice(14, 18)).toStrictEqual([0, 2, 0, -2])
 			expect(Math.abs(requireValue(f[18]) + 1)).toBeLessThan(1e-5)
 			expect(Math.abs(requireValue(f[19]))).toBeLessThan(1e-5)
-			expect(Math.abs(requireValue(f[20]) + 3)).toBeLessThan(1e-5)
-			expect(Math.abs(requireValue(f[21]) - 4)).toBeLessThan(1e-5)
+			expect(measureMaxAbsError(f.slice(20, 22), computeComplexLogReference(-3, 4))).toBeLessThan(
+				1e-5,
+			)
 			expect(f.slice(22, 28)).toStrictEqual([1, 0, 0, -1, 0, 1])
 
 			const expectedDft = Array.from({ length: 8 }, (_, k) =>
@@ -4563,6 +4576,51 @@ describe('Dawn execution', () => {
 				Math.abs(requireValue(f[45 + i * 2]) - im),
 			])
 			expect(Math.max(...roundtripErrors)).toBeLessThan(1e-5)
+		})
+
+		it('returns the operand of computeComplexExp(computeComplexLog(value)) within 1e-5', async ({
+			skip,
+		}) => {
+			const { page } = await DAWN_SUITE.host
+			// The helper scales the native cosine and sine by |-3 + 4i|, so their error reaches it 5 times larger.
+			const angle = Math.atan2(4, -3)
+			const native = requireValue((await readDawnTrigonometry(page, [angle]))[0])
+			const inherited =
+				5 * measureMaxAbsError([native.cosine, native.sine], [Math.cos(angle), Math.sin(angle)])
+			skip(
+				inherited >= 1e-5,
+				`the adapter's native sin and cos carry an error of ${inherited} into computeComplexExp, past the 1e-5 bound`,
+			)
+			const prog = createWGSLProgram({
+				name: 'tier2ComplexInverse',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet value = computeComplexExp(computeComplexLog(vec2f(-3.0, 4.0)));',
+						'\tout[0] = value.x;',
+						'\tout[1] = value.y;',
+					].join('\n'),
+				},
+				slots: { out: { access: 'read_write', element: 'f32' } },
+				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { count: 'u32' }) },
+				uses: [WGSL_COMPLEX],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [{ size: 8, words: [] }],
+				slots: { out: { buffer: 0, offset: 0, size: 8 } },
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 2 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const value = computeWGSLFloats(requireValue(res.batches[0]?.reads[0]))
+			expect(measureMaxAbsError(value, [-3, 4])).toBeLessThan(1e-5)
 		})
 
 		it('preserves WGSL_COMPLEX computeComplexSqrt and computeComplexLog on subnormal and top-binade inputs (R5)', async () => {
@@ -4789,16 +4847,6 @@ describe('Dawn execution', () => {
 			const mid = f.slice(34, 38)
 			const negMid = f.slice(38, 42)
 			expect(
-				Math.abs(
-					Math.hypot(
-						requireValue(mid[0]),
-						requireValue(mid[1]),
-						requireValue(mid[2]),
-						requireValue(mid[3]),
-					) - 1,
-				),
-			).toBeLessThan(1e-5)
-			expect(
 				Math.max(
 					...[0, 1, 2, 3].map((i) => Math.abs(requireValue(mid[i]) - requireValue(negMid[i]))),
 				),
@@ -4822,6 +4870,61 @@ describe('Dawn execution', () => {
 			expect(Math.abs(requireValue(f[51]) - 1)).toBeLessThan(1e-5)
 			expect(Math.abs(requireValue(f[52]) - 1)).toBeLessThan(1e-5)
 			expect(Math.abs(requireValue(f[53]))).toBeLessThan(1e-5)
+		})
+
+		it('holds unit length within 1e-5 at the midpoint of an interpolateQuaternion slerp', async ({
+			skip,
+		}) => {
+			const { page } = await DAWN_SUITE.host
+			const prog = createWGSLProgram({
+				name: 'tier2QuaternionSlerp',
+				entry: {
+					name: 'main',
+					size: [1, 1, 1],
+					source: [
+						'\tlet qA = buildAxisQuaternion(vec3f(2.0, 4.0, 6.0), 1.1);',
+						'\tlet qB = buildAxisQuaternion(vec3f(-1.0, 3.0, 2.0), 2.3);',
+						'\tlet mid = interpolateQuaternion(qA, qB, 0.5);',
+						'\tfor (var i = 0u; i < 4u; i += 1u) {',
+						'\t\tout[i] = qA[i];',
+						'\t\tout[4u + i] = qB[i];',
+						'\t\tout[8u + i] = mid[i];',
+						'\t}',
+					].join('\n'),
+				},
+				slots: { out: { access: 'read_write', element: 'f32' } },
+				uniform: { name: 'shape', struct: createWGSLStruct('Shape', { count: 'u32' }) },
+				uses: [WGSL_QUATERNION],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [{ size: 48, words: [] }],
+				slots: { out: { buffer: 0, offset: 0, size: 48 } },
+				batches: [
+					{
+						steps: [{ values: { count: 1 }, grid: [1, 1, 1] }],
+						reads: [{ buffer: 0, offset: 0, count: 12 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const f = computeWGSLFloats(requireValue(res.batches[0]?.reads[0]))
+			expect(Math.abs(Math.hypot(...f.slice(0, 4)) - 1)).toBeLessThan(1e-5)
+			expect(Math.abs(Math.hypot(...f.slice(4, 8)) - 1)).toBeLessThan(1e-5)
+
+			// The slerp weighs both ends by sin(theta / 2) / sin(theta), so that ratio's error is the midpoint's length error.
+			const theta = Math.acos(
+				f.slice(0, 4).reduce((sum, value, i) => sum + value * requireValue(f[4 + i]), 0),
+			)
+			const [whole, half] = await readDawnTrigonometry(page, [theta, theta / 2])
+			const ratio = requireValue(half).sine / requireValue(whole).sine
+			const inherited = Math.abs((ratio * Math.sin(theta)) / Math.sin(theta / 2) - 1)
+			skip(
+				inherited >= 1e-5,
+				`the adapter's native sin carries an error of ${inherited} into the interpolateQuaternion weights, past the 1e-5 unit-length bound`,
+			)
+			expect(Math.abs(Math.hypot(...f.slice(8, 12)) - 1)).toBeLessThan(1e-5)
 		})
 
 		it('executes all 9 WGSL_DUAL operations matching exact primal values and analytic tangents', async () => {

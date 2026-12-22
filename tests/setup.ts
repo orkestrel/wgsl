@@ -1697,6 +1697,26 @@ export const WGSL_MATH_PROGRAM = createWGSLProgram({
 	uses: [WGSL_MATH],
 })
 
+/** Holds a program that links no fragment and writes the native `sin` and `cos` of the first `scratch.length` `f32` words to the 2 regions after them. */
+export const WGSL_TRIGONOMETRY_PROGRAM = createWGSLProgram({
+	name: 'trigonometry',
+	entry: {
+		name: 'main',
+		size: [64, 1, 1],
+		source: [
+			'\tlet index = invocation.local_invocation_index;',
+			'\tlet count = scratch.length;',
+			'\tif (index < count) {',
+			'\t\tlet angle = bitcast<f32>(values[index]);',
+			'\t\tvalues[count + index] = bitcast<u32>(sin(angle));',
+			'\t\tvalues[count * 2u + index] = bitcast<u32>(cos(angle));',
+			'\t}',
+		].join('\n'),
+	},
+	slots: { values: { access: 'read_write', element: 'u32' } },
+	uniform: { name: 'scratch', struct: WGSL_SCRATCH_SHAPE },
+})
+
 /**
  * Holds a one-invocation program that folds the `f32` words 0 to 2 through `OnlineExp` and writes each state's `peak` and `mass` bits from word 4.
  *

@@ -3,6 +3,7 @@ import * as core from '@src/core'
 import { createContext, runInContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
 import {
+	computeWGSLWords,
 	WGSL_BFLOAT_WORDS,
 	WGSL_BROKEN_MARKER,
 	WGSL_BYTES_WORDS,
@@ -24,6 +25,7 @@ import {
 	createDawnMegaRun,
 	createDawnPrimitiveRun,
 	createDawnProbeRun,
+	createDawnTrigonometryRun,
 	createDawnWideRun,
 	createDawnWriteRun,
 	DAWN_BARRIER_RUN,
@@ -119,6 +121,57 @@ describe('resolveDawnLaunch', () => {
 			args: ['--enable-unsafe-webgpu', '--force_high_performance_gpu'],
 			channel: 'chromium',
 		})
+	})
+
+	it('adds the software adapter argument to the default, channel, and executable launches', () => {
+		const args = [
+			'--enable-unsafe-webgpu',
+			'--force_high_performance_gpu',
+			'--use-webgpu-adapter=swiftshader',
+		]
+		expect(resolveDawnLaunch({ PLAYWRIGHT_ADAPTER: 'software' })).toStrictEqual({
+			headless: true,
+			args,
+			channel: 'chromium',
+		})
+		expect(
+			resolveDawnLaunch({
+				PLAYWRIGHT_CHANNEL: 'msedge',
+				PLAYWRIGHT_ADAPTER: 'software',
+				PLAYWRIGHT_WS_ENDPOINT: '',
+			}),
+		).toStrictEqual({ headless: true, args, channel: 'msedge' })
+		expect(
+			resolveDawnLaunch({
+				PLAYWRIGHT_EXECUTABLE_PATH: '/opt/chromium/chrome',
+				PLAYWRIGHT_CHANNEL: 'msedge',
+				PLAYWRIGHT_ADAPTER: 'software',
+			}),
+		).toStrictEqual({ headless: true, args, executablePath: '/opt/chromium/chrome' })
+	})
+
+	it('returns the unset launch when PLAYWRIGHT_ADAPTER is empty', () => {
+		expect(resolveDawnLaunch({ PLAYWRIGHT_ADAPTER: '' })).toStrictEqual(resolveDawnLaunch({}))
+	})
+
+	it('refuses unsupported adapter values', () => {
+		for (const adapter of ['hardware', 'Software', ' software ', 'true']) {
+			expect(() => resolveDawnLaunch({ PLAYWRIGHT_ADAPTER: adapter })).toThrow(
+				'PLAYWRIGHT_ADAPTER must be software or empty',
+			)
+		}
+	})
+
+	it('refuses the software adapter with an endpoint even when an executable outranks it', () => {
+		for (const executable of ['', '/opt/chromium/chrome']) {
+			expect(() =>
+				resolveDawnLaunch({
+					PLAYWRIGHT_EXECUTABLE_PATH: executable,
+					PLAYWRIGHT_WS_ENDPOINT: 'ws://operator:9222/session',
+					PLAYWRIGHT_ADAPTER: 'software',
+				}),
+			).toThrow('PLAYWRIGHT_ADAPTER=software cannot be used with PLAYWRIGHT_WS_ENDPOINT')
+		}
 	})
 })
 
@@ -564,6 +617,19 @@ describe('createDawnProbeRun', () => {
 		expect(createDawnWideRun(false).program.entry.size).toStrictEqual([256, 1, 1])
 		expect(createDawnMegaRun(true).program.entry.size).toStrictEqual([64, 1, 1])
 		expect(createDawnMegaRun(true).options).toStrictEqual({ extensions: { subgroups: true } })
+	})
+})
+
+describe('createDawnTrigonometryRun', () => {
+	it('seeds the angles, links no fragment, and holds both regions of 64 angles', () => {
+		const angles = Array.from({ length: 64 }, (_, index) => index / 16)
+		const run = createDawnTrigonometryRun(angles)
+		expect(run.program.fragments).toStrictEqual([])
+		expect(run.buffers).toStrictEqual([{ size: 1024, words: computeWGSLWords(angles) }])
+		expect(requireValue(run.batches[0]).steps).toStrictEqual([
+			{ values: { length: 64 }, grid: [1, 1, 1] },
+		])
+		expect(requireValue(run.buffers[0]).size).toBeGreaterThanOrEqual(angles.length * 3 * 4)
 	})
 })
 
