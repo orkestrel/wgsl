@@ -343,6 +343,62 @@ function computeBesselReference(value: number): number {
 	return computeScaledBesselReference(ax) * Math.exp(ax)
 }
 
+// Returns the f32 whose 32 bits are the complement of the bits of `value`.
+function complementFloat(value: number): number {
+	const word = requireValue(computeWGSLWords([value])[0])
+	return requireValue(computeWGSLFloats([~word >>> 0])[0])
+}
+
+// Searches the f32 words in [start, end) for each value whose bits complement the bits of its companion.
+function findComplementaryFloats(
+	start: number,
+	end: number,
+	pair: (value: number) => number,
+): readonly number[] {
+	const floats = new Float32Array(2)
+	const words = new Uint32Array(floats.buffer)
+	const found: number[] = []
+	for (let word = start; word < end; word += 1) {
+		words[0] = word
+		const value = requireValue(floats[0])
+		floats[1] = pair(value)
+		if ((requireValue(words[0]) ^ requireValue(words[1])) === -1) found.push(value)
+	}
+	return found
+}
+
+// Runs the 6 f32 operations of `computeExactSum`, each rounded once.
+function computeExactSumReference(left: number, right: number): readonly [number, number] {
+	const sum = Math.fround(left + right)
+	const delta = Math.fround(sum - left)
+	const lost = Math.fround(left - Math.fround(sum - delta))
+	return [sum, Math.fround(lost + Math.fround(right - delta))]
+}
+
+function computeOrderedSumReference(left: number, right: number): readonly [number, number] {
+	const sum = Math.fround(left + right)
+	return [sum, Math.fround(right - Math.fround(sum - left))]
+}
+
+function computeCompensatedReference(left: number, right: number): readonly [number, number] {
+	const [large, small] = Math.abs(left) >= Math.abs(right) ? [left, right] : [right, left]
+	const total = Math.fround(left + right)
+	return [total, Math.fround(Math.fround(large - total) + small)]
+}
+
+function computeDoubleSumReference(
+	left: readonly [number, number],
+	right: readonly [number, number],
+): readonly [number, number] {
+	const heads = computeExactSumReference(left[0], right[0])
+	if (!Number.isFinite(heads[0])) return [heads[0], 0]
+	const tails = computeExactSumReference(left[1], right[1])
+	const middle = computeExactSumReference(heads[0], Math.fround(heads[1] + tails[0]))
+	if (!Number.isFinite(middle[0])) return [middle[0], 0]
+	const sum = computeExactSumReference(middle[0], Math.fround(tails[1] + middle[1]))
+	return Number.isFinite(sum[0]) ? sum : [sum[0], 0]
+}
+
 function computeSegmentedScanReference(
 	values: readonly number[],
 	heads: readonly boolean[],
@@ -4052,6 +4108,290 @@ describe('Dawn execution', () => {
 			expect(Math.abs(decodeWGSLDouble(divHighPair) - divHighRef) / divHighRef).toBeLessThanOrEqual(
 				DOUBLE_FLOAT_ULP_BAR,
 			)
+		})
+
+		it('keeps every guarded intermediate un-folded at rounding operands, complementary guard operands, literal operands, and non-finite inputs', async () => {
+			const { page } = await DAWN_SUITE.host
+			const shape = createWGSLStruct('Shape', { count: 'u32' })
+			const infinity = Number.POSITIVE_INFINITY
+			const values = [1, 1.5, -1.25, 3, -7.3, 1e-3, 1e10, -1e-15, 1e20].map(Math.fround)
+			const complements = values.map((value) => [value, complementFloat(value)] as const)
+			const ordered = complements.map(([left, right]) =>
+				Math.abs(left) >= Math.abs(right) ? ([left, right] as const) : ([right, left] as const),
+			)
+			const literals = [
+				complementFloat(1),
+				...Array.from({ length: 24 }, (_, i) => (i % 2 === 0 ? 1 : -1) * 0.7 ** i * 0.913),
+			].map(Math.fround)
+			const edges: ReadonlyArray<readonly [number, number]> = [
+				[infinity, 1],
+				[-1, -infinity],
+				[infinity, -infinity],
+				[Number.NaN, 1],
+				[1, Number.NaN],
+			]
+
+			// computeLogOnePlus compares 1 + value with -value, and only value in [1, 2) can complement it above -1.
+			const logs = findComplementaryFloats(0xbf80_0000, 0xc000_0000, (value) => 1 - value).map(
+				(value) => -value,
+			)
+			expect(computeWGSLWords(logs)).toStrictEqual([0x3fd5_5555])
+			// Rounding 1 + value moves each of these by 19%, which a folded (1 + value) - 1 leaves in the result.
+			const smallLogs = [1e-7, 2e-7, 3e-7].map(Math.fround)
+			// computeSpecialReducedSin compares π/2 - |head| with head, whose exponents allow a complement only in [2, 4), where none exists.
+			expect(
+				findComplementaryFloats(0x4000_0000, 0x4080_0000, (value) => 1.5707963705062866 - value),
+			).toStrictEqual([])
+			const angles = [0.8, 1, 1.25, 1.5, -0.8, -1.5].map(Math.fround)
+			// Merging the two π/2 constants of computeSpecialReducedSin puts computeSinc 3 ULP away at each of these.
+			const sincs = computeWGSLFloats([
+				0x3f49_8a06, 0x413b_e293, 0x413b_f665, 0x413c_0015, 0x41b6_3707, 0x41b6_37f1, 0x41b6_3ba0,
+			])
+
+			// The first quotient complements the divisor in one set, and the second quotient does in the other.
+			const firstQuotients = complements.flatMap(([divisor, quotient]) => {
+				const head = Math.fround(quotient * divisor)
+				return Math.fround(head / divisor) === quotient ? [[head, 0, divisor, 0] as const] : []
+			})
+			const secondQuotients = complements.flatMap(([divisor, quotient]) => {
+				const head = divisor * 2 ** (28 - Math.floor(Math.log2(Math.abs(divisor))))
+				const tail = Math.fround(quotient * divisor)
+				return Math.fround(tail / divisor) === quotient ? [[head, tail, divisor, 0] as const] : []
+			})
+			expect(firstQuotients.length).toBeGreaterThan(0)
+			expect(secondQuotients.length).toBeGreaterThan(0)
+			// Every quotient here rounds, so a folded (a / b) * b hides the remainder that corrects it.
+			const roundedQuotients = [
+				[1, 3],
+				[-10, 7],
+				[Math.PI, Math.E],
+				[1e10, 1e35],
+				...Array.from({ length: 24 }, (_, i) => [
+					1.37 ** i,
+					(i % 2 === 0 ? 1 : -1) * 0.913 ** i * 3,
+				]),
+			].map(
+				([dividend = 0, divisor = 0]) =>
+					[Math.fround(dividend), 0, Math.fround(divisor), 0] as const,
+			)
+			const quotients = [...firstQuotients, ...secondQuotients, ...roundedQuotients]
+			// Each tail here is subnormal, so only the head is comparable; a folded second quotient turns the pair into NaN.
+			const tinyQuotients = [
+				[1, 1e35],
+				[-3, 2e35],
+				[5, 1e36],
+			].map(
+				([dividend = 0, divisor = 0]) =>
+					[Math.fround(dividend), 0, Math.fround(divisor), 0] as const,
+			)
+			// computeExactSum guards the head sum that addDouble also guards, so removing the addDouble guard alone fails no case.
+			const doubleSums = complements.map(([left, right]) => {
+				const head = Math.fround(Math.max(Math.abs(left), Math.abs(right)) * 2 ** 26)
+				return [head, left, Math.fround(head * -1.5), right] as const
+			})
+			const literalSum = [0.9189385175704956, 1.56343402e-8].map(Math.fround)
+			const literalHead = requireValue(literalSum[0])
+			const literalTail = requireValue(literalSum[1])
+
+			interface GuardCase {
+				readonly operation: number
+				readonly input: readonly [number, number, number, number]
+				readonly expected: readonly [number, number]
+				/** Relative bound on `head + tail`; absent with `ulp` for operations WGSL rounds correctly. */
+				readonly bound?: number
+				/** Bound on the f32 ULP distance between `head` and the expected head. */
+				readonly ulp?: number
+			}
+			const cases: readonly GuardCase[] = [
+				...logs.map((value): GuardCase => ({
+					operation: 0,
+					input: [value, 0, 0, 0],
+					expected: [Math.log1p(value), 0],
+					bound: 1e-5,
+				})),
+				...smallLogs.map((value): GuardCase => ({
+					operation: 0,
+					input: [value, 0, 0, 0],
+					expected: [Math.log1p(value), 0],
+					bound: 1e-2,
+				})),
+				...[infinity, Number.NaN].map((value): GuardCase => ({
+					operation: 0,
+					input: [value, 0, 0, 0],
+					expected: [value, 0],
+				})),
+				...[...complements, ...edges].map(([left, right]): GuardCase => ({
+					operation: 1,
+					input: [left, right, 0, 0],
+					expected: computeExactSumReference(left, right),
+				})),
+				...[...ordered, ...edges].map(([left, right]): GuardCase => ({
+					operation: 2,
+					input: [left, right, 0, 0],
+					expected: computeOrderedSumReference(left, right),
+				})),
+				...[...complements, ...edges].map(([left, right]): GuardCase => ({
+					operation: 3,
+					input: [left, right, 0, 0],
+					expected: computeCompensatedReference(left, right),
+				})),
+				...[
+					...doubleSums,
+					...edges.flatMap(([left, right]) => [
+						[left, 0, right, 0] as const,
+						[1, left, 1, right] as const,
+					]),
+				].map((input): GuardCase => ({
+					operation: 4,
+					input,
+					expected: computeDoubleSumReference([input[0], input[1]], [input[2], input[3]]),
+				})),
+				...quotients.map((input): GuardCase => ({
+					operation: 5,
+					input,
+					expected: [(input[0] + input[1]) / input[2], 0],
+					bound: DOUBLE_FLOAT_ULP_BAR,
+				})),
+				...tinyQuotients.map((input): GuardCase => ({
+					operation: 5,
+					input,
+					expected: [input[0] / input[2], 0],
+					bound: 2 ** -24,
+				})),
+				...edges.map(([left, right]): GuardCase => ({
+					operation: 5,
+					input: [left, 0, right, 0],
+					expected: [left / right, 0],
+				})),
+				...angles.map((angle): GuardCase => ({
+					operation: 6,
+					input: [angle, 0, 0, 0],
+					expected: [Math.sin(angle), 0],
+					ulp: 2,
+				})),
+				...[infinity, -infinity, Number.NaN].map((value): GuardCase => ({
+					operation: 6,
+					input: [value, 0, 0, 0],
+					expected: [Number.NaN, 0],
+				})),
+				...[...sincs, infinity, -infinity, Number.NaN].map((value): GuardCase => ({
+					operation: 7,
+					input: [value, 0, 0, 0],
+					expected: [computeSincReference(value), 0],
+					ulp: 2,
+				})),
+				...literals.flatMap((value): readonly GuardCase[] => [
+					{
+						operation: 8,
+						input: [0, value, 0, 0],
+						expected: computeExactSumReference(1, value),
+					},
+					{
+						operation: 9,
+						input: [0, value, 0, 0],
+						expected: computeOrderedSumReference(1, value),
+					},
+					{
+						operation: 10,
+						input: [0, value, 0, 0],
+						expected: computeCompensatedReference(1, value),
+					},
+					{
+						operation: 11,
+						input: [0, 0, value, Math.fround(value * 2 ** -26)],
+						expected: computeDoubleSumReference(
+							[literalHead, literalTail],
+							[value, Math.fround(value * 2 ** -26)],
+						),
+					},
+				]),
+			]
+			const count = cases.length
+			const operations = cases.map((entry) => entry.operation)
+			const inputWords = computeWGSLWords(cases.flatMap((entry) => entry.input))
+			const prog = createWGSLProgram({
+				name: 'guardedIntermediates',
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: [
+						'\tlet idx = dispatch.workgroup_id.x * 64u + invocation.local_invocation_index;',
+						'\tif (idx < shape.count) {',
+						'\t\tlet a = bitcast<f32>(src[4u * idx]);',
+						'\t\tlet b = bitcast<f32>(src[4u * idx + 1u]);',
+						'\t\tlet c = bitcast<f32>(src[4u * idx + 2u]);',
+						'\t\tlet d = bitcast<f32>(src[4u * idx + 3u]);',
+						'\t\tvar pair = FloatPair(0.0, 0.0);',
+						'\t\tvar state = CompensatedSum(0.0, 0.0);',
+						'\t\tswitch (operations[idx]) {',
+						'\t\t\tcase 0u: { pair.head = computeLogOnePlus(a); }',
+						'\t\t\tcase 1u: { pair = computeExactSum(a, b); }',
+						'\t\t\tcase 2u: { pair = computeOrderedSum(a, b); }',
+						'\t\t\tcase 3u: { state = pushCompensatedSum(CompensatedSum(a, 0.0), b); }',
+						'\t\t\tcase 4u: { pair = addDouble(FloatPair(a, b), FloatPair(c, d)); }',
+						'\t\t\tcase 5u: { pair = divideDouble(FloatPair(a, b), FloatPair(c, d)); }',
+						'\t\t\tcase 6u: { pair.head = computeSpecialReducedSin(FloatPair(a, b)); }',
+						'\t\t\tcase 7u: { pair.head = computeSinc(a); }',
+						'\t\t\tcase 8u: { pair = computeExactSum(1.0, b); }',
+						'\t\t\tcase 9u: { pair = computeOrderedSum(1.0, b); }',
+						'\t\t\tcase 10u: { state = pushCompensatedSum(CompensatedSum(1.0, 0.0), b); }',
+						'\t\t\tdefault: { pair = addDouble(FloatPair(0.9189385175704956, 1.56343402e-8), FloatPair(c, d)); }',
+						'\t\t}',
+						'\t\tif (operations[idx] == 3u || operations[idx] == 10u) {',
+						'\t\t\tpair = FloatPair(state.sum, state.error);',
+						'\t\t}',
+						'\t\tout[2u * idx] = bitcast<u32>(pair.head);',
+						'\t\tout[2u * idx + 1u] = bitcast<u32>(pair.tail);',
+						'\t}',
+					].join('\n'),
+				},
+				slots: {
+					src: { access: 'read', element: 'u32' },
+					operations: { access: 'read', element: 'u32' },
+					out: { access: 'read_write', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: shape },
+				uses: [WGSL_MATH, WGSL_COMPENSATED, WGSL_SPECIAL],
+			})
+			const res = await evaluateDawnProgram(page, {
+				program: prog,
+				buffers: [
+					{ size: inputWords.length * 4, words: inputWords },
+					{ size: count * 4, words: operations },
+					{ size: count * 2 * 4, words: [] },
+				],
+				slots: {
+					src: { buffer: 0, offset: 0, size: inputWords.length * 4 },
+					operations: { buffer: 1, offset: 0, size: count * 4 },
+					out: { buffer: 2, offset: 0, size: count * 2 * 4 },
+				},
+				batches: [
+					{
+						steps: [{ values: { count }, grid: [Math.ceil(count / 64), 1, 1] }],
+						reads: [{ buffer: 2, offset: 0, count: count * 2 }],
+					},
+				],
+			})
+			expect(res.failure).toBeUndefined()
+			expect(res.error).toBeUndefined()
+			const words = requireValue(res.batches[0]?.reads[0])
+			const floats = computeWGSLFloats(words)
+			const mismatches = cases.flatMap((entry, index) => {
+				const actual = [requireValue(floats[2 * index]), requireValue(floats[2 * index + 1])]
+				const [head = 0, tail = 0] = actual
+				const [wantHead, wantTail] = entry.expected
+				if (entry.ulp !== undefined) {
+					const distance = measureFloatUlp(requireValue(words[2 * index]), wantHead)
+					return distance <= entry.ulp ? [] : [{ ...entry, actual }]
+				}
+				const wanted = wantHead + wantTail
+				const met =
+					entry.bound === undefined
+						? Object.is(head, wantHead) && Object.is(tail, wantTail)
+						: Math.abs(head + tail - wanted) <= entry.bound * Math.abs(wanted)
+				return met ? [] : [{ ...entry, actual }]
+			})
+			expect(mismatches).toStrictEqual([])
 		})
 
 		it('executes all 11 WGSL_SPECIAL functions across dense domains and edges within 2 and 3 ULP bounds', async () => {

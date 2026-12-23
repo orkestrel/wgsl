@@ -1171,8 +1171,11 @@ link beside one another: a name clash, a uniformity error, and a barrier fault.
   with `(bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u`, never `x != x`. Guard each runtime divisor,
   clamp an `f16` staging write to `[-65504.0, 65504.0]`, and accumulate in `f32` with `0` `fma()`
   calls. Dekker's `4097.0` split (`splitFloat` in the `WGSL_EFT` fragment, requiring
-  `|value| <= 8.305646e34`) and the unprovable-zero guard bit in `WGSL_DOUBLE` preserve exact
-  residuals without `fma()`, while `computeExactProduct`, `multiplyDouble`, and `divideDouble`
+  `|value| <= 8.305646e34`) and the unprovable-zero guard bit in `computeLogOnePlus`,
+  `pushCompensatedSum`, `computeExactSum`, `computeOrderedSum`, `addDouble`, and `divideDouble`
+  preserve exact residuals and compensation terms without `fma()`. The same guard bit in
+  `computeSpecialReducedSin` keeps a compiler from merging the two constants that hold `π/2` in its
+  range reduction. The `computeExactProduct`, `multiplyDouble`, and `divideDouble` helpers
   prescale automatically for all finite `f32` products (`<= 2.0` double-float ULP, `2^-47` relative
   error, on `WGSL_DOUBLE`; `<= 2` ULP on `computeErf`, `computeInverseErf`, `computeSinc`,
   `computeSinPi`, and `computeCosPi`; `<= 3` ULP on `computeErfc`, `computeLogGamma`, `computeGamma`,
