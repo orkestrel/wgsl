@@ -64,7 +64,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 | `@orkestrel/reason`     | `0.0.32`  | L2    |
 | `@orkestrel/relation`   | `0.0.37`  | L3    |
 | `@orkestrel/router`     | `0.0.32`  | L2    |
-| `@orkestrel/scaffold`   | `0.0.175` | L5    |
+| `@orkestrel/scaffold`   | `0.0.176` | L5    |
 | `@orkestrel/sea`        | `0.0.32`  | L3    |
 | `@orkestrel/server`     | `0.0.38`  | L3    |
 | `@orkestrel/sqlite`     | `0.0.26`  | L1    |
