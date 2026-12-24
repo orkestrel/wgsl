@@ -71,7 +71,7 @@
 		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release && npm run test:service:dawn"
 	},
 	"dependencies": {
-		"@orkestrel/contract": "^0.0.32"
+		"@orkestrel/contract": "^0.0.33"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.2",
@@ -86,7 +86,7 @@
 		"playwright": "^1.65.2",
 		"tla": "0.0.22",
 		"typescript": "^7.1.2",
-		"vite": "^8.4.5",
+		"vite": "^8.4.6",
 		"vitest": "^5.1.2"
 	},
 	"devEngines": {
